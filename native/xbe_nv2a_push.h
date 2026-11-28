@@ -49,6 +49,10 @@ inline bool IsPendingRawConfiguration(uint32_t m){
         case 0x02b4:case 0x02c0:case 0x02e0: // window clip type and first rectangle
         case 0x0394:case 0x0398: // depth clip min/max
         case 0x0a20:case 0x0a24:case 0x0a28:case 0x0a2c: // viewport offset
+        // NV097_SET_VIEWPORT_SCALE (nxdk nv_regs.h). The XDK derives it from the
+        // D3D viewport (RP6 4e01e8d: 0x0AF0=320.0 for a 640-wide viewport), the
+        // same guest mirror the live path translates; retained like the offset.
+        case 0x0af0:case 0x0af4:case 0x0af8:case 0x0afc:
         // Packed current vertex attributes (NV097_SET_VERTEX_DATA4UB).
         // Retain values; their use by missing shader inputs is not translated.
         case 0x194c:case 0x1950:case 0x195c:case 0x1960:

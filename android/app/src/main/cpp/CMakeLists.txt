@@ -1,5 +1,11 @@
 cmake_minimum_required(VERSION 3.22.1)
 project(hulkpocket_bridge LANGUAGES CXX)
+# The debug APK built every native target (runtime, Vulkan core, decoders,
+# glslang) without optimization: RP6 4e01e8d measured ~100 ns per decoded
+# texel. Optimize the Debug configuration too, keeping debug info and asserts
+# (no NDEBUG), before any target or FetchContent dependency is defined.
+string(APPEND CMAKE_CXX_FLAGS_DEBUG " -O2")
+string(APPEND CMAKE_C_FLAGS_DEBUG " -O2")
 add_library(hulkpocket_bridge SHARED bridge.cpp)
 target_compile_features(hulkpocket_bridge PRIVATE cxx_std_17)
 target_compile_options(hulkpocket_bridge PRIVATE -Wall -Wextra -Werror)
