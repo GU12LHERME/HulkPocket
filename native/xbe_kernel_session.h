@@ -81,7 +81,8 @@ private:
         }
     }
     void RefreshPreviewPorts(){
-        if(gamepad_type_&&preview_host.enabled.load())
+        // A configured input script (automated runs) owns port 0.
+        if(gamepad_type_&&preview_host.enabled.load()&&!pad_script_.Enabled())
             RefreshPreviewPorts(preview_host.Poll().first);
     }
     // Objects remain owned by the session until shutdown, including bodies
@@ -911,12 +912,14 @@ private:
                 gamepad_type_=pad;memory_unit_type_=mu;
                 pad_script_.Configure(std::getenv("HULK_INPUT_SCRIPT"),DiagnosticFrameLimit());
                 const uint32_t zero[3]={};
-                const bool connected=preview_host.enabled.load()?preview_host.Poll().first:pad_script_.Enabled();
+                // Automated runs: an explicit input script replaces physical input.
+                const bool scripted=pad_script_.Enabled();
+                const bool connected=scripted||(preview_host.enabled.load()&&preview_host.Poll().first);
                 const uint32_t ports[3]={uint32_t(connected),uint32_t(connected),0};
                 mem_.Write(pad,ports,sizeof(ports));
                 if(mu)mem_.Write(mu,zero,sizeof(zero));
                 std::fprintf(stderr,"HULK INPUT initialization: pad=%08X memory_unit=%08X connected=%u provider=%s\n",
-                    pad,mu,ports[0],preview_host.enabled.load()?"Android physical input":pad_script_.Enabled()?"scripted diagnostic":"none");
+                    pad,mu,ports[0],scripted?"scripted diagnostic":preview_host.enabled.load()?"Android physical input":"none");
                 Ret(cpu,2,0);return;
             }
             case kXapiInputOpen: {
@@ -941,7 +944,7 @@ private:
                 if(it==input_handles_.end()){Ret(cpu,2,6);return;}
                 auto& h=it->second;
                 const auto physical=preview_host.Poll();
-                const bool live_input=preview_host.enabled.load();
+                const bool live_input=preview_host.enabled.load()&&!pad_script_.Enabled();
                 // Publish the same snapshot used to answer this call.
                 if(live_input)RefreshPreviewPorts(physical.first);
                 if(h.port!=0||!(live_input?physical.first:pad_script_.Enabled())){Ret(cpu,2,1167);return;}

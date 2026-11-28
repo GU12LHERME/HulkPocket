@@ -12,6 +12,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     private static native void nativeSurface(Surface surface);
     private static native void nativeInput(boolean connected,int buttons,byte[] analog,int lx,int ly,int rx,int ry);
     private static native void nativeStop();
+    private static native void nativeConfigure(String inputScript,int frameLimit);
     private static native int nativeRun(String disc,String module,String partition,String log,String fvf,boolean vulkan);
     private boolean started=false,finished=false;
     private int device=-1,keys=0,hat=0,lx=0,ly=0,rx=0,ry=0;
@@ -46,11 +47,26 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         String disc=getIntent().getStringExtra("disc"),module=getIntent().getStringExtra("module");
         File partition=new File(getFilesDir(),"preview-partition1");
         for(String dir:new String[]{"TDATA","UDATA"})new File(partition,dir+"/56550039").mkdirs();
+        // Automated runs (rp6.py): optional reproducible input script and frame limit.
+        nativeConfigure(getIntent().getStringExtra("input_script"),getIntent().getIntExtra("frame_limit",0));
         new Thread(()->{
             int code=nativeRun(disc,module,partition.getAbsolutePath(),new File(getFilesDir(),"preview-report.txt").getAbsolutePath(),getIntent().getStringExtra("fvf"),getIntent().getBooleanExtra("vulkan",false));
+            publishRun(code);
             runOnUiThread(()->{finished=true;status.setVisibility(View.VISIBLE);status.setText("Execução encerrada ("+code+"). Volte ao launcher para exportar o relatório.");});
         },"hulk-game").start();
         status.postDelayed(()->{if(!finished)status.setVisibility(View.GONE);},3000);
+    }
+    // Copy the report and exit code to the app's external files directory,
+    // which adb can read without root (Android/data/<package>/files).
+    private void publishRun(int code){
+        File out=getExternalFilesDir(null);if(out==null)return;
+        File report=new File(getFilesDir(),"preview-report.txt"),copy=new File(out,"last-report.txt");
+        try(java.io.InputStream in=new java.io.FileInputStream(report);java.io.OutputStream o=new java.io.FileOutputStream(copy)){
+            byte[] b=new byte[65536];int n;while((n=in.read(b))>0)o.write(b,0,n);
+        }catch(java.io.IOException ignored){}
+        try(java.io.FileWriter w=new java.io.FileWriter(new File(out,"run-status.txt"))){
+            w.write("exit="+code+"\nrevision="+BuildConfig.PREVIEW_REVISION+"\nfinished_ms="+System.currentTimeMillis()+"\n");
+        }catch(java.io.IOException ignored){}
     }
     @Override public void surfaceChanged(SurfaceHolder holder,int format,int w,int h){}
     @Override public void surfaceDestroyed(SurfaceHolder holder){nativeSurface(null);}

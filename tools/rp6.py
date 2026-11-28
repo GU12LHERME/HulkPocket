@@ -1,0 +1,425 @@
+#!/usr/bin/env python3
+"""Drive the Retroid Pocket 6 over adb: install, run, monitor, collect, compare.
+
+Commands (all stdlib, Windows or Linux, needs `adb` on PATH or ANDROID_HOME):
+  status                 device, Android, battery/thermal, storage, installed app
+  connect HOST:PORT      Wi-Fi debugging (pairing is done by the user: adb pair)
+  install [--apk P]      adb install -r (keeps saves, imported game and module)
+  run [options]          force-stop, optional module import, autoplay, monitor
+  summary [RUN]          print the compact summary of a run (default: latest)
+  compare [A] [B]        compare two runs (default: the two latest)
+  pull-xbe --out DIR     copy the imported default.xbe from the debug app (local only)
+
+Run artifacts go to build/rp6-runs/<stamp>-<rev>/ (ignored by git): report.txt,
+summary.json, logcat-crash.txt, screenshots. Only the newest --keep runs are kept.
+Safety limits: run timeout, stall timeout (no report growth), battery temperature
+ceiling, minimum free disk space; any limit force-stops the app and is recorded.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+PKG = "com.hulkpocket.diagnostic"
+EXT = f"/sdcard/Android/data/{PKG}/files"
+RUNS = ROOT / "build" / "rp6-runs"
+DEFAULT_APK = ROOT / "android/app/build/outputs/apk/debug/app-debug.apk"
+
+
+class Rp6Error(RuntimeError):
+    pass
+
+
+def adb_path() -> str:
+    found = shutil.which("adb")
+    if found:
+        return found
+    home = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT") or ""
+    for name in ("adb.exe", "adb"):
+        candidate = pathlib.Path(home) / "platform-tools" / name
+        if candidate.is_file():
+            return str(candidate)
+    raise Rp6Error("adb not found (install platform-tools or set ANDROID_HOME)")
+
+
+def adb(*args: str, check: bool = True, timeout: float = 120, binary: bool = False, serial: str | None = None):
+    cmd = [adb_path()] + (["-s", serial] if serial else []) + list(args)
+    result = subprocess.run(cmd, capture_output=True, timeout=timeout)
+    if check and result.returncode != 0:
+        err = result.stderr.decode("utf-8", "replace").strip() or result.stdout.decode("utf-8", "replace").strip()
+        raise Rp6Error(f"adb {' '.join(args[:3])} failed: {err[:300]}")
+    return result.stdout if binary else result.stdout.decode("utf-8", "replace")
+
+
+def shell(cmd: str, serial: str | None = None, check: bool = False, timeout: float = 60) -> str:
+    return adb("shell", cmd, check=check, timeout=timeout, serial=serial).strip()
+
+
+def pick_device(serial: str | None) -> str:
+    lines = [l.split() for l in adb("devices").splitlines()[1:] if l.strip()]
+    ready = [l[0] for l in lines if len(l) >= 2 and l[1] == "device"]
+    if serial:
+        if serial not in ready:
+            raise Rp6Error(f"device {serial} not ready (adb devices: {lines})")
+        return serial
+    if not ready:
+        states = ", ".join(f"{l[0]}={l[1]}" for l in lines if len(l) >= 2) or "none"
+        raise Rp6Error("no authorized device (" + states + "). Connect the RP6 by USB with USB debugging "
+                       "enabled, or pair Wi-Fi debugging (adb pair HOST:PORT) and run: rp6.py connect HOST:PORT")
+    if len(ready) > 1:
+        raise Rp6Error(f"several devices {ready}; pass --serial")
+    return ready[0]
+
+
+def git_revision() -> str:
+    try:
+        return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    except (OSError, subprocess.CalledProcessError):
+        return "unknown"
+
+
+def battery_temp_c(serial: str) -> float | None:
+    m = re.search(r"temperature:\s*(\d+)", shell("dumpsys battery", serial))
+    return int(m.group(1)) / 10 if m else None
+
+
+def thermal_status(serial: str) -> str:
+    m = re.search(r"Thermal Status:\s*(\d+)", shell("dumpsys thermalservice", serial))
+    return m.group(1) if m else "?"
+
+
+def device_status(serial: str) -> dict:
+    prop = lambda k: shell(f"getprop {k}", serial)
+    pkg = shell(f"dumpsys package {PKG}", serial)
+    version = re.search(r"versionName=(\S+)", pkg)
+    df = shell("df -k /sdcard | tail -1", serial).split()
+    return {
+        "serial": serial,
+        "model": f"{prop('ro.product.manufacturer')} {prop('ro.product.model')}",
+        "android": prop("ro.build.version.release"),
+        "soc": prop("ro.soc.model") or prop("ro.board.platform"),
+        "battery_c": battery_temp_c(serial),
+        "thermal_status": thermal_status(serial),
+        "sdcard_free_gb": round(int(df[3]) / 1048576, 1) if len(df) >= 4 and df[3].isdigit() else None,
+        "app_version": version.group(1) if version else None,
+    }
+
+
+def disk_free_gb(path: pathlib.Path) -> float:
+    path.mkdir(parents=True, exist_ok=True)
+    return shutil.disk_usage(path).free / 1e9
+
+
+def prune_runs(keep: int) -> None:
+    if not RUNS.is_dir():
+        return
+    runs = sorted((p for p in RUNS.iterdir() if p.is_dir()), key=lambda p: p.name)
+    for old in runs[:-keep] if keep > 0 else []:
+        shutil.rmtree(old, ignore_errors=True)
+
+
+# ---------------------------------------------------------------- reports
+
+PERF = re.compile(r"^D3D PERF (.*)$", re.M)
+
+
+def summarize(report: str, extra: dict | None = None) -> dict:
+    s: dict = dict(extra or {})
+    swaps = re.findall(r"D3D ORIGINAL SWAP OFFSCREEN PASS: presents=(\d+) draws=(\d+) vertices=(\d+) waits=(\d+)", report)
+    if swaps:
+        p, d, v, w = map(int, swaps[-1])
+        s.update(presents=p, draws=d, vertices=v, waits=w)
+    perf = PERF.findall(report)
+    if perf:
+        fields = dict(kv.split("=", 1) for kv in perf[-1].split() if "=" in kv)
+        for key in ("fps", "frame_ms", "draw_ms", "draws", "geom_ms", "guest_ms", "vblank_sleep_ms", "readback_ms",
+                    "window_ms", "t_submit_ms", "t_decode_ms", "t_shader_ms", "t_pipeline_ms"):
+            if key in fields:
+                try:
+                    s[key] = float(fields[key])
+                except ValueError:
+                    pass
+        for key in ("shaders", "pipelines", "tex_cache", "vk_submits", "tex_decodes"):
+            if key in fields:
+                s[key] = fields[key]
+    stops = [l for l in re.findall(r"^Guest stopped: (.*)$", report, re.M) if "Diagnostic session stopping" not in l]
+    if stops:
+        s["stop"] = stops[-1][:240]
+    fails = re.findall(r"^(D3D VULKAN DRAW FAILURE .*)$", report, re.M)
+    if fails:
+        s["draw_failure"] = fails[-1][:240]
+    m = re.search(r"underrun_frames=(\d+)", report)
+    if m:
+        s["audio_underruns"] = int(m.group(1))
+    for key, pat in (("renderer", r"^HULK RENDERER (.*)$"), ("observers", r"^HULK OBSERVERS (.*)$"),
+                     ("automation", r"^HULK AUTOMATION (.*)$"), ("vulkan_device", r"^Vulkan device: (.*)$")):
+        m = re.search(pat, report, re.M)
+        if m:
+            s[key] = m.group(1).strip()
+    return s
+
+
+COMPARE_KEYS = ("presents", "draws", "fps", "frame_ms", "draw_ms", "guest_ms", "vblank_sleep_ms", "t_decode_ms",
+                "t_submit_ms", "audio_underruns", "stop", "crashed", "timed_out", "exit")
+
+
+def compare(a: dict, b: dict) -> list[str]:
+    out = [f"{'metric':16} {a.get('revision','?')[:8]:>14} {b.get('revision','?')[:8]:>14}"]
+    for key in COMPARE_KEYS:
+        va, vb = a.get(key), b.get(key)
+        if va is None and vb is None:
+            continue
+        mark = ""
+        if isinstance(va, (int, float)) and isinstance(vb, (int, float)) and va != vb:
+            mark = f"  ({vb - va:+.2f})" if isinstance(vb, float) or isinstance(va, float) else f"  ({vb - va:+d})"
+        elif va != vb:
+            mark = "  (changed)"
+        out.append(f"{key:16} {str(va)[:40]:>14} {str(vb)[:40]:>14}{mark}")
+    return out
+
+
+def run_dirs() -> list[pathlib.Path]:
+    return sorted((p for p in RUNS.glob("*") if (p / "summary.json").is_file()), key=lambda p: p.name)
+
+
+def load_run(name: str | None, index: int = -1) -> dict:
+    runs = run_dirs()
+    if name:
+        path = pathlib.Path(name)
+        path = path if path.is_dir() else RUNS / name
+    else:
+        if len(runs) < abs(index):
+            raise Rp6Error("not enough recorded runs")
+        path = runs[index]
+    return json.loads((path / "summary.json").read_text(encoding="utf-8")) | {"run": path.name}
+
+
+# ---------------------------------------------------------------- commands
+
+def cmd_status(a) -> int:
+    serial = pick_device(a.serial)
+    print(json.dumps(device_status(serial), indent=1))
+    return 0
+
+
+def cmd_connect(a) -> int:
+    print(adb("connect", a.target).strip())
+    print(adb("devices").strip())
+    return 0
+
+
+def cmd_install(a) -> int:
+    serial = pick_device(a.serial)
+    apk = pathlib.Path(a.apk or DEFAULT_APK)
+    if not apk.is_file():
+        raise Rp6Error(f"APK not found: {apk} (build it with tools/dev.ps1 apk-vk)")
+    # -r replaces the app in place: saves, imported game folder and module stay.
+    print(adb("install", "-r", str(apk), serial=serial, timeout=300).strip().splitlines()[-1])
+    print("installed", apk.name, f"{apk.stat().st_size} bytes, workspace revision {git_revision()[:8]}")
+    return 0
+
+
+def cmd_run(a) -> int:
+    serial = pick_device(a.serial)
+    if disk_free_gb(RUNS) < a.min_free_gb:
+        raise Rp6Error(f"less than {a.min_free_gb} GB free for run artifacts")
+    prune_runs(a.keep - 1)
+    status0 = device_status(serial)
+    if status0["battery_c"] is not None and status0["battery_c"] >= a.max_temp:
+        raise Rp6Error(f"device already at {status0['battery_c']} C (limit {a.max_temp}); let it cool")
+    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    rev = git_revision()
+    out = RUNS / f"{stamp}-{rev[:8]}"
+    out.mkdir(parents=True)
+    if a.install:
+        cmd_install(argparse.Namespace(serial=serial, apk=a.apk))
+    shell(f"am force-stop {PKG}", serial)
+    shell(f"mkdir -p {EXT}", serial)
+    shell(f"rm -f {EXT}/run-status.txt {EXT}/last-report.txt {EXT}/launcher-status.txt", serial)
+    extras = ["--ez", "hulk_autoplay", "true", "--ez", "hulk_vulkan", "false" if a.gles else "true"]
+    if a.module:
+        module = pathlib.Path(a.module)
+        if not module.is_file():
+            raise Rp6Error(f"module zip not found: {module}")
+        adb("push", str(module), f"{EXT}/HulkPocket-module.zip", serial=serial, timeout=300)
+        extras += ["--es", "hulk_import_module", f"{EXT}/HulkPocket-module.zip"]
+    if a.script:
+        extras += ["--es", "hulk_input_script", a.script]
+    if a.frames:
+        extras += ["--ei", "hulk_frame_limit", str(a.frames)]
+    adb("logcat", "-c", serial=serial, check=False)
+    shell(f"am start -W -n {PKG}/.PreviewLauncherActivity " + " ".join(
+        f"'{x}'" if " " in x or "," in x else x for x in extras), serial, check=True)
+    started = time.monotonic()
+    last_size, last_growth, shots = -1, started, 0
+    outcome = {"timed_out": False, "stalled": False, "overheated": False, "crashed": False}
+    launcher = ""
+    while True:
+        time.sleep(a.poll)
+        elapsed = time.monotonic() - started
+        launcher = launcher or shell(f"cat {EXT}/launcher-status.txt 2>/dev/null", serial)
+        if "result=error" in launcher:
+            break
+        status = shell(f"cat {EXT}/run-status.txt 2>/dev/null", serial)
+        if status:
+            break
+        alive = shell(f"pidof {PKG}:game", serial)
+        size = shell(f"run-as {PKG} stat -c %s files/preview-report.txt 2>/dev/null", serial)
+        size = int(size) if size.isdigit() else -1
+        if size != last_size:
+            last_size, last_growth = size, time.monotonic()
+        temp = battery_temp_c(serial)
+        if a.screenshot_every and elapsed >= (shots + 1) * a.screenshot_every and shots < a.max_screenshots and alive:
+            png = adb("exec-out", "screencap", "-p", serial=serial, binary=True, check=False)
+            if png.startswith(b"\x89PNG"):
+                shots += 1
+                (out / f"screen-{shots:02d}-{int(elapsed)}s.png").write_bytes(png)
+        if launcher and "result=ok" in launcher and not alive and elapsed > 20:
+            outcome["crashed"] = True
+            break
+        if temp is not None and temp >= a.max_temp:
+            outcome["overheated"] = True
+            break
+        if time.monotonic() - last_growth > a.stall:
+            outcome["stalled"] = True
+            break
+        if elapsed > a.timeout:
+            outcome["timed_out"] = True
+            break
+    if any(outcome.values()):
+        shell(f"am force-stop {PKG}", serial)
+        time.sleep(2)
+    report = shell(f"cat {EXT}/last-report.txt 2>/dev/null", serial, timeout=120)
+    if not report:
+        report = adb("exec-out", "run-as", PKG, "cat", "files/preview-report.txt", serial=serial, check=False, binary=True).decode("utf-8", "replace")
+    (out / "report.txt").write_text(report, encoding="utf-8")
+    (out / "launcher-status.txt").write_text(launcher, encoding="utf-8")
+    crash_log = adb("logcat", "-d", "-b", "crash", serial=serial, check=False)
+    (out / "logcat-crash.txt").write_text(crash_log, encoding="utf-8")
+    exit_code = re.search(r"exit=(-?\d+)", shell(f"cat {EXT}/run-status.txt 2>/dev/null", serial))
+    summary = summarize(report, {
+        "revision": rev, "started": stamp, "duration_s": round(time.monotonic() - started, 1),
+        "exit": int(exit_code.group(1)) if exit_code else None, "screenshots": shots,
+        "battery_c_start": status0["battery_c"], "battery_c_end": battery_temp_c(serial),
+        "thermal_status_end": thermal_status(serial), "launcher": launcher.replace("\n", " ").strip(),
+        "native_crash": "Fatal signal" in crash_log or "SIGSEGV" in crash_log or "SIGABRT" in crash_log,
+        **outcome,
+    })
+    (out / "summary.json").write_text(json.dumps(summary, indent=1), encoding="utf-8")
+    print(f"run: {out.relative_to(ROOT)}")
+    for key in ("presents", "fps", "frame_ms", "draw_ms", "stop", "exit", "crashed", "native_crash", "stalled",
+                "timed_out", "overheated", "battery_c_end", "launcher"):
+        if key in summary and summary[key] not in (None, False, ""):
+            print(f"  {key}: {summary[key]}")
+    runs = run_dirs()
+    if len(runs) >= 2 and not a.no_compare:
+        print("\n".join(compare(load_run(None, -2), summary)))
+    bad = summary["crashed"] or summary["native_crash"] or "result=error" in launcher
+    return 2 if bad else 0
+
+
+def cmd_summary(a) -> int:
+    print(json.dumps(load_run(a.run), indent=1))
+    return 0
+
+
+def cmd_compare(a) -> int:
+    first = load_run(a.a) if a.a else load_run(None, -2)
+    second = load_run(a.b) if a.b else load_run(None, -1)
+    print("\n".join(compare(first, second)))
+    return 0
+
+
+def cmd_pull_xbe(a) -> int:
+    serial = pick_device(a.serial)
+    prefs = adb("exec-out", "run-as", PKG, "cat", "shared_prefs/PreviewLauncherActivity.xml", serial=serial, check=False)
+    disc = re.search(r'name="disc">([^<]+)<', prefs)
+    sha = re.search(r'name="discSha">([0-9a-f]{64})<', prefs)
+    if not disc or not sha or not re.fullmatch(r"disc-[0-9a-f-]{36}", disc.group(1)):
+        raise Rp6Error("no imported game folder in the debug app (import it once in the launcher)")
+    data = adb("exec-out", "run-as", PKG, "cat", f"files/{disc.group(1)}/default.xbe", serial=serial, binary=True, timeout=300)
+    import hashlib
+    if hashlib.sha256(data).hexdigest() != sha.group(1):
+        raise Rp6Error("pulled default.xbe does not match the imported SHA-256")
+    out = pathlib.Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    target = out / "default.xbe"
+    target.write_bytes(data)
+    print(f"default.xbe -> {target} ({len(data)} bytes, sha256 {sha.group(1)[:16]}...) [local only, git-ignored]")
+    return 0
+
+
+def self_test() -> None:
+    report = "\n".join([
+        "HULK RENDERER Vulkan experimental", "HULK OBSERVERS SetMaterial=1 SetBackMaterial=1 SetLight=1 LightEnable=1",
+        "D3D ORIGINAL SWAP OFFSCREEN PASS: presents=631 draws=10379 vertices=910032 waits=1261 (reduced diagnostic)",
+        "D3D PERF frames=60 elapsed_ms=3234.581 fps=18.55 frame_ms=53.910 draw_ms=26.765 draws=1.0 guest_ms=11.782 shaders=6/20252/0",
+        "Guest stopped: Unsupported captured shader replay profile: two-sided lighting without observed back material; last indirect target=0032AA70",
+        "Guest stopped: Diagnostic session stopping; last indirect target=FE0003A8",
+        "HULK AAUDIO SUMMARY started=1 underrun_frames=54391 overrun_frames=0 error=0",
+    ])
+    s = summarize(report, {"revision": "abc"})
+    assert s["presents"] == 631 and s["fps"] == 18.55 and s["draw_ms"] == 26.765 and s["shaders"] == "6/20252/0"
+    assert s["stop"].startswith("Unsupported captured shader replay profile") and s["audio_underruns"] == 54391
+    assert s["observers"].endswith("LightEnable=1")
+    b = dict(s, presents=700, fps=20.0, revision="def", stop=None)
+    lines = compare(s, b)
+    assert any(l.startswith("presents") and "(+69)" in l for l in lines)
+    assert any(l.startswith("stop") and "(changed)" in l for l in lines)
+    print("rp6 report parsing tests passed")
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument("--serial")
+    p.add_argument("--self-test", action="store_true")
+    sub = p.add_subparsers(dest="cmd")
+    sub.add_parser("status")
+    c = sub.add_parser("connect"); c.add_argument("target")
+    i = sub.add_parser("install"); i.add_argument("--apk")
+    r = sub.add_parser("run")
+    r.add_argument("--install", action="store_true", help="install the APK first (keeps app data)")
+    r.add_argument("--apk")
+    r.add_argument("--module", help="HulkPocket-module.zip to import before playing")
+    r.add_argument("--script", help="input script, e.g. 600:START,900:A (12-frame pulses, max 64)")
+    r.add_argument("--frames", type=int, default=0, help="guest frame limit (default: app's 10800)")
+    r.add_argument("--gles", action="store_true")
+    r.add_argument("--timeout", type=float, default=900)
+    r.add_argument("--stall", type=float, default=120, help="seconds without report growth")
+    r.add_argument("--max-temp", type=float, default=45.0, help="battery temperature ceiling (C)")
+    r.add_argument("--poll", type=float, default=5)
+    r.add_argument("--screenshot-every", type=float, default=60)
+    r.add_argument("--max-screenshots", type=int, default=10)
+    r.add_argument("--keep", type=int, default=20)
+    r.add_argument("--min-free-gb", type=float, default=5)
+    r.add_argument("--no-compare", action="store_true")
+    s = sub.add_parser("summary"); s.add_argument("run", nargs="?")
+    cp = sub.add_parser("compare"); cp.add_argument("a", nargs="?"); cp.add_argument("b", nargs="?")
+    x = sub.add_parser("pull-xbe"); x.add_argument("--out", default=str(ROOT / "game-data"))
+    a = p.parse_args()
+    if a.self_test:
+        self_test()
+        return 0
+    handlers = {"status": cmd_status, "connect": cmd_connect, "install": cmd_install, "run": cmd_run,
+                "summary": cmd_summary, "compare": cmd_compare, "pull-xbe": cmd_pull_xbe}
+    if a.cmd not in handlers:
+        p.print_help()
+        return 1
+    try:
+        return handlers[a.cmd](a)
+    except (Rp6Error, subprocess.TimeoutExpired) as error:
+        print(f"rp6: {error}", file=sys.stderr)
+        return 3
+
+
+if __name__ == "__main__":
+    sys.exit(main())

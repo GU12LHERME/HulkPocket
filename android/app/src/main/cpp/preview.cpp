@@ -58,7 +58,7 @@ public:
                         if(line.starts_with("HULK INPUT ")){
                             input_events.push_back(line);if(input_events.size()>256)input_events.pop_front();
                         }
-                        if(line.starts_with("HULK RENDERER ")||line.starts_with("HULK OBSERVERS ")||line.starts_with("Guest stopped:")||
+                        if(line.starts_with("HULK RENDERER ")||line.starts_with("HULK OBSERVERS ")||line.starts_with("HULK AUTOMATION ")||line.starts_with("Guest stopped:")||
                            line.starts_with("D3D VULKAN DRAW FAILURE")||line.starts_with("D3D LIVE PUSH FAILURE")||
                            line.starts_with("D3D DECLARATION ")||
                            line.starts_with("HULK AAUDIO SUMMARY")||line.starts_with("HULK AUDIO SUMMARY")||
@@ -100,6 +100,13 @@ extern "C" JNIEXPORT void JNICALL Java_com_hulkpocket_diagnostic_GameActivity_na
     hulkpocket::preview_host.Input(connected,s);
 }
 extern "C" JNIEXPORT void JNICALL Java_com_hulkpocket_diagnostic_GameActivity_nativeStop(JNIEnv*,jclass){hulkpocket::preview_host.stop.store(true);}
+// Automated runs (debug launcher extras): bounded input script and frame limit.
+// Empty script / non-positive limit keep the interactive defaults.
+static std::string automation_script;static int automation_frames=0;
+extern "C" JNIEXPORT void JNICALL Java_com_hulkpocket_diagnostic_GameActivity_nativeConfigure(JNIEnv* e,jclass,jstring script,jint frames){
+    automation_script=script?Str(e,script):std::string();
+    automation_frames=frames>0&&frames<=10800?frames:0;
+}
 extern "C" JNIEXPORT jint JNICALL Java_com_hulkpocket_diagnostic_GameActivity_nativeRun(JNIEnv* e,jclass,jstring disc,jstring module,jstring partition,jstring log,jstring fvf,jboolean vulkan){
     if(running.exchange(true))return 2;
     int result=2;
@@ -121,6 +128,10 @@ extern "C" JNIEXPORT jint JNICALL Java_com_hulkpocket_diagnostic_GameActivity_na
         setenv("HULK_FRAME_LIMIT","10800",1);setenv("HULK_WATCHDOG_SECONDS","600",1);setenv("HULK_DRAW_LIMIT",vulkan?"8192":"128",1);
         setenv("HULK_COMPACT_AUDIO_TRACE","1",1);setenv("HULK_COMPACT_REPORT","1",1);setenv("HULK_AUDIO_OUTPUT","1",1);
         unsetenv("HULK_INPUT_SCRIPT");unsetenv("HULK_AUDIO_PCM");unsetenv("HULK_REPLAY_BITMAP");
+        if(!automation_script.empty())setenv("HULK_INPUT_SCRIPT",automation_script.c_str(),1);
+        if(automation_frames)setenv("HULK_FRAME_LIMIT",std::to_string(automation_frames).c_str(),1);
+        std::fprintf(stderr,"HULK AUTOMATION script=%s frame_limit=%s\n",automation_script.empty()?"none":automation_script.c_str(),
+            std::getenv("HULK_FRAME_LIMIT"));
         hulkpocket::preview_host.enabled.store(true);
         std::vector<std::string> args={"hulk-preview",d+"/default.xbe",m,"--execute-diagnostic","--disc-root",d,"--partition1-root",p};
         std::vector<char*> argv;for(auto& s:args)argv.push_back(s.data());argv.push_back(nullptr);

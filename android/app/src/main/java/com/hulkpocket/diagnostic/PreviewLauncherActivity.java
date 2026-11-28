@@ -56,6 +56,7 @@ public final class PreviewLauncherActivity extends Activity {
             i.putExtra("fvf",getPreferences(0).getString("moduleFvf",""));i.putExtra("vulkan",vulkan.isChecked());startActivity(i);
         });
         update();
+        automate(getIntent());
     }
     private static void remove(File f){
         File[] children=f.listFiles();if(children!=null)for(File child:children)remove(child);f.delete();
@@ -140,26 +141,80 @@ public final class PreviewLauncherActivity extends Activity {
         if(request!=10&&request!=11)return;
         busy=true;update();status.setText("Importando arquivos locais...");
         new Thread(()->{
-            File target=new File(root(),(request==10?"disc-":"module-")+UUID.randomUUID());String error=null;
-            try{
-                copied=0;files=0;
-                android.content.SharedPreferences.Editor edit=getPreferences(0).edit();
-                if(request==10){
-                    tree(uri,DocumentsContract.getTreeDocumentId(uri),target,0);
-                    File xbe=new File(target,"default.xbe");
-                    if(!xbe.isFile())throw new IOException("Selecione a pasta que contém default.xbe");
-                    edit.putString("discSha",sha(xbe));
-                }else{
-                    Properties p=importBundle(uri,target);
-                    edit.putString("moduleRevision",p.getProperty("revision"))
-                        .putString("moduleXbe",p.getProperty("xbe_sha256")).putString("moduleFvf",p.getProperty("fvf"));
-                }
-                String key=request==10?"disc":"module";
-                String old=getPreferences(0).getString(key,"");
-                if(!edit.putString(key,target.getName()).commit())throw new IOException("Falha ao salvar seleção");
-                if(old.startsWith(request==10?"disc-":"module-"))remove(new File(root(),old));
-            }catch(Exception ex){error=ex.getMessage();remove(target);}
-            final String message=error;runOnUiThread(()->{busy=false;update();if(message!=null)status.setText("Erro: "+message);});
+            final String message=importSelection(request,uri);
+            runOnUiThread(()->{busy=false;update();if(message!=null)status.setText("Erro: "+message);});
         },"hulk-import").start();
+    }
+    // Shared by the document pickers and automated runs; returns an error or null.
+    private String importSelection(int request,Uri uri){
+        File target=new File(root(),(request==10?"disc-":"module-")+UUID.randomUUID());
+        try{
+            copied=0;files=0;
+            android.content.SharedPreferences.Editor edit=getPreferences(0).edit();
+            if(request==10){
+                tree(uri,DocumentsContract.getTreeDocumentId(uri),target,0);
+                File xbe=new File(target,"default.xbe");
+                if(!xbe.isFile())throw new IOException("Selecione a pasta que contém default.xbe");
+                edit.putString("discSha",sha(xbe));
+            }else{
+                Properties p=importBundle(uri,target);
+                edit.putString("moduleRevision",p.getProperty("revision"))
+                    .putString("moduleXbe",p.getProperty("xbe_sha256")).putString("moduleFvf",p.getProperty("fvf"));
+            }
+            String key=request==10?"disc":"module";
+            String old=getPreferences(0).getString(key,"");
+            if(!edit.putString(key,target.getName()).commit())throw new IOException("Falha ao salvar seleção");
+            if(old.startsWith(request==10?"disc-":"module-"))remove(new File(root(),old));
+            return null;
+        }catch(Exception ex){remove(target);return ex.getMessage()==null?ex.toString():ex.getMessage();}
+    }
+    private boolean matched(){
+        boolean d=new File(disc(),"default.xbe").isFile(),m=module().isFile()&&
+            BuildConfig.PREVIEW_REVISION.equals(getPreferences(0).getString("moduleRevision",""));
+        String discSha=getPreferences(0).getString("discSha","");
+        return d&&m&&!discSha.isEmpty()&&discSha.equals(getPreferences(0).getString("moduleXbe",""));
+    }
+    @Override protected void onNewIntent(Intent i){super.onNewIntent(i);setIntent(i);automate(i);}
+    // Automated runs driven over adb (tools/rp6.py), e.g.:
+    //   am start -n com.hulkpocket.diagnostic/.PreviewLauncherActivity --es hulk_import_module <path>
+    //     --ez hulk_autoplay true --ez hulk_vulkan true --es hulk_input_script 600:START --ei hulk_frame_limit 1800
+    // The module must be inside this app's external files directory (adb-writable, app-private to other
+    // apps); it goes through the same importBundle validation as the picker. Results: launcher-status.txt.
+    private void automate(Intent i){
+        if(i==null||(!i.hasExtra("hulk_import_module")&&!i.getBooleanExtra("hulk_autoplay",false)))return;
+        final File out=getExternalFilesDir(null);
+        final String module=i.getStringExtra("hulk_import_module");
+        final boolean autoplay=i.getBooleanExtra("hulk_autoplay",false),vk=i.getBooleanExtra("hulk_vulkan",true);
+        final String script=i.getStringExtra("hulk_input_script");final int frames=i.getIntExtra("hulk_frame_limit",0);
+        busy=true;update();status.setText("Execução automatizada...");
+        new Thread(()->{
+            String error=null;
+            try{
+                if(out==null)throw new IOException("Armazenamento externo do app indisponível");
+                if(module!=null){
+                    File f=new File(module).getCanonicalFile();
+                    if(!f.getPath().startsWith(out.getCanonicalPath()+File.separator)||!f.isFile())
+                        throw new IOException("Módulo fora da pasta do app: "+f);
+                    error=importSelection(11,Uri.fromFile(f));
+                }
+                if(error==null&&autoplay&&!matched())error="Jogo e módulo não correspondem (importe a pasta do jogo e um módulo desta revisão)";
+            }catch(IOException ex){error=ex.getMessage();}
+            final String message=error;
+            if(out!=null)try(FileWriter w=new FileWriter(new File(out,"launcher-status.txt"))){
+                w.write("result="+(message==null?"ok":"error")+"\nrevision="+BuildConfig.PREVIEW_REVISION+"\nmatched="+matched()+
+                    (message==null?"":"\nerror="+message.replace('\n',' '))+"\n");
+            }catch(IOException ignored){}
+            runOnUiThread(()->{
+                busy=false;update();
+                if(message!=null){status.setText("Erro: "+message);return;}
+                if(autoplay){
+                    new File(out,"run-status.txt").delete();new File(out,"last-report.txt").delete();
+                    Intent g=new Intent(this,GameActivity.class);g.putExtra("disc",disc().getAbsolutePath());g.putExtra("module",module().getAbsolutePath());
+                    g.putExtra("fvf",getPreferences(0).getString("moduleFvf",""));g.putExtra("vulkan",vk&&BuildConfig.VULKAN_PREVIEW);
+                    if(script!=null)g.putExtra("input_script",script);if(frames>0)g.putExtra("frame_limit",frames);
+                    startActivity(g);
+                }
+            });
+        },"hulk-automation").start();
     }
 }
