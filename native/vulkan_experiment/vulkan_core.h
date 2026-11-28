@@ -132,6 +132,7 @@ struct VulkanCore{
     std::array<VkDescriptorSet,BatchLimit> slot_sets{};
     // Cumulative host time per draw sub-phase (microseconds) for PERF lines.
     uint64_t us_submit=0,us_decode=0,us_shader=0,us_pipeline=0;
+    unsigned slow_decode_logs=0;
     struct ScopedUs {
         uint64_t& sink;std::chrono::steady_clock::time_point begin=std::chrono::steady_clock::now();
         ~ScopedUs(){sink+=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-begin).count());}
@@ -727,6 +728,7 @@ struct VulkanCore{
         ++texture_decodes;
         std::vector<uint8_t> pixels;std::vector<VkBufferImageCopy> copies;
         std::optional<ScopedUs> decode_timing;decode_timing.emplace(us_decode);
+        const auto decode_begin=std::chrono::steady_clock::now();
         for(unsigned face=0;face<faces;++face)for(unsigned level=0;level<desc.levels;++level){
             auto p=hulkpocket::vkexp::GuestTexture(header,palette,level,face);
             if(p.rgba.size()!=size_t(p.width)*p.height*p.depth*4||p.rgba.size()>64ull*1024*1024-pixels.size())
@@ -735,6 +737,17 @@ struct VulkanCore{
             copies.push_back(copy);pixels.insert(pixels.end(),p.rgba.begin(),p.rgba.end());
         }
         decode_timing.reset();
+        {
+            // Identify expensive decodes (RP6 5b23947: ~27 ms each, one per frame in
+            // the last window). Bounded output; no behaviour change.
+            const auto us=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-decode_begin).count());
+            if(us>=4000&&slow_decode_logs<32){
+                ++slow_decode_logs;
+                std::fprintf(stderr,"D3D TEXTURE DECODE fmt=%02X %ux%ux%u levels=%u linear=%u cube=%u raw=%zu rgba=%zu cached=%u us=%llu\n",
+                    desc.format,desc.width,desc.height,desc.depth,desc.levels,unsigned(desc.linear),unsigned(desc.cube),
+                    source_bytes,pixels.size(),unsigned(cacheable),(unsigned long long)us);
+            }
+        }
         if(cacheable){
             EvictTexturesFor(pixels.size());
             FlushBatch();

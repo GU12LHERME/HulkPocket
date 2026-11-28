@@ -30,7 +30,11 @@ ANCHORS = {"Direct3D_CreateDevice": "0037D900", "D3DDevice_SetMaterial": "0037DD
 CANDIDATES = {"D3DDevice_SetBackMaterial": ("0037DD80", "D3DDevice_SetMaterial"),
               "D3DDevice_SetVerticalBlankCallback": ("0037DFB0", None),
               "D3DDevice_DrawVerticesUP": ("00383210", None)}
-FUNC = re.compile(r"X86_FUNC\(sub_([0-9A-Fa-f]{8})\)")
+# Generated code defines X86_FUNC(__imp__sub_ADDR) plus X86_WEAK_FUNC(sub_ADDR, __imp__sub_ADDR);
+# the weak alias is what a strong guest hook replaces. 5b23947 matched only
+# X86_FUNC(sub_ADDR), so no real image ever produced a supplemental symbol.
+FUNC = re.compile(r"X86_FUNC\((?:__imp__)?sub_([0-9A-Fa-f]{8})\)")
+WEAK = re.compile(r"X86_WEAK_FUNC\(sub_([0-9A-Fa-f]{8}),\s*__imp__sub_\1\)")
 INSN = re.compile(r"^\s*//\s+([0-9A-Fa-f]{8})\s+(.*)$")
 NUMBER = re.compile(r"\b(?:0x[0-9A-Fa-f]+|[0-9A-Fa-f]+h|\d+)\b")
 
@@ -46,10 +50,14 @@ def symbols(header: str) -> dict[str, str]:
 def function_shapes(sources: list[pathlib.Path], wanted: set[str]) -> dict[str, list[str]]:
     """Normalized instruction text per wanted function (numbers -> '#')."""
     shapes: dict[str, list[str]] = {}
+    weak: set[str] = set()
     for path in sources:
         current = None
         with path.open(encoding="utf-8", errors="replace") as src:
             for line in src:
+                w = WEAK.search(line)
+                if w:
+                    weak.add(w[1].upper())
                 m = FUNC.search(line)
                 if m:
                     current = m[1].upper() if m[1].upper() in wanted else None
@@ -61,7 +69,8 @@ def function_shapes(sources: list[pathlib.Path], wanted: set[str]) -> dict[str, 
                 m = INSN.match(line)
                 if m:
                     shapes[current].append(NUMBER.sub("#", m[2].strip().lower()))
-    return shapes
+    # Only functions with the overridable weak alias can take a strong hook.
+    return {addr: shape for addr, shape in shapes.items() if addr in weak}
 
 
 def generate(prepared: pathlib.Path, output: pathlib.Path) -> list[str]:
@@ -92,10 +101,11 @@ def self_test() -> None:
                 "mov edi, 0x{off}", "mov ecx, 0x11", "rep movsd dword ptr es:[edi], dword ptr [esi]",
                 "or dword ptr [0x39db08], 0x{flag}", "pop edi", "pop esi", "ret 4"]
     def func(addr: str, off: str, flag: str) -> str:
-        out = [f"X86_FUNC(sub_{addr}) {{"]
+        # Real generator layout (see extend_hulk_generated.py / discover_hulk_fibers.py).
+        out = [f"X86_FUNC(__imp__sub_{addr}) {{"]
         for i, ins in enumerate(template):
             out.append(f"    // {int(addr, 16) + i:08X}  {ins.format(off=off, flag=flag)}")
-        return "\n".join(out) + "\n}\n"
+        return "\n".join(out) + f"\n}}\nX86_WEAK_FUNC(sub_{addr}, __imp__sub_{addr})\n"
     anchors = "".join(f"#define HAS_{n} 1\n#define SYM_{n} {a}\n" for n, a in ANCHORS.items())
     with tempfile.TemporaryDirectory() as tmp:
         d = pathlib.Path(tmp)
@@ -114,6 +124,10 @@ def self_test() -> None:
         # Missing function: rejected.
         (d / "x86_recomp.0.cpp").write_text(func("0037DD30", "39e1d4", "1000"))
         assert generate(d, out) == [], "reject missing function"
+        # A body without the overridable weak alias cannot take a strong hook.
+        no_alias = func("0037DD80", "39e218", "2000").replace("X86_WEAK_FUNC(sub_0037DD80, __imp__sub_0037DD80)\n", "")
+        (d / "x86_recomp.0.cpp").write_text(func("0037DD30", "39e1d4", "1000") + no_alias)
+        assert generate(d, out) == [], "reject function without weak alias"
         # Different build (anchor mismatch): rejected.
         (d / "x86_recomp.0.cpp").write_text(func("0037DD30", "39e1d4", "1000") + func("0037DD80", "39e218", "2000"))
         (d / "image_symbols.h").write_text(anchors.replace("00381DF0", "00381E00"))
