@@ -17,6 +17,10 @@ jobs:
         run: python3 -m unittest discover -s tools -p 'test_ndk_tools.py' -v
       - name: Test supplemental D3D symbol verification
         run: python3 tools/supplemental_d3d_symbols.py --self-test
+      - name: Test device automation report parsing and API coverage tool
+        run: |
+          python3 tools/rp6.py --self-test
+          python3 tools/thunderclap_gap.py --self-test
       - name: Test XISO extraction
         run: python3 -m unittest discover -s tools -p 'test_xiso.py' -v
       - name: Test native engine packaging gate

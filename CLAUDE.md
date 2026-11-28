@@ -24,7 +24,7 @@ Experimental native ARM64 Android port of *The Incredible Hulk: Ultimate Destruc
 
 ## Pinned versions (keep in sync with workflows)
 
-JDK 17 (Temurin) · Gradle 8.9 · AGP 8.7.3 · Android platform 35 · build-tools 35.0.0 · NDK **28.2.13676358** (r28c) · Android CMake 3.22.1 · glslang 16.0.0 · XboxXBERecomp header `runtime/cpu/x86_context.h` at commit `767a8183…` with git blob `a02e10b8e2069920529d79d1f4e2413c73cb5f10` (`tools/fetch_sdk_context.py`).
+JDK 17 (Temurin) · Gradle 8.9 · AGP 8.7.3 · Android platform 35 · build-tools 35.0.0 · NDK **28.2.13676358** (r28c) · Android CMake 3.22.1 · glslang 16.0.0 · XboxXBERecomp header `runtime/cpu/x86_context.h` at commit `767a8183…` with git blob `a02e10b8e2069920529d79d1f4e2413c73cb5f10` (`tools/fetch_sdk_context.py`) · XboxXBERecomp SDK `27b9d795…` and Hulk recomp config `2ab4b5ec…` (`tools/pc_module.py`, `xbe-recomp-arm64.yml`) · Thunderclap `f6ead5c8…` (thunderclap-* workflows, `pc_module.py --references`). `build.gradle` pins `buildToolsVersion '35.0.0'` (AGP would otherwise fetch 34.0.0).
 
 ## Environment (Windows 11 + WSL2)
 
@@ -43,6 +43,8 @@ JDK 17 (Temurin) · Gradle 8.9 · AGP 8.7.3 · Android platform 35 · build-tool
 .\tools\dev.ps1 compile-db                 # compile_commands.json for clangd (after an APK build)
 .\tools\dev.ps1 test                       # Windows-compatible Python tests + publish-safety scan
 .\tools\dev.ps1 ci <workflow> [...]        # run real workflow steps in WSL2, e.g. ci xbe-startup-layout
+.\tools\dev.ps1 cycle [rp6 run options]    # apk-vk -> module-pc (if game-data\default.xbe) -> install -> run -> compare
+.\tools\dev.ps1 rp6 <cmd> | module-pc | disk
 ```
 
 `tools/run_ci_local.py` (WSL only) copies the working tree to `~/hulk-ci/<workflow>/<job>/workspace`, emulates `checkout`/`setup-*`/`cache`/`upload-artifact`, verifies `sudo apt-get install` packages instead of installing, caches `dl.google.com` downloads and persists ccache. Artifacts land in `~/hulk-ci/artifacts/`. `--list`, `--job`, `--skip REGEX` are available. `android-apk` needs Gradle in WSL; build the APK on Windows instead.
@@ -65,4 +67,26 @@ Gradle on Windows can fail with `Unable to establish loopback connection` (JDK A
 
 1. `.\tools\dev.ps1 test` and the relevant `.\tools\dev.ps1 ci <workflow>` (pick workflows whose `paths:` filter matches your change; `xbe-recomp-arm64` and `xbe-startup-layout` cover most of `native/`).
 2. `.\tools\dev.ps1 apk-vk` for anything touching `android/` or JNI-linked sources.
-3. Device testing on the RP6 is done by the user; never claim gameplay/rendering results that were not observed on hardware.
+3. On the RP6: `.\tools\dev.ps1 cycle` (or `rp6 run`). Never claim gameplay/rendering results that were not observed on hardware; automated runs only prove what their report and screenshots show.
+
+## Device loop (RP6 over adb)
+
+- Connect: USB debugging, or Wi-Fi debugging where the **user** runs `adb pair HOST:PORT` (pairing codes are theirs), then `.\tools\dev.ps1 rp6 connect HOST:PORT`. `rp6 status`: model, Android, battery temperature, thermal status, free storage, installed version.
+- `rp6 install` = `adb install -r`: saves, the imported game folder and module survive. `rp6 run [--install] [--module ZIP] [--script 600:START,900:A] [--frames N]` force-stops the app, pushes/imports the module through the same validation as the picker, autoplays, polls every 5 s, takes screenshots and stops on completion, crash (process gone / native signal in `logcat -b crash`), stall (no report growth, 120 s), timeout (900 s) or battery >= 45 C. Artifacts: `build/rp6-runs/<stamp>-<rev>/` (report, summary.json, crash log, PNGs; newest 20 kept; refuses with < 5 GB free). Each run prints a comparison with the previous one; `rp6 compare A B` for any pair.
+- Debug-APK automation hooks (inert without extras): launcher extras `hulk_import_module` (path must be inside `Android/data/com.hulkpocket.diagnostic/files`), `hulk_autoplay`, `hulk_vulkan`, `hulk_input_script`, `hulk_frame_limit`; results in that folder (`launcher-status.txt`, `run-status.txt`, `last-report.txt`). An input script replaces physical input for that run (16 buttons, 12-frame pulses, max 64; `native/hulk_pad_script.h`).
+
+## Module on the PC (replaces Termux)
+
+- `.\tools\dev.ps1 rp6 pull-xbe` copies the imported `default.xbe` from the debug app (run-as, SHA-256 checked) to `game-data\` (git-ignored, blocked by the pre-commit hook). `.\tools\dev.ps1 module-pc` runs `tools/pc_module.py` in WSL: pinned SDK/config clones, x86-64 `xbe_recomp_host`, recompilation, XPP seeds, **parallel** object compilation (all cores) into the exact cache layout/fingerprint of `build_xbe_android.py`, then the unchanged `link_hulk_cached.py` and `export_hulk_preview.py` -> `build/pc-module/HulkPocket-module.zip` + `module.json`. Work dir `~/hulk-pc`, incremental (stamps, object cache).
+- Equivalence: `python3 tools/pc_module.py --self-test` compiles the CI synthetic recompile with the original sequential tool and the parallel driver and requires the same cache directory and byte-identical objects. PC NDK clang differs from Termux clang, so PC and device modules are functionally, not bitwise, equivalent: confirm with `rp6 run` reaching the same point.
+- The module zip must match the APK revision (`git rev-parse HEAD` at build time): build both from the same commit.
+
+## References and anticipation
+
+- `docs/thunderclap-api-coverage.md` (regenerate with `python tools/thunderclap_gap.py --thunderclap <WSL ~/hulk-pc/thunderclap via \\wsl.localhost> --markdown docs/thunderclap-api-coverage.md`): every platform API the title calls (per Thunderclap) vs what HulkPocket intercepts. Check it before device runs to anticipate blockers (e.g. `D3DDevice_DrawVerticesUP`, `SetVerticalBlankCallback`, visibility tests). Thunderclap's code license is unverified: use its docs/addresses as facts, never copy code.
+- RX 6600: reachable from WSL only via Mesa `dzn` (Vulkan on D3D12), which Ubuntu 24.04's Mesa does not ship; a native Windows build needs MSVC. Not installed by decision; lavapipe (CI) and the Adreno 740 (rp6) are the validation targets.
+
+## Limits
+
+- Disk: `dev.ps1 disk` reports C: free space and build/cache sizes. Local CI deletes RUNNER_TEMP of passing jobs (`--keep-temp` keeps it); rp6 keeps 20 runs; pc_module refuses with < 10 GB free.
+- Device runs: timeout 900 s, stall 120 s, battery 45 C (overridable); the app is force-stopped on any limit and the reason is recorded.

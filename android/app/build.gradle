@@ -3,6 +3,7 @@ android {
  namespace 'com.hulkpocket.diagnostic'
  compileSdk 35
  ndkVersion '28.2.13676358'
+ buildToolsVersion '35.0.0' // pinned; CI installs build-tools;35.0.0 (AGP default would fetch 34.0.0)
  buildFeatures { buildConfig true }
  defaultConfig {
   def revision = providers.exec { commandLine 'git', 'rev-parse', 'HEAD' }.standardOutput.asText.get().trim()

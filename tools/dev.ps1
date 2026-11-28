@@ -10,6 +10,10 @@
   .\tools\dev.ps1 ci android-smoke xbe-startup-layout   # run workflows in WSL2
   .\tools\dev.ps1 test           # Python unit tests that run on Windows
   .\tools\dev.ps1 doctor         # print tool versions
+  .\tools\dev.ps1 rp6 status     # any tools/rp6.py command (install, run, compare, pull-xbe, ...)
+  .\tools\dev.ps1 module-pc      # build HulkPocket-module.zip in WSL2 from game-data\default.xbe
+  .\tools\dev.ps1 cycle [rp6 run options]   # apk-vk -> module-pc (if XBE present) -> install -> run -> compare
+  .\tools\dev.ps1 disk           # free space and sizes of build/cache folders
 #>
 param(
     [Parameter(Position = 0)][string]$Command = 'help',
@@ -72,6 +76,35 @@ try {
         'setup-wsl' {
             $repo = Get-WslPath $Root
             Invoke-Checked wsl @('-d', $Distro, '-u', 'root', '--cd', $repo, '--', 'bash', 'tools/setup_wsl.sh', ($Rest | Select-Object -First 1))
+        }
+        'rp6' { Invoke-Checked python (@('-B', 'tools/rp6.py') + $Rest) }
+        'module-pc' {
+            $repo = Get-WslPath $Root
+            Invoke-Checked wsl @('-d', $Distro, '--cd', $repo, '--', 'bash', '-lc', 'python3 -B tools/pc_module.py')
+        }
+        'cycle' {
+            # Edit -> build -> install -> run -> analyse loop. Stops at the first failing step.
+            Set-AndroidEnv
+            Invoke-Checked python @('-B', 'tools/fetch_sdk_context.py')
+            Invoke-Checked gradle @('-p', 'android', '--no-daemon', '-PhulkVulkanPreview=true', 'assembleDebug')
+            $runArgs = @('-B', 'tools/rp6.py', 'run', '--install')
+            if (Test-Path 'game-data/default.xbe') {
+                $repo = Get-WslPath $Root
+                Invoke-Checked wsl @('-d', $Distro, '--cd', $repo, '--', 'bash', '-lc', 'python3 -B tools/pc_module.py')
+                $runArgs += @('--module', 'build/pc-module/HulkPocket-module.zip')
+            } else {
+                Write-Host 'game-data\default.xbe absent: using the module already imported on the device (rp6 pull-xbe enables PC builds)'
+            }
+            & python ($runArgs + $Rest)
+            exit $LASTEXITCODE
+        }
+        'disk' {
+            $drive = Get-PSDrive C
+            '{0,-28} {1:N1} GB free' -f 'C:', ($drive.Free / 1GB)
+            foreach ($d in 'build', 'android/app/build', 'android/app/.cxx', "$env:USERPROFILE\.gradle\caches", "$env:USERPROFILE\.hulk-tmp") {
+                if (Test-Path $d) { '{0,-28} {1:N2} GB' -f $d, ((Get-ChildItem $d -Recurse -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum / 1GB) }
+            }
+            wsl -d $Distro -- bash -lc 'du -sh ~/hulk-ci ~/hulk-pc ~/Android 2>/dev/null'
         }
         'doctor' {
             foreach ($tool in 'git', 'gh', 'python', 'cmake', 'ninja', 'clang', 'clangd', 'java', 'gradle', 'adb', 'pyright-langserver') {

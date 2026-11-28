@@ -334,6 +334,7 @@ def main() -> int:
     parser.add_argument("--out", type=pathlib.Path, default=pathlib.Path.home() / "hulk-ci")
     parser.add_argument("--skip", help="regex of step names to skip")
     parser.add_argument("--branch", default=None, help="value for GITHUB_REF_NAME (default: current)")
+    parser.add_argument("--keep-temp", action="store_true", help="keep RUNNER_TEMP of passing jobs (disk heavy)")
     args = parser.parse_args()
     if sys.platform != "linux":
         parser.error("run inside Linux or WSL2: wsl -d Ubuntu-24.04 -- python3 tools/run_ci_local.py ...")
@@ -358,6 +359,9 @@ def main() -> int:
             try:
                 job.prepare(branch)
                 ok = job.run(skip)
+                if ok and not args.keep_temp:
+                    # Passing jobs: drop extracted NDKs/upstream builds; caches and logs stay.
+                    shutil.rmtree(job.temp, ignore_errors=True)
             except Exception as error:
                 print(f"  setup FAILED: {error}")
                 ok = False
