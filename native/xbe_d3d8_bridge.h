@@ -961,9 +961,14 @@ public:
         if(!gpu::DescribeSurface(state_.rt,desc)||!state_.viewport.w||!state_.viewport.h||
            uint64_t(state_.viewport.x)+state_.viewport.w>desc.width||uint64_t(state_.viewport.y)+state_.viewport.h>desc.height)
             throw std::logic_error("Captured shader viewport outside target");
-        if(fixed)ValidateFixedStages(state_);
+        // Without a pixel shader the fixed TSS cascade is the pixel stage,
+        // with or without a vertex program (MakePixelKey takes the same
+        // path; RP6 c62b5eb frame 553 was such a draw). Validate it and
+        // drop stages past D3DTOP_DISABLE in both cases.
+        const bool fixed_pixel=allow_fixed&&!state_.ps;
+        if(fixed_pixel)ValidateFixedStages(state_);
         auto replay=state_;replay.rs.fill(0);replay.simple.fill(0);
-        if(fixed){
+        if(fixed_pixel){
             // Normalize only the draw-local copy. Do not erase latent
             // guest stage state, which can become active on a later draw.
             bool ended=false;

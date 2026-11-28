@@ -1455,8 +1455,10 @@ private:
                     // captured declaration, primitive, states and resources.
                     try{live.bridge.ReplayCapturedShaderDiagnostic(Arg(cpu,0),start,count,indices,true,&prepared);}
                     catch(...){
-                        std::fprintf(stderr,"D3D VULKAN DRAW FAILURE frame=%u draw=%u caller=%08X prim=%u start=%u count=%u indices=%08X fvf=%08X ps=%08X\n",
-                            live.diagnostic_swap_returns+1,frame_draws,caller,Arg(cpu,0),start,count,indices,fvf,synced.ps?synced.ps->handle:0);
+                        // program = captured vertex program instructions (0: fixed or declaration only).
+                        std::fprintf(stderr,"D3D VULKAN DRAW FAILURE frame=%u draw=%u caller=%08X prim=%u start=%u count=%u indices=%08X fvf=%08X ps=%08X program=%zu\n",
+                            live.diagnostic_swap_returns+1,frame_draws,caller,Arg(cpu,0),start,count,indices,fvf,synced.ps?synced.ps->handle:0,
+                            synced.vs?synced.vs->program.size()/4:size_t(0));
                         for(unsigned st=0;st<4;++st){
                             std::fprintf(stderr,"D3D FAILURE TEXTURE stage=%u header=%08X palette=%08X\n",st,synced.textures[st],synced.palettes[st]);
                             for(unsigned i=0;i<gpu::kTssCount;++i)std::fprintf(stderr,"D3D FAILURE TSS %u %u=%08X\n",st,i,synced.tss[st][i]);

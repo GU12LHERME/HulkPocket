@@ -1541,7 +1541,21 @@ int main(int argc,char** argv){
                 bridge.AdoptLiveSetters(lit);
                 bridge.ReplayCapturedShaderDiagnostic(5,0,3,0,true);
                 Expect("vertex program ignores fixed lighting enable",backend.ReadPixel(32,32),{0,128,0,255});
-                lit.rs[kRsLighting]=0;bridge.AdoptLiveSetters(lit);
+                lit.rs[kRsLighting]=0;
+                // The fixed stages feed a program draw without a pixel shader:
+                // SELECTARG1(DIFFUSE) is valid, an unsupported op is rejected.
+                lit.tss[0][kTssColorOp]=lit.tss[0][kTssAlphaOp]=2;
+                lit.tss[0][kTssColorArg1]=lit.tss[0][kTssAlphaArg1]=0;lit.tss[0][kTssResultArg]=1;
+                bridge.AdoptLiveSetters(lit);
+                bridge.ReplayCapturedShaderDiagnostic(5,0,3,0,true);
+                Expect("vertex program with fixed stage 0",backend.ReadPixel(32,32),{0,128,0,255});
+                lit.tss[0][kTssColorOp]=17;bridge.AdoptLiveSetters(lit);
+                bool program_stage_rejected=false;
+                try{bridge.ReplayCapturedShaderDiagnostic(5,0,3,0,true);}
+                catch(const std::logic_error& e){program_stage_rejected=std::string(e.what())=="Unsupported fixed texture operation";}
+                if(!program_stage_rejected)throw std::runtime_error("Unsupported fixed stage accepted on a program draw");
+                for(auto& stage:lit.tss){stage.fill(0);stage[kTssColorOp]=stage[kTssAlphaOp]=1;}
+                bridge.AdoptLiveSetters(lit);
             }
             std::puts("PASS D3D8 bridge Clear/Draw/Present -> Vulkan -> Xbox memory and rotation");
         }
