@@ -1556,6 +1556,39 @@ int main(int argc,char** argv){
                 if(!program_stage_rejected)throw std::runtime_error("Unsupported fixed stage accepted on a program draw");
                 for(auto& stage:lit.tss){stage.fill(0);stage[kTssColorOp]=stage[kTssAlphaOp]=1;}
                 bridge.AdoptLiveSetters(lit);
+                // Two-sided lighting on vertex programs: a program without
+                // oB0/oB1 keeps its front colour on both windings; one that
+                // writes oB0 shows it on the back face only.
+                auto both_faces=[&](const char* what){
+                    std::array<std::array<uint8_t,4>,2> seen{};
+                    const uint32_t faces[2]={0x900,0x901};
+                    for(unsigned i=0;i<2;++i){
+                        lit.rs[kRsTwoSidedLighting]=1;lit.rs[kRsFrontFace]=faces[i];
+                        bridge.AdoptLiveSetters(lit);
+                        call("D3DDevice_Clear",{0,0,0xf0,0xff000000,std::bit_cast<uint32_t>(1.f),0});
+                        bridge.ReplayCapturedShaderDiagnostic(5,0,3,0,true);
+                        seen[i]=backend.ReadPixel(32,32);
+                    }
+                    std::fprintf(stderr,"%s: %d,%d,%d / %d,%d,%d\n",what,seen[0][0],seen[0][1],seen[0][2],seen[1][0],seen[1][1],seen[1][2]);
+                    return seen;
+                };
+                const std::array<uint8_t,4> front_green{0,128,0,255},back_red{255,0,0,255};
+                auto no_back=both_faces("two-sided program without oB0");
+                if(no_back[0]!=front_green||no_back[1]!=front_green)
+                    throw std::runtime_error("Program without back colour changed with facing");
+                write_packet({{0x1ea4,57},{0xb80,std::bit_cast<uint32_t>(1.f)},{0xb84,0},{0xb88,0},
+                    {0xb8c,std::bit_cast<uint32_t>(1.f)}});
+                bridge_mem.Write32(decl+8,3);bridge_mem.Write32(decl+12,3);
+                write_packet({{0x1e9c,0},
+                    {0xb00,0},{0xb04,(1u<<21)|0x1b},{0xb08,2u<<26},{0xb0c,0xf800},
+                    {0xb10,0},{0xb14,(1u<<21)|(58u<<13)|0x1b},{0xb18,3u<<26},{0xb1c,0xf818},
+                    {0xb20,0},{0xb24,(1u<<21)|(57u<<13)|0x1b},{0xb28,3u<<26},{0xb2c,0xf839}});
+                bridge.SyncVulkanTargetMirrors(device);
+                bridge.SyncFixedDiffuseShader(device,true);
+                auto with_back=both_faces("two-sided program writing oB0");
+                if(!((with_back[0]==front_green&&with_back[1]==back_red)||(with_back[0]==back_red&&with_back[1]==front_green)))
+                    throw std::runtime_error("Program oB0 not used on the back face");
+                lit.rs[kRsTwoSidedLighting]=0;lit.rs[kRsFrontFace]=0;bridge.AdoptLiveSetters(lit);
             }
             std::puts("PASS D3D8 bridge Clear/Draw/Present -> Vulkan -> Xbox memory and rotation");
         }

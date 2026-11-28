@@ -16,6 +16,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <mutex>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string_view>
@@ -44,6 +45,7 @@ class XbeD3d8Bridge {
     std::mutex lock_;
     bool initialized_=false;
     bool material_captured_=false;
+    std::set<std::vector<uint32_t>> two_sided_front_programs_; // reported once each, bounded
     uint32_t light_defined_=0,light_enable_seen_=0;
     uint32_t presents_=0,framebuffer_w_=0,framebuffer_h_=0;
     static float Float(uint32_t x){return std::bit_cast<float>(x);}
@@ -877,6 +879,19 @@ public:
     }
     // Validate fixed-function combiner operations actually implemented by
     // PixelHlsl, avoiding its fallback for unknown operations/arguments.
+    // Same output-write rule as the shared VertexProgramHlsl translation:
+    // an enabled output mux with a lane mask from a writing MAC/ILU op,
+    // output register 7 (oB0) or 8 (oB1).
+    static bool ProgramWritesBackColor(const std::vector<uint32_t>& p){
+        for(size_t n=0;n+4<=p.size();n+=4){
+            const uint32_t w1=p[n+1],w3=p[n+3];
+            const uint32_t mac=(w1>>21)&15,ilu=(w1>>25)&7,omask=(w3>>12)&15,out=(w3>>3)&15;
+            const bool use_ilu=(w3>>2)&1;
+            if(omask&&((w3>>11)&1)&&((use_ilu&&ilu)||(!use_ilu&&mac&&mac!=13))&&(out==7||out==8))return true;
+            if(w3&1)break;
+        }
+        return false;
+    }
     static void ValidateFixedStages(const gpu::State& s){
         using namespace gpu;
         auto check_op=[](uint32_t op,uint32_t a0,uint32_t a1,uint32_t a2,bool bound,bool alpha){
@@ -951,7 +966,6 @@ public:
         else if(fixed&&state_.rs[gpu::kRsRangeFogEnable])reason="range fog";
         else if(state_.rs[gpu::kRsVertexBlend])reason="fixed-function vertex blending";
         else if(two_sided>1)reason="invalid two-sided lighting value";
-        else if(two_sided&&program)reason="two-sided lighting with vertex program";
         // Lit fixed two-sided draws light back faces with the back material
         // (vkexp::TwoSidedFixedVertexHlsl); unlit draws keep front=back.
         else if(two_sided&&lighting&&!HasBackMaterial(state_))reason="two-sided lighting without observed back material";
@@ -1039,6 +1053,17 @@ public:
         // Front-face winding drives gl_FrontFacing (two-sided colour choice)
         // and the cull mapping; it never changes which winding is culled.
         replay.rs[gpu::kRsFrontFace]=state_.rs[gpu::kRsFrontFace];
+        if(two_sided&&program){
+            // A vertex program supplies its own back colours through oB0/oB1
+            // (XDK vertex shader outputs); with two-sided lighting the shared
+            // pixel shader then picks them by facing. What NV2A shows for a
+            // program that writes neither is unverified (Thunderclap leaves its
+            // 11 lit two-sided refract chunks on front colours too), so such a
+            // draw keeps the front colours, reported once per program.
+            if(ProgramWritesBackColor(state_.vs->program))replay.rs[gpu::kRsTwoSidedLighting]=1;
+            else if(two_sided_front_programs_.size()<16&&two_sided_front_programs_.insert(state_.vs->program).second)
+                std::fprintf(stderr,"D3D TWO-SIDED PROGRAM without oB0/oB1: front colours (%zu instructions)\n",state_.vs->program.size()/4);
+        }
         if(fixed&&lighting)for(auto r:{gpu::kRsLighting,gpu::kRsLocalViewer,gpu::kRsColorVertex,
             gpu::kRsNormalizeNormals,gpu::kRsDiffuseMaterialSource,gpu::kRsSpecularMaterialSource,
             gpu::kRsAmbientMaterialSource,gpu::kRsEmissiveMaterialSource,gpu::kRsAmbient,
