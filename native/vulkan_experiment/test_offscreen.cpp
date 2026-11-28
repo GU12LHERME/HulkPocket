@@ -522,6 +522,36 @@ int main(int argc,char** argv){
         guest_state.rs[kRsPsTextureModes]=guest_state.ps->def[54];
         f.Draw(argv[1],false,false,false,false,&guest_state,false,&assembled,true);
         Expect("captured NV2A pixel combiner",f.Pixel(32,32),{32,255,64,128});
+        {
+            // One general combiner stage in the shape of the title's run-time
+            // xps.1.1 effect shaders (Thunderclap graphics-backend.md: tex,
+            // dp3, mad, mul_x2, _bx2): r0 = dp3_x2(c0_bx2, c1), final D = r0,
+            // G = final c1.a. c1 holds the colour pass luminance weights.
+            // c0 bytes (255,128,191) expand to (1, 1/255, 127/255); c1 bytes
+            // (64,159,32)/255; 2 x dot = 0.6319 -> 161.
+            hulkpocket::Nv2aConstantCursor stage_cursor{};
+            hulkpocket::ApplyNv2aState(guest_state,stage_cursor,{
+                {kMPsCombinerCount,1},
+                {kMPsRgbInputs,(0x41u<<24)|(0x02u<<16)},   // A = c0 EXPAND_NORMAL, B = c1
+                {kMPsRgbOutputs,(0x12u<<12)|(12u<<4)},     // AB dot, SHIFTLEFT_1, AB -> r0
+                {kMPsAlphaInputs,0},{kMPsAlphaOutputs,0},
+                {kMPsConstant0,0xffff80bf},{kMPsConstant1,0x80409f20},
+                {kMPsFinalAbcd,12},{kMPsFinalEfgh,0x1200},
+                {kMPsFinalConstant0,0},{kMPsFinalConstant1,0x80000000},{0x1e70,0}},true);
+            guest_state.ps=hulkpocket::CaptureNv2aCombiner(guest_state,stage_cursor,0x10001);
+            guest_state.rs[kRsPsTextureModes]=guest_state.ps->def[54];
+            f.Draw(argv[1],false,false,false,false,&guest_state,false,&assembled,true);
+            Expect("general combiner dp3 _bx2 x2",f.Pixel(32,32),{161,161,161,128});
+            // HALFBIAS_NORMAL on A, UNSIGNED_INVERT on B, SHIFTLEFT_1_BIAS out:
+            // A = c0 - 0.5 = (0.5, 0.00196, 0.24902), B = 1 - c1 =
+            // (191,96,223)/255; dot = 0.59302; (dot - 0.5) x 2 = 0.18604 -> 47.
+            hulkpocket::ApplyNv2aState(guest_state,stage_cursor,{
+                {kMPsRgbInputs,(0x81u<<24)|(0x22u<<16)},
+                {kMPsRgbOutputs,(0x1au<<12)|(12u<<4)}},true);
+            guest_state.ps=hulkpocket::CaptureNv2aCombiner(guest_state,stage_cursor,0x10001);
+            f.Draw(argv[1],false,false,false,false,&guest_state,false,&assembled,true);
+            Expect("general combiner halfbias invert bias-shift",f.Pixel(32,32),{47,47,47,128});
+        }
         guest_state.ps.reset();
         // Upload the actual synthetic microcode through the NV2A window,
         // split across packets, starting at a nonzero instruction slot.
