@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 namespace hulkpocket {
 // Internal host callback IDs, never guest kernel ordinals.
 constexpr uint32_t kGraphicsCreate=0x10000,kGraphicsDraw=0x10001,
@@ -11,9 +12,26 @@ constexpr uint32_t kGraphicsCreate=0x10000,kGraphicsDraw=0x10001,
     kXapiInitDevices=0x10007,kXapiInputOpen=0x10008,kXapiInputClose=0x10009,
     kXapiInputGetState=0x1000a,kXapiInputSetState=0x1000b,kXapiInputGetCapabilities=0x1000c,kGraphicsClear=0x1000d,kViewportTraceEnter=0x1000e,kViewportTraceLeave=0x1000f,kGraphicsBlockOnTime=0x10010,kGraphicsVBlank=0x10011,kStartupTextTrace=0x10012,
     kFiberRead32=0x10013,kFiberWrite32=0x10014;
-constexpr uint32_t kLightingMaterialTrace=0x10015,kLightingLightTrace=0x10016,kLightingEnableTrace=0x10017,
-    kLightingBackMaterialTrace=0x10018;
+constexpr uint32_t kLightingMaterialTrace=0x10015,kLightingLightTrace=0x10016,kLightingEnableTrace=0x10017;
 constexpr uint32_t kGraphicsRefillScratch=0x10018;
+// 0x10018 belongs to kGraphicsRefillScratch (8a801a8 briefly reused it for the
+// back-material observer, which would have swallowed push-buffer refills).
+constexpr uint32_t kLightingBackMaterialTrace=0x1001a,
+    kGraphicsVBlankCallbackTrace=0x1001b,  // D3DDevice_SetVerticalBlankCallback observation
+    kGraphicsDrawUP=0x1001c;               // D3DDevice_DrawVerticesUP (dispatched as |0x1000)
+namespace detail {
+constexpr bool UniqueIds(std::initializer_list<uint32_t> ids){
+    for(auto a=ids.begin();a!=ids.end();++a)for(auto b=a+1;b!=ids.end();++b)if(*a==*b)return false;
+    return true;
+}
+}
+static_assert(detail::UniqueIds({kGraphicsCreate,kGraphicsDraw,kGraphicsDrawIndexed,kGraphicsSwap,kXapiLaunchImage,
+    kHulkAllocatorStop,kMissingGuestEntry,kXapiInitDevices,kXapiInputOpen,kXapiInputClose,kXapiInputGetState,
+    kXapiInputSetState,kXapiInputGetCapabilities,kGraphicsClear,kViewportTraceEnter,kViewportTraceLeave,
+    kGraphicsBlockOnTime,kGraphicsVBlank,kStartupTextTrace,kFiberRead32,kFiberWrite32,kLightingMaterialTrace,
+    kLightingLightTrace,kLightingEnableTrace,kGraphicsRefillScratch,kLightingBackMaterialTrace,
+    kGraphicsVBlankCallbackTrace,kGraphicsDrawUP,kGraphicsDraw|0x1000u,kGraphicsDrawIndexed|0x1000u,
+    kGraphicsDrawUP|0x1000u}),"host callback IDs must be unique");
 constexpr uint32_t kSoundCreate=0x10400;
 constexpr uint32_t kSoundReleaseDevice=0x10401;
 constexpr uint32_t kSoundSpeaker=0x10402;

@@ -13,6 +13,8 @@ def main():
     source=(root/"native/xbe_d3d8_entry_guard.cpp").read_text()
     names=set(re.findall(r"^(?:SOUND_HOOK|SOUND_STOP|STREAM_CREATE|LIGHT_OBSERVER|CRT_UNARY)\(([A-Za-z0-9_]+)[,)]",source,re.M))
     names.update(("Direct3D_CreateDevice","DSound_StreamVtable","DSound_StreamVtable2","crt_pow"))
+    # Compile the user-pointer draw adapter hook as well (needs the draw tables).
+    names.update(("D3DDevice_DrawVerticesUP","D3D_Streams","D3D_RenderState","D3D_DeferredTextureState"))
     boundary=(root/"native/xbe_graphics_boundary.h").read_text()
     ids=set(re.findall(r"\b(kSound\w+)\s*=",boundary))
     hooks=set(re.findall(r"^(?:SOUND_HOOK|STREAM_CREATE)\(\w+,(kSound\w+),",source,re.M))

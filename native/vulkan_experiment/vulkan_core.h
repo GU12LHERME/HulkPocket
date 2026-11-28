@@ -66,7 +66,9 @@ struct VulkanCore{
     VkCommandPool pool{};VkCommandBuffer cmd{};
     gpu::ImageMemory images;
     std::unique_ptr<gpu::FrameFences<1>> fence;
-    static constexpr unsigned BatchLimit=4;
+    // Draws per synchronous submit. RP6 (6013d48): 2459 submits, each a GPU round
+    // trip; 4 per batch made busy scenes pay one wait per four draws.
+    static constexpr unsigned BatchLimit=16;
     static constexpr VkDeviceSize ExtraSlotLimit=2*1024*1024;
     Buffer verts,indices,uniform,vertex_constants,readback,staging,depth_readback,stencil_readback;
     std::array<Buffer,BatchLimit-1> extra_verts{},extra_indices{};

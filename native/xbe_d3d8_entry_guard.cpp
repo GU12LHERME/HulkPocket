@@ -51,6 +51,7 @@ constexpr bool Stdcall(std::string_view name){
         ctx.eax<0x84000000u&&!(ctx.eax&4095u))return;
     if((id==(hulkpocket::kGraphicsDraw|0x1000u)||id==(hulkpocket::kGraphicsDrawIndexed|0x1000u))&&
         uint64_t(original_esp)+16==ctx.esp&&ctx.eax==0)return;
+    if(id==(hulkpocket::kGraphicsDrawUP|0x1000u)&&uint64_t(original_esp)+20==ctx.esp&&ctx.eax==0)return;
     if(!sampled)log();
     throw std::runtime_error("D3D8 guest device integration checkpoint");
 }
@@ -188,6 +189,9 @@ DRAW_HOOK(D3DDevice_DrawIndexedVertices,hulkpocket::kGraphicsDrawIndexed|0x1000u
 #else
 HOOK(D3DDevice_DrawIndexedVertices,hulkpocket::kGraphicsDrawIndexed)
 #endif
+#endif
+#if HAS_D3DDevice_DrawVerticesUP && HAS_D3D_Streams && HAS_D3D_RenderState && HAS_D3D_DeferredTextureState
+DRAW_HOOK(D3DDevice_DrawVerticesUP,hulkpocket::kGraphicsDrawUP|0x1000u)
 #endif
 #if HAS_D3DDevice_Swap
 HOOK(D3DDevice_Swap,hulkpocket::kGraphicsSwap)
@@ -399,6 +403,9 @@ LIGHT_OBSERVER(D3DDevice_SetMaterial,kLightingMaterialTrace)
 #endif
 #if HAS_D3DDevice_SetBackMaterial
 LIGHT_OBSERVER(D3DDevice_SetBackMaterial,kLightingBackMaterialTrace)
+#endif
+#if HAS_D3DDevice_SetVerticalBlankCallback
+LIGHT_OBSERVER(D3DDevice_SetVerticalBlankCallback,kGraphicsVBlankCallbackTrace)
 #endif
 #if HAS_D3DDevice_SetLight
 LIGHT_OBSERVER(D3DDevice_SetLight,kLightingLightTrace)

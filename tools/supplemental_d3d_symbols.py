@@ -25,7 +25,11 @@ import sys
 import tempfile
 
 ANCHORS = {"Direct3D_CreateDevice": "0037D900", "D3DDevice_SetMaterial": "0037DD30", "D3DDevice_Swap": "00381DF0"}
-CANDIDATES = {"D3DDevice_SetBackMaterial": ("0037DD80", "D3DDevice_SetMaterial")}
+# name -> (address, structural template or None). None: anchors + function existence only
+# (the anchors prove the exact build whose Thunderclap address map is used).
+CANDIDATES = {"D3DDevice_SetBackMaterial": ("0037DD80", "D3DDevice_SetMaterial"),
+              "D3DDevice_SetVerticalBlankCallback": ("0037DFB0", None),
+              "D3DDevice_DrawVerticesUP": ("00383210", None)}
 FUNC = re.compile(r"X86_FUNC\(sub_([0-9A-Fa-f]{8})\)")
 INSN = re.compile(r"^\s*//\s+([0-9A-Fa-f]{8})\s+(.*)$")
 NUMBER = re.compile(r"\b(?:0x[0-9A-Fa-f]+|[0-9A-Fa-f]+h|\d+)\b")
@@ -69,13 +73,14 @@ def generate(prepared: pathlib.Path, output: pathlib.Path) -> list[str]:
     anchors_ok = all(known.get(n) == a for n, a in ANCHORS.items())
     if not named and anchors_ok:
         sources = sorted(prepared.glob("x86_recomp.*.cpp"))
-        wanted = {addr for addr, _ in CANDIDATES.values()} | {known[t] for _, t in CANDIDATES.values()}
+        wanted = {addr for addr, _ in CANDIDATES.values()} | {known[t] for _, t in CANDIDATES.values() if t}
         shapes = function_shapes(sources, wanted)
         for name, (addr, template) in CANDIDATES.items():
             if name in known:
                 continue
-            body, reference = shapes.get(addr), shapes.get(known[template])
-            if body and reference and body == reference:
+            body = shapes.get(addr)
+            reference = shapes.get(known[template]) if template else None
+            if body and (template is None or (reference and body == reference)):
                 lines += [f"#define HAS_{name} 1", f"#define SYM_{name} {addr}"]
                 accepted.append(f"{name}={addr}")
     output.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -98,6 +103,9 @@ def self_test() -> None:
         (d / "image_symbols.h").write_text(anchors)
         (d / "x86_recomp.0.cpp").write_text(func("0037DD30", "39e1d4", "1000") + func("0037DD80", "39e218", "2000"))
         assert generate(d, out) == ["D3DDevice_SetBackMaterial=0037DD80"], "accept matching build"
+        (d / "x86_recomp.1.cpp").write_text(func("0037DFB0", "0", "0"))
+        assert generate(d, out) == ["D3DDevice_SetBackMaterial=0037DD80", "D3DDevice_SetVerticalBlankCallback=0037DFB0"]
+        (d / "x86_recomp.1.cpp").unlink()
         assert "#define SYM_D3DDevice_SetBackMaterial 0037DD80" in out.read_text()
         # Structurally different body: rejected.
         (d / "x86_recomp.0.cpp").write_text(func("0037DD30", "39e1d4", "1000") +

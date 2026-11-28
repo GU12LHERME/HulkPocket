@@ -26,6 +26,13 @@ void call(X86Context& c, uint8_t* base,XbeKernelSession::Callback cb,
     assert(c.esp==old);
 }
 int entry(X86Context* c,uint8_t* base,uint32_t addr,XbeKernelSession::Callback cb) {
+    if(addr==0x13100){
+        // Vertical blank callback (__cdecl, one D3DVBLANKDATA* argument).
+        const auto data=memory->Read32(c->esp+4);
+        assert(data&&memory->Read32(data)==memory->Read32(0x12f00)+1);
+        memory->Write32(0x12f00,memory->Read32(0x12f00)+1);
+        c->esp+=4;return 0;  // pop the return address only
+    }
     if(addr==0x13000){
         assert(memory->Read32(c->esp+4)==0x12500);
         assert(memory->Read32(c->esp+8)==0x12345678);
@@ -216,6 +223,26 @@ int entry(X86Context* c,uint8_t* base,uint32_t addr,XbeKernelSession::Callback c
     assert(c->eax==1&&memory->Read32(0x12580)==0x1111&&memory->Read32(0x12584)==0x2222);
     assert(memory->Read32(0x12588)==1&&memory->Read32(0x12504)==0);
     call(*c,base,cb,159,{0x12540,0,0,0,0});assert(c->eax==0&&memory->Read32(0x12544)==0);
+    // Vertical blank callback: registered by observation (no stack change),
+    // delivered at 60 Hz where DPCs are serviced, capped after a stall,
+    // nothing delivered once unregistered.
+    memory->Write32(0x12f00,0);
+    // LIGHT_OBSERVER passes a copy of the guest context; arguments stay on the stack.
+    auto observe=[&](uint32_t callback){
+        X86Context copy=*c;copy.esp-=8;memory->Write32(copy.esp,0);memory->Write32(copy.esp+4,callback);
+        cb(copy,base,kGraphicsVBlankCallbackTrace);
+    };
+    observe(0x13100);
+    std::this_thread::sleep_for(std::chrono::milliseconds(90));
+    call(*c,base,cb,103,{});
+    {
+        const auto delivered=memory->Read32(0x12f00);
+        assert(delivered>=2&&delivered<=4);
+        observe(0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        call(*c,base,cb,103,{});
+        assert(memory->Read32(0x12f00)==delivered);
+    }
     // Original XDK can inline KeInitializeEvent. Exercise an actual
     // complete header without registering it through ordinal 108.
     constexpr uint32_t inline_event=0x125c0;

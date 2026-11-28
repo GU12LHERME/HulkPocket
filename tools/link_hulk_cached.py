@@ -99,14 +99,14 @@ def main():
             header_text = (prepared / "image_symbols.h").read_text() + (work / "hulk_verified_d3d_symbols.h").read_text()
             named = bool(re.search(r"^#define IMAGE_NAMED 1$", header_text, re.M))
             for hook in ("Direct3D_CreateDevice", "D3DDevice_DrawVertices",
-                         "D3DDevice_DrawIndexedVertices", "D3DDevice_Swap", "D3DDevice_Clear",
+                         "D3DDevice_DrawIndexedVertices", "D3DDevice_DrawVerticesUP", "D3DDevice_Swap", "D3DDevice_Clear",
                          "D3DDevice_BlockUntilVerticalBlank", "XLaunchNewImageA",
                          "XInitDevices", "XInputOpen", "XInputClose", "XInputGetState",
                          "XInputSetState", "XInputGetCapabilities",
                          "crt_sin", "crt_cos", "crt_tan", "crt_asin", "crt_acos",
                          "crt_atan", "crt_sqrt", "crt_log", "crt_log10", "crt_pow",
                          "_CIacos", "_CIasin",
-                         "D3DDevice_SetMaterial", "D3DDevice_SetBackMaterial", "D3DDevice_SetLight", "D3DDevice_LightEnable",
+                         "D3DDevice_SetMaterial", "D3DDevice_SetBackMaterial", "D3DDevice_SetVerticalBlankCallback", "D3DDevice_SetLight", "D3DDevice_LightEnable",
                          "D3DDevice_SetRenderState_Simple",
                          "D3DDevice_SetRenderStateNotInline",
                          "D3DDevice_SetTextureStageStateNotInline",

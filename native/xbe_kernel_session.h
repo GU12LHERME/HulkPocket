@@ -513,8 +513,62 @@ private:
     // Cooperative DPC delivery: execute one guest callback at a kernel safe
     // point, on the current guest context's stack, with isolated registers.
     // This is not a separate Xbox interrupt thread or an IRQL emulation.
+    // Vertical blank callback (D3DDevice_SetVerticalBlankCallback). The XDK
+    // driver calls it at DISPATCH_LEVEL once per 60 Hz vertical blank with a
+    // D3DVBLANKDATA* (__cdecl). Hulk registers 0x31ACC0, which counts vblanks
+    // for its present pacing (d3dDisplay::vfunc_14: 0 -> wait twice, 1 -> once,
+    // >=2 -> no wait); without delivery every frame waited two vblanks. Vblanks
+    // use the same monotonic 60 Hz phase as BlockUntilVerticalBlank and are
+    // delivered where DPCs are serviced; a burst is capped after long stalls.
+    // DrawVerticesUP staging (contiguous memory + vertex buffer header).
+    static constexpr uint32_t kUpRingBytes=1u<<20;
+    uint32_t up_ring_=0,up_header_=0;
+    static constexpr int64_t kVblankPeriodNs=16666667;
+    static constexpr uint64_t kVblankBurst=4;
+    uint32_t vblank_callback_=0,vblank_data_=0;
+    uint64_t vblank_delivered_=0,vblank_calls_=0,vblank_dropped_=0;
+    static uint64_t VblankIndex(){
+        return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count())/uint64_t(kVblankPeriodNs);
+    }
+    bool RegisterVblankCallback(uint32_t callback){
+        if(callback&&!mem_.IsCommitted(callback,1))return false;
+        if(callback&&!vblank_data_){
+            vblank_data_=pool_.Allocate(16);
+            if(!vblank_data_)return false;
+            const uint32_t zero[4]={};mem_.Write(vblank_data_,zero,sizeof(zero));
+        }
+        vblank_callback_=callback;vblank_delivered_=VblankIndex();
+        return true;
+    }
+    void DeliverVblanks(X86Context& cpu,std::unique_lock<std::mutex>& lock){
+        if(!vblank_callback_||!entry_||dpc_running_||Irql(cpu)>=2)return;
+        const auto due=VblankIndex();
+        if(due<=vblank_delivered_)return;
+        if(due-vblank_delivered_>kVblankBurst){vblank_dropped_+=due-vblank_delivered_-kVblankBurst;vblank_delivered_=due-kVblankBurst;}
+        while(vblank_delivered_<due){
+            if(cpu.esp<16||!mem_.IsCommitted(cpu.esp-16,16))throw std::runtime_error("No vblank callback stack");
+            ++vblank_delivered_;++vblank_calls_;
+            // D3DVBLANKDATA {VBlank, Swap, Flags}: count since registration.
+            const uint32_t data[3]={uint32_t(vblank_calls_),0,0};mem_.Write(vblank_data_,data,sizeof(data));
+            X86Context nested=cpu;nested.esp-=8;
+            const uint32_t args[]={0,vblank_data_};mem_.Write(nested.esp,args,sizeof(args));
+            dpc_running_=true;auto old_irql=Irql(cpu);Irql(cpu)=2;
+            auto old_ordinal=fault_ordinal,old_return=fault_return,old_stack=fault_stack;
+            const auto callback=vblank_callback_;
+            lock.unlock();
+            int status=0;
+            try{status=entry_(&nested,mem_.Base(),callback,Dispatch);}
+            catch(...){lock.lock();Irql(cpu)=old_irql;dpc_running_=false;cv_.notify_all();throw;}
+            lock.lock();Irql(cpu)=old_irql;dpc_running_=false;cv_.notify_all();
+            fault_ordinal=old_ordinal;fault_return=old_return;fault_stack=old_stack;
+            // __cdecl: the callback pops only its return address.
+            if(status||nested.esp!=cpu.esp-4)throw std::runtime_error("Vblank callback failed or violated cdecl ABI");
+        }
+    }
     void ServiceDpc(X86Context& cpu,std::unique_lock<std::mutex>& lock){
         ServiceTimers();
+        DeliverVblanks(cpu,lock);
         if(dpc_running_||dpc_queue_.empty()||Irql(cpu)>=2)return;
         auto d=dpc_queue_.front();
         if(!ValidDpc(d))throw std::runtime_error("Invalid queued DPC storage");
@@ -1249,6 +1303,43 @@ private:
 #else
                 throw std::runtime_error("D3D clear requires GLES backend");
 #endif
+            }
+            case kGraphicsDrawUP|0x1000u: {
+                // D3DDevice_DrawVerticesUP(prim, vertex count, vertices, stride),
+                // used by the title's framebuffer effects (full-screen XYZRHW quads).
+                // As in the pinned MIT XboxXBERecomp runtime (d3d8.cpp DrawUp), copy
+                // the vertices to contiguous memory, point stream 0 at a vertex buffer
+                // header holding its physical address for the draw, then restore
+                // stream 0. The validated DrawVertices path does the rest.
+                Check(cpu,4);
+                const auto prim=Arg(cpu,0),count=Arg(cpu,1),source=Arg(cpu,2),stride=Arg(cpu,3);
+                const uint64_t bytes=uint64_t(count)*stride;
+                if(!count||!stride||stride>65536||bytes>kUpRingBytes||!mem_.IsCommitted(source,uint32_t(bytes))||
+                   !cpu.eax||!mem_.IsCommitted(cpu.eax,16*12))
+                    throw std::runtime_error("Invalid DrawVerticesUP request");
+                if(!up_ring_){
+                    up_ring_=physical_.Allocate(kUpRingBytes,0,0x03ffffffu,4096);
+                    up_header_=pool_.Allocate(20);
+                    if(!up_ring_||up_ring_<0x80000000u||!up_header_)throw std::runtime_error("DrawVerticesUP staging unavailable");
+                    const uint32_t header[5]={1,up_ring_-0x80000000u,0,0,0};
+                    mem_.Write(up_header_,header,sizeof(header));
+                }
+                std::vector<uint8_t> staged(static_cast<size_t>(bytes));
+                mem_.Read(source,staged.data(),staged.size());
+                mem_.Write(up_ring_,staged.data(),staged.size());
+                const uint32_t streams=cpu.eax;
+                uint32_t saved[3];mem_.Read(streams,saved,sizeof(saved));
+                const uint32_t patched[3]={stride,saved[1],up_header_};
+                mem_.Write(streams,patched,sizeof(patched));
+                struct Restore {XboxGuestAddressSpace& m;uint32_t at;uint32_t (&v)[3];~Restore(){m.Write(at,v,sizeof(v));}} restore{mem_,streams,saved};
+                X86Context nested=cpu;nested.esp-=16;
+                const uint32_t frame[4]={mem_.Read32(cpu.esp),prim,0,count};
+                if(!mem_.IsCommitted(nested.esp,16))throw std::runtime_error("No DrawVerticesUP stack");
+                mem_.Write(nested.esp,frame,sizeof(frame));
+                Call(nested,kGraphicsDraw|0x1000u,lock);
+                if(nested.esp!=cpu.esp)throw std::runtime_error("DrawVerticesUP draw violated stack ABI");
+                cpu.ecx=nested.ecx;cpu.edx=nested.edx;
+                Ret(cpu,4,nested.eax);return;
             }
             case kGraphicsDraw|0x1000u: case kGraphicsDrawIndexed|0x1000u: {
                 Check(cpu,3);
@@ -2364,6 +2455,8 @@ private:
     void Stop() {
         { std::lock_guard<std::mutex> lock(lock_); stopping_=true; cv_.notify_all(); }
         Join();
+        if(vblank_data_)std::fprintf(stderr,"HULK VBLANK SUMMARY callback=%08X calls=%llu dropped=%llu\n",
+            vblank_callback_,(unsigned long long)vblank_calls_,(unsigned long long)vblank_dropped_);
     }
 public:
     XbeKernelSession(XboxGuestAddressSpace& mem,uint32_t base,uint32_t size,
@@ -2395,6 +2488,17 @@ public:
         auto& session=*active_;
         // Pure observation: do not pause, service DPCs, consume stack args
         // or touch the original CPU context while a guest routine is active.
+        // Pure observation of D3DDevice_SetVerticalBlankCallback(callback);
+        // the original routine still runs. Delivery: DeliverVblanks.
+        if(ordinal==kGraphicsVBlankCallbackTrace){
+            auto& mem=session.mem_;
+            if(mem.IsCommitted(cpu.esp,8)){
+                const auto callback=mem.Read32(cpu.esp+4);
+                const bool ok=session.RegisterVblankCallback(callback);
+                std::fprintf(stderr,"HULK VBLANK callback=%08X accepted=%u\n",callback,unsigned(ok));
+            }
+            return;
+        }
         if(ordinal==kLightingMaterialTrace||ordinal==kLightingBackMaterialTrace||ordinal==kLightingLightTrace||ordinal==kLightingEnableTrace){
 #ifdef HULK_ENABLE_GLES_DEVICE_PROBE
             auto* live=session.live_d3d_.get();

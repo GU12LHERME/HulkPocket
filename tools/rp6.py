@@ -161,7 +161,8 @@ def summarize(report: str, extra: dict | None = None) -> dict:
     if m:
         s["audio_underruns"] = int(m.group(1))
     for key, pat in (("renderer", r"^HULK RENDERER (.*)$"), ("observers", r"^HULK OBSERVERS (.*)$"),
-                     ("automation", r"^HULK AUTOMATION (.*)$"), ("vulkan_device", r"^Vulkan device: (.*)$")):
+                     ("automation", r"^HULK AUTOMATION (.*)$"), ("vulkan_device", r"^Vulkan device: (.*)$"),
+                     ("vblank", r"^HULK VBLANK SUMMARY (.*)$")):
         m = re.search(pat, report, re.M)
         if m:
             s[key] = m.group(1).strip()
