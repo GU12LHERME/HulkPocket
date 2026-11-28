@@ -87,6 +87,7 @@ struct Nv2aConstantCursor {
     std::bitset<136*4> program_seen{};
     uint32_t program_word=0,program_start=0,execution_mode=0;
     bool program_load_seen=false,program_start_seen=false,execution_mode_seen=false,context_write=false;
+    bool execution_range_priv=false;
     bool TextureReady(unsigned stage)const{
         return texture_words.at(stage)==3&&texture_dirty.at(stage)&&
             (texture_dirty.at(stage)==3||texture_control.at(stage));
@@ -174,8 +175,17 @@ inline void ApplyNv2aState(gpu::State& state,Nv2aConstantCursor& cursor,
     for(auto [m,v]:methods){
         if(capture_combiner){
             if(m==0x1e94){
-                if(v!=0&&v!=2&&v!=4)throw std::logic_error("Unsupported NV2A transform execution mode");
-                next.execution_mode=v;next.execution_mode_seen=true;simple[m/4]=v;continue;
+                // NV097_SET_TRANSFORM_EXECUTION_MODE (nxdk nv_regs.h): bits 0-1 MODE
+                // (0 fixed, 2 program), bits 2+ RANGE_MODE (0 user, 1 priv). PRIV only
+                // widens the program's constant window to all 192 registers, which the
+                // translation already exposes (cbuffer c[192], captured vsc[192]); the
+                // XDK selects it in 192-constant mode (RP6 b83886a stopped on it).
+                if(v!=0&&v!=2&&v!=4&&v!=6){
+                    char detail[80];std::snprintf(detail,sizeof(detail),"Unsupported NV2A transform execution mode %08X",v);
+                    throw std::logic_error(detail);
+                }
+                next.execution_mode=v&3u;next.execution_range_priv=(v&4u)!=0;
+                next.execution_mode_seen=true;simple[m/4]=v;continue;
             }
             if(m==0x1e98){
                 if(v)throw std::logic_error("NV2A vertex context writes not integrated");

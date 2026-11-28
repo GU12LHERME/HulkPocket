@@ -536,6 +536,18 @@ int main(int argc,char** argv){
         if(guest_state.vs->program!=original)throw std::runtime_error("NV2A vertex upload differs");
         f.Draw(argv[1],false,false,false,false,&guest_state,false,&assembled,true);
         Expect("captured NV2A vertex program",f.Pixel(32,32),{0,64,255,255});
+        // Program mode with the privileged (192-constant) range, as the XDK emits it.
+        hulkpocket::ApplyNv2aState(guest_state,cursor,{{0x1e94,6}},true);
+        if(hulkpocket::CaptureNv2aVertexProgram(cursor,2)!=original||!cursor.execution_range_priv)
+            throw std::runtime_error("Privileged-range program mode not captured");
+        f.Draw(argv[1],false,false,false,false,&guest_state,false,&assembled,true);
+        Expect("captured NV2A vertex program, priv range",f.Pixel(32,32),{0,64,255,255});
+        {
+            bool rejected=false;
+            try{hulkpocket::ApplyNv2aState(guest_state,cursor,{{0x1e94,3}},true);}
+            catch(const std::logic_error& e){rejected=std::string(e.what()).find("00000003")!=std::string::npos;}
+            if(!rejected)throw std::runtime_error("Invalid transform mode accepted or not reported");
+        }
         hulkpocket::ApplyNv2aState(guest_state,cursor,{{0x1e94,0}},true);
         bool wrong_mode=false;
         try{(void)hulkpocket::CaptureNv2aVertexProgram(cursor,2);}catch(const std::logic_error&){wrong_mode=true;}
