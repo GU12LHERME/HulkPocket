@@ -241,18 +241,20 @@ public:
         auto rt=Surface(color),zs=Surface(depth);
         if(!color||Read(uint64_t(color)+8)||(depth&&Read(uint64_t(depth)+8)))
             throw std::logic_error("Invalid or locked live render target");
-        auto check=[&](const gpu::Surface& s,uint32_t format){
+        // Color may be a smaller effect target (Vulkan auxiliary core); depth,
+        // when bound, is the framebuffer-sized main depth.
+        auto check=[&](const gpu::Surface& s,uint32_t format,bool smaller_ok){
             gpu::TextureDesc d{};
-            if(!gpu::DescribeSurface(s,d)||!d.linear||d.format!=format||
-               d.depth!=1||d.levels!=1||d.width!=framebuffer_w_||d.height!=framebuffer_h_||
-               d.pitch<uint64_t(d.width)*4)
+            if(!gpu::DescribeSurface(s,d)||!d.linear||d.format!=format||d.depth!=1||d.levels!=1||
+               !d.width||!d.height||(smaller_ok?(d.width>framebuffer_w_||d.height>framebuffer_h_):
+               (d.width!=framebuffer_w_||d.height!=framebuffer_h_))||d.pitch<uint64_t(d.width)*4)
                 throw std::logic_error("Unsupported live Vulkan surface layout");
             gpu::CheckedGuestRange(d.data,uint64_t(d.pitch)*d.height);
             return d;
         };
-        const auto c=check(rt,0x12);
+        const auto c=check(rt,0x12,true);
         if(depth){
-            const auto z=check(zs,0x2e);
+            const auto z=check(zs,0x2e,false);
             if(uint64_t(c.data)<uint64_t(z.data)+uint64_t(z.pitch)*z.height&&
                uint64_t(z.data)<uint64_t(c.data)+uint64_t(c.pitch)*c.height)
                 throw std::logic_error("Live Vulkan color/depth overlap");
@@ -279,7 +281,7 @@ public:
         const bool has_depth=state_.zs.header!=0;
         if(has_depth){
             if(!gpu::DescribeSurface(state_.zs,depth)||!depth.linear||depth.format!=0x2e||
-               depth.depth!=1||depth.levels!=1||depth.width!=color.width||depth.height!=color.height||
+               depth.depth!=1||depth.levels!=1||depth.width<color.width||depth.height<color.height||
                depth.pitch<uint64_t(depth.width)*4)
                 throw std::logic_error("Captured NV2A depth surface disagrees with guest layout");
             gpu::CheckedGuestRange(depth.data,uint64_t(depth.pitch)*depth.height);

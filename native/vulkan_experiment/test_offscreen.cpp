@@ -688,6 +688,39 @@ int main(int argc,char** argv){
                    bridge.Present(surface)!=3||bridge_mem.Read32(0x80110000+(32*64+32)*4)!=0x80ff00ff)
                     throw std::runtime_error("Vulkan restored frame mismatch");
             }
+            // Auxiliary effect target (smaller extent, color only, as the title's
+            // 320x240/160x120 effects): render there, return to the main target;
+            // the auxiliary color must reach guest memory and the main frame stay.
+            {
+                gpu::ScopedGuestMemory scope(bridge_mem);
+                constexpr uint32_t aux=0x20140;
+                bridge_mem.Write32(aux,0x50000);bridge_mem.Write32(aux+4,0x11c000);
+                bridge_mem.Write32(aux+12,0x00011221);bridge_mem.Write32(aux+16,31|(31<<12)|(1<<24));
+                // D3DVIEWPORT8 {X,Y,Width,Height,MinZ,MaxZ} for each target, as the title sets it.
+                auto viewport=[&](uint32_t w,uint32_t h){
+                    const uint32_t vp[6]={0,0,w,h,std::bit_cast<uint32_t>(0.f),std::bit_cast<uint32_t>(1.f)};
+                    bridge_mem.Write(0x20180,vp,sizeof(vp));call("D3DDevice_SetViewport",{0x20180});
+                };
+                call("D3DDevice_SetRenderTarget",{aux,0});viewport(32,32);
+                call("D3DDevice_Clear",{0,0,0xf0,0xff00ff00,std::bit_cast<uint32_t>(1.f),0});
+                call("D3DDevice_DrawVertices",{5,0,3});
+                call("D3DDevice_SetRenderTarget",{surface,0});viewport(64,64);
+                if(bridge.Present(surface)!=4)throw std::runtime_error("Present after auxiliary target");
+                if(bridge_mem.Read32(0x8011c000)!=0xff00ff00||bridge_mem.Read32(0x8011c000+(16*32+16)*4)!=0x80ff00ff)
+                    throw std::runtime_error("Auxiliary target color not written back");
+                if(backend.ReadPixel(32,32)!=std::array<uint8_t,4>{255,0,255,128}||
+                   bridge_mem.Read32(0x80110000+(32*64+32)*4)!=0x80ff00ff||bridge_mem.Read32(0x80110000)!=0xff0000ff)
+                    throw std::runtime_error("Main frame disturbed by auxiliary target");
+                // Depth tests on an auxiliary target are rejected, not ignored.
+                call("D3DDevice_SetRenderTarget",{aux,0});viewport(32,32);
+                auto st=bridge.Snapshot();st.rs[gpu::kRsZEnable]=1;
+                bool rejected=false;
+                try{gpu::Assembled as{};if(gpu::Assemble(st,5,0,3,nullptr,as))backend.DrawAssembled(st,5,0,3,nullptr,as);}
+                catch(const std::logic_error&){rejected=true;}
+                if(!rejected)throw std::runtime_error("Auxiliary depth test accepted");
+                call("D3DDevice_SetRenderTarget",{surface,0});viewport(64,64);
+                std::printf("auxiliary target: 32x32 effect pass written back, main frame intact (%s)\n",backend.PerfCounters().c_str()+1);
+            }
             // Feed two actual Xbox texture headers and a final combiner
             // through the live capture path, not direct fixture bindings.
             {

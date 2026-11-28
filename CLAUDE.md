@@ -84,6 +84,7 @@ Gradle on Windows can fail with `Unable to establish loopback connection` (JDK A
 ## References and anticipation
 
 - `docs/thunderclap-api-coverage.md` (regenerate with `python tools/thunderclap_gap.py --thunderclap <WSL ~/hulk-pc/thunderclap via \\wsl.localhost> --markdown docs/thunderclap-api-coverage.md`): every platform API the title calls (per Thunderclap) vs what HulkPocket intercepts. Check it before device runs to anticipate blockers (e.g. `D3DDevice_DrawVerticesUP`, `SetVerticalBlankCallback`, visibility tests). Thunderclap's code license is unverified: use its docs/addresses as facts, never copy code.
+- Live renderer coverage to keep in mind (see docs/vulkan-runtime-experiment.md): vblank callback delivery, DrawVerticesUP adapter, auxiliary color-only effect targets (one VulkanCore per smaller extent, data through guest memory), two-sided lighting via the title's SetBackMaterial. Host callback IDs live in native/xbe_graphics_boundary.h and are checked unique at compile time.
 - RX 6600: reachable from WSL only via Mesa `dzn` (Vulkan on D3D12), which Ubuntu 24.04's Mesa does not ship; a native Windows build needs MSVC. Not installed by decision; lavapipe (CI) and the Adreno 740 (rp6) are the validation targets.
 
 ## Limits

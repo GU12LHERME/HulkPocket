@@ -18,6 +18,96 @@ class VulkanBridgeBackend final:public gpu::Backend {
     std::array<DepthBacking,VulkanCore::DepthSlots> depth_backings_{};
     unsigned depth_slot_=0;
     bool depth_valid_=false,stencil_valid_=false,rotated_=false;
+    // Auxiliary color-only render targets. Thunderclap measured the title's
+    // gameplay effects using 320x240 and two 160x120 targets (blur chain) plus
+    // a 640x480 copy; the main core is fixed to the framebuffer extent with its
+    // depth slots and rotation. Each smaller extent gets its own VulkanCore;
+    // data moves through checked guest memory (the main frame is written back
+    // when an auxiliary target is entered, the auxiliary color when it is left),
+    // so the main core's textures see effect results through the content cache.
+    // Depth/stencil use on an auxiliary target is rejected explicitly.
+    struct AuxTarget {std::unique_ptr<VulkanCore> core;gpu::Surface target{};uint32_t address=0,pitch=0;bool dirty=false;};
+    std::map<std::pair<uint32_t,uint32_t>,AuxTarget> aux_;
+    AuxTarget* active_aux_=nullptr;
+    uint64_t aux_entries_=0;
+    bool AuxExtent(const gpu::Surface& s,gpu::TextureDesc& d)const{
+        return s.header&&gpu::DescribeSurface(s,d)&&d.linear&&d.format==0x12&&d.depth==1&&d.levels==1&&
+               d.width&&d.height&&(d.width!=core_.W||d.height!=core_.H)&&d.width<=core_.W&&d.height<=core_.H&&
+               d.pitch>=uint64_t(d.width)*4;
+    }
+    void StoreAux(AuxTarget& a){
+        if(a.dirty&&a.core&&a.core->frame_valid)StoreColor(a.target,a.core->ColorPixels(),a.core->W,a.core->H);
+        a.dirty=false;
+    }
+    // Leave the active auxiliary target: its color becomes visible in guest memory.
+    void SettleAux(){
+        if(!active_aux_)return;
+        auto& a=*active_aux_;active_aux_=nullptr;
+        StoreAux(a);
+    }
+    AuxTarget& EnterAux(const gpu::Surface& s,const gpu::TextureDesc& d){
+        const uint64_t bytes=uint64_t(d.pitch)*d.height;
+        gpu::CheckedGuestRange(d.data,bytes);
+        if(DepthOverlap(d.data,bytes)||(target_.header&&Overlap(d.data,bytes,address_,uint64_t(pitch_)*core_.H)))
+            throw std::logic_error("Vulkan auxiliary target aliases main color or depth");
+        auto& a=aux_[{d.width,d.height}];
+        if(active_aux_!=&a){
+            SettleAux();
+            // Effects sample the main frame through guest memory.
+            if(target_.header&&core_.frame_valid)Writeback();
+            core_.FlushBatch();
+            ++aux_entries_;
+        }
+        if(!a.core){a.core=std::make_unique<VulkanCore>();a.core->Init(d.width,d.height);}
+        if(a.target.header!=s.header||a.address!=d.data||a.pitch!=d.pitch){
+            StoreAux(a);
+            a.core->FlushBatch();a.core->frame_valid=false;a.core->readback_valid=false;
+            a.target=s;a.address=d.data;a.pitch=d.pitch;
+        }
+        active_aux_=&a;
+        return a;
+    }
+    void EnsureAuxColor(AuxTarget& a){
+        if(a.core->frame_valid)return;
+        a.core->RestoreColor(gpu::CheckedGuestRange(a.address,uint64_t(a.pitch)*a.core->H),a.pitch);
+    }
+    void ClearAux(const gpu::TextureDesc& d,const gpu::State& s,uint32_t count,const uint8_t* rects,uint32_t flags,uint32_t color){
+        if(flags&3)throw std::logic_error("Vulkan auxiliary target depth/stencil clear unsupported");
+        std::vector<VkClearRect> regions;
+        for(unsigned i=0;i<count;++i){
+            int32_t r[4];std::memcpy(r,rects+size_t(i)*16,16);
+            if(r[0]<0||r[1]<0||r[2]<r[0]||r[3]<r[1]||uint32_t(r[2])>d.width||uint32_t(r[3])>d.height)
+                throw std::invalid_argument("Vulkan clear rectangle outside auxiliary target");
+            if(r[2]!=r[0]&&r[3]!=r[1])regions.push_back({{{r[0],r[1]},{uint32_t(r[2]-r[0]),uint32_t(r[3]-r[1])}},0,1});
+        }
+        if(count&&regions.empty())return;
+        auto& a=EnterAux(s.rt,d);
+        if(!count&&(flags&0xf0)==0xf0&&!a.core->frame_valid)a.core->ClearFrame(0xf3,color,1,0,regions);
+        else{EnsureAuxColor(a);a.core->ClearFrame(flags,color,1,0,regions);}
+        a.dirty=true;
+    }
+    void DrawAux(const gpu::TextureDesc& d,const gpu::State& s,const gpu::Assembled& as){
+        if(s.rs[gpu::kRsZEnable]||s.rs[gpu::kRsStencilEnable])
+            throw std::logic_error("Vulkan auxiliary target with depth/stencil test unsupported");
+        auto& a=EnterAux(s.rt,d);
+        auto& c=*a.core;
+        EnsureAuxColor(a);
+        const bool screen=(s.vs&&!s.vs->program.empty())||(!(s.vs_handle&1)&&(s.vs_handle&0xe)==4);
+        (void)GuestViewRegion(s,c.W,c.H,screen);
+        for(unsigned i=0;i<4;++i)if(s.textures[i]){
+            gpu::TextureDesc t{};
+            if(!gpu::Describe(s.textures[i],t)||!t.depth)throw std::logic_error("Vulkan bridge requires supported color texture");
+            const auto bytes=t.depth>1?CheckedVolumeBytes(t):gpu::TotalSize(t);
+            if(Overlap(t.data,bytes,a.address,uint64_t(a.pitch)*c.H))
+                throw std::logic_error("Vulkan auxiliary target sampled while rendering to it");
+            if(DepthOverlap(t.data,bytes))throw std::logic_error("Vulkan depth texture on auxiliary target unsupported");
+            uint32_t palette=s.palettes[i]?gpu::PhysicalResourceAddress(gpu::ReadGuest32(uint64_t(s.palettes[i])+4)):0;
+            c.UploadGuestTexture(s.textures[i],i,palette);
+            c.SetSampler(i,s);
+        }
+        c.Draw({},false,false,false,false,&s,false,&as,true,true,true);
+        a.dirty=true;
+    }
     struct SavedColor {uint32_t address=0,pitch=0;};
     std::array<SavedColor,16> saved_{};unsigned saved_next_=0;
     bool Saved(uint32_t address,uint32_t pitch)const{
@@ -87,6 +177,7 @@ class VulkanBridgeBackend final:public gpu::Backend {
         }
     }
     void Target(const gpu::Surface& s){
+        SettleAux();
         gpu::TextureDesc d{};
         if(!s.header||!gpu::DescribeSurface(s,d)||!d.linear||d.format!=0x12||
            d.width!=core_.W||d.height!=core_.H||d.depth!=1||d.levels!=1||d.pitch<uint64_t(d.width)*4)
@@ -135,6 +226,7 @@ public:
     bool Init(uint32_t w,uint32_t h)override{core_.Init(w,h);return true;}
     void Clear(const gpu::State& s,uint32_t count,const uint8_t* rects,uint32_t flags,uint32_t color,float z,uint32_t stencil)override{
         if(count>4096||(count&&!rects))throw std::invalid_argument("Invalid Vulkan clear rectangles");
+        if(gpu::TextureDesc aux{};AuxExtent(s.rt,aux)){ClearAux(aux,s,count,rects,flags,color);return;}
         std::vector<VkClearRect> regions;
         for(unsigned i=0;i<count;++i){
             int32_t r[4];std::memcpy(r,rects+size_t(i)*16,16);
@@ -178,6 +270,7 @@ public:
     void DrawAssembled(const gpu::State& s,uint32_t,uint32_t,uint32_t,const uint8_t*,const gpu::Assembled& a)override{
         if(!a.vertex_count||!(a.regs&1)||!a.buffer_count)
             throw std::invalid_argument("Invalid prepared Vulkan geometry");
+        if(gpu::TextureDesc aux{};AuxExtent(s.rt,aux)){DrawAux(aux,s,a);return;}
         Target(s.rt);
         EnsureColor();
         const bool screen=(s.vs&&!s.vs->program.empty())||(!(s.vs_handle&1)&&(s.vs_handle&0xe)==4);
@@ -237,6 +330,7 @@ public:
             gpu::CheckedGuestRange(d.data,uint64_t(d.pitch)*d.height);
             return d;
         };
+        SettleAux();
         auto a=describe(src),b=describe(dst);
         struct Region{uint32_t x,y,w,h,dx,dy;};
         std::vector<Region> regions;
@@ -289,14 +383,15 @@ public:
         char line[448];
         std::snprintf(line,sizeof(line),
             " vk_submits=%llu batches=%llu shaders=%zu/%zu/%zu pipelines=%llu/%llu tex_decodes=%llu tex_cache=%llu/%llu raw_hits=%llu samplers=%llu/%llu"
-            " t_submit_ms=%.1f t_decode_ms=%.1f t_shader_ms=%.1f t_pipeline_ms=%.1f",
+            " t_submit_ms=%.1f t_decode_ms=%.1f t_shader_ms=%.1f t_pipeline_ms=%.1f aux_targets=%zu aux_entries=%llu",
             (unsigned long long)core_.queue_submissions,(unsigned long long)core_.draw_batches,
             core_.shaders.Compiled(),core_.shaders.Hits(),core_.shaders.Evicted(),
             (unsigned long long)core_.pipeline_creates,(unsigned long long)core_.pipeline_hits,
             (unsigned long long)core_.texture_decodes,(unsigned long long)core_.texture_cache_hits,
             (unsigned long long)core_.texture_cache_evictions,(unsigned long long)core_.raw_texture_hits,
             (unsigned long long)core_.sampler_creates,(unsigned long long)core_.sampler_cache_hits,
-            core_.us_submit/1000.0,core_.us_decode/1000.0,core_.us_shader/1000.0,core_.us_pipeline/1000.0);
+            core_.us_submit/1000.0,core_.us_decode/1000.0,core_.us_shader/1000.0,core_.us_pipeline/1000.0,
+            aux_.size(),(unsigned long long)aux_entries_);
         return line;
     }
     std::array<uint8_t,4> ReadPixel(uint32_t x,uint32_t y){if(!core_.frame_valid||x>=core_.W||y>=core_.H)throw std::out_of_range("Invalid Vulkan pixel read");return core_.Pixel(x,y);}
@@ -315,6 +410,7 @@ public:
     void Present(const gpu::Surface& front)override{ReadbackColor(front);++presented_frames_;}
     void Sync(uint32_t data,uint32_t size)override{
         if(!size)return;
+        if(active_aux_&&Overlap(data,size,active_aux_->address,uint64_t(active_aux_->pitch)*active_aux_->core->H))SettleAux();
         for(unsigned slot=0;slot<depth_backings_.size();++slot){
             const auto& e=depth_backings_[slot];
             if(!e.header||!Overlap(data,size,e.address,uint64_t(e.pitch)*core_.H))continue;
@@ -325,7 +421,7 @@ public:
         if(target_.header&&uint64_t(data)<uint64_t(address_)+uint64_t(pitch_)*core_.H&&uint64_t(address_)<uint64_t(data)+size)Writeback();
     }
     void SyncLate(uint32_t data)override{Sync(data,1);}
-    void Flush()override{core_.FlushBatch();}
+    void Flush()override{core_.FlushBatch();if(active_aux_)active_aux_->core->FlushBatch();}
     uint32_t Fence()override{Flush();return gpu::Backend::Fence();}
     void WaitFence(uint32_t)override{Flush();}
     void WaitResource(uint32_t)override{Flush();}
@@ -333,6 +429,7 @@ public:
     void SetGamma(const uint8_t*)override{throw std::logic_error("Vulkan gamma not integrated");}
     void ClearReport()override{
         if(!core_.visibility_query)throw std::logic_error("Precise Vulkan visibility query unavailable");
+        SettleAux();
         core_.FlushBatch();core_.visible_pixels=0;
     }
     void GetReport(uint32_t address)override{
