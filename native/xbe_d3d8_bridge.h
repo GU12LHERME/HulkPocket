@@ -925,7 +925,12 @@ public:
         const bool packed=allow_fixed&&state_.vs&&!program;
         const bool general_fvf=allow_fixed&&!state_.vs&&SupportedVulkanFixedFvf(fvf);
         const bool normal=packed?state_.vs->inputs[2].stream>=0:general_fvf&&(fvf&0x10);
-        const bool lighting=state_.rs[gpu::kRsLighting]!=0;
+        // D3DRS_LIGHTING drives only the fixed vertex pipeline; a vertex
+        // program computes its own colors and NV2A ignores the lighting
+        // enable in program mode. The title leaves it set across programmable
+        // draws (RP6 c62b5eb, frame 553). The replay copy zeroes rs, and only
+        // fixed lit draws forward lighting states (below), so nothing leaks.
+        const bool lighting=state_.rs[gpu::kRsLighting]!=0&&!program;
         const auto two_sided=state_.rs[gpu::kRsTwoSidedLighting];
         // Ordered checks; the failing clause is named in the report so a
         // device run identifies the exact missing feature.

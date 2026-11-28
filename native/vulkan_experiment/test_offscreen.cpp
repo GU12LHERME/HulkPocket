@@ -1535,6 +1535,13 @@ int main(int argc,char** argv){
                 bridge.SyncFixedDiffuseShader(device,true);
                 bridge.ReplayCapturedShaderDiagnostic(5,0,3,0,true);
                 Expect("explicit zero reserved constant",backend.ReadPixel(32,32),{0,128,0,255});
+                // A stale D3DRS_LIGHTING must not affect a vertex program draw
+                // (no normal, material or light is needed or consulted).
+                auto lit=bridge.Snapshot();lit.rs[kRsLighting]=1;
+                bridge.AdoptLiveSetters(lit);
+                bridge.ReplayCapturedShaderDiagnostic(5,0,3,0,true);
+                Expect("vertex program ignores fixed lighting enable",backend.ReadPixel(32,32),{0,128,0,255});
+                lit.rs[kRsLighting]=0;bridge.AdoptLiveSetters(lit);
             }
             std::puts("PASS D3D8 bridge Clear/Draw/Present -> Vulkan -> Xbox memory and rotation");
         }
