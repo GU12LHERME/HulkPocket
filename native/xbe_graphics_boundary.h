@@ -18,7 +18,8 @@ constexpr uint32_t kGraphicsRefillScratch=0x10018;
 // back-material observer, which would have swallowed push-buffer refills).
 constexpr uint32_t kLightingBackMaterialTrace=0x1001a,
     kGraphicsVBlankCallbackTrace=0x1001b,  // D3DDevice_SetVerticalBlankCallback observation
-    kGraphicsDrawUP=0x1001c;               // D3DDevice_DrawVerticesUP (dispatched as |0x1000)
+    kGraphicsDrawUP=0x1001c,               // D3DDevice_DrawVerticesUP (dispatched as |0x1000)
+    kGraphicsCopyRects=0x1001d;            // D3DDevice_CopyRects (checked linear ARGB8 copy)
 namespace detail {
 constexpr bool UniqueIds(std::initializer_list<uint32_t> ids){
     for(auto a=ids.begin();a!=ids.end();++a)for(auto b=a+1;b!=ids.end();++b)if(*a==*b)return false;
@@ -31,7 +32,7 @@ static_assert(detail::UniqueIds({kGraphicsCreate,kGraphicsDraw,kGraphicsDrawInde
     kGraphicsBlockOnTime,kGraphicsVBlank,kStartupTextTrace,kFiberRead32,kFiberWrite32,kLightingMaterialTrace,
     kLightingLightTrace,kLightingEnableTrace,kGraphicsRefillScratch,kLightingBackMaterialTrace,
     kGraphicsVBlankCallbackTrace,kGraphicsDrawUP,kGraphicsDraw|0x1000u,kGraphicsDrawIndexed|0x1000u,
-    kGraphicsDrawUP|0x1000u}),"host callback IDs must be unique");
+    kGraphicsDrawUP|0x1000u,kGraphicsCopyRects}),"host callback IDs must be unique");
 constexpr uint32_t kSoundCreate=0x10400;
 constexpr uint32_t kSoundReleaseDevice=0x10401;
 constexpr uint32_t kSoundSpeaker=0x10402;

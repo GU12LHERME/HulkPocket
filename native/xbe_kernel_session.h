@@ -168,11 +168,11 @@ private:
                 const double n=perf_frames;
                 const auto hooks=perf_readback_us+perf_window_us+perf_diag_us+perf_draw_us+perf_wait_us+perf_vblank_us;
                 std::fprintf(stderr,"D3D PERF frames=%u elapsed_ms=%.3f fps=%.2f frame_ms=%.3f readback_ms=%.3f window_ms=%.3f post_ms=%.3f"
-                    " draw_ms=%.3f draws=%.1f geom_ms=%.3f gpu_wait_ms=%.3f vblank_sleep_ms=%.3f guest_ms=%.3f%s\n",
+                    " draw_ms=%.3f draws=%.1f geom_ms=%.3f gpu_wait_ms=%.3f vblank_sleep_ms=%.3f guest_ms=%.3f copies=%u%s\n",
                     perf_frames,elapsed/1000.0,elapsed?n*1000000.0/elapsed:0.0,elapsed/1000.0/n,
                     perf_readback_us/1000.0/n,perf_window_us/1000.0/n,perf_diag_us/1000.0/n,
                     perf_draw_us/1000.0/n,perf_draws/n,perf_geom_us/1000.0/n,perf_wait_us/1000.0/n,perf_vblank_us/1000.0/n,
-                    elapsed>hooks?(elapsed-hooks)/1000.0/n:0.0,PreviewPerfCounters(backend).c_str());
+                    elapsed>hooks?(elapsed-hooks)/1000.0/n:0.0,copy_calls,PreviewPerfCounters(backend).c_str());
                 perf_start=end;perf_frames=0;perf_readback_us=perf_window_us=perf_diag_us=0;
                 perf_draw_us=perf_wait_us=perf_vblank_us=perf_geom_us=0;perf_draws=0;
             }
@@ -188,7 +188,7 @@ private:
                 catch(const std::exception& ex){std::fprintf(stderr,"D3D SWAP BITMAP FAILED: %s\n",ex.what());}
             }
         }
-        unsigned identical_frames=0,clear_calls=0,viewport_trace_enters=0;
+        unsigned identical_frames=0,clear_calls=0,viewport_trace_enters=0,copy_traces=0,copy_calls=0;
         bool viewport_trace_sampled=false;
         const unsigned diagnostic_draw_limit=expanded_preview
             ?DiagnosticBudget("HULK_DRAW_LIMIT",kVulkanPreviewDrawsPerFrame,kVulkanPreviewMaxDrawsPerFrame)
@@ -1340,6 +1340,31 @@ private:
                 if(nested.esp!=cpu.esp)throw std::runtime_error("DrawVerticesUP draw violated stack ABI");
                 cpu.ecx=nested.ecx;cpu.edx=nested.edx;
                 Ret(cpu,4,nested.eax);return;
+            }
+            case kGraphicsCopyRects: {
+                // D3DDevice_CopyRects(src, rects, count, dst, points): the frame
+                // copy behind the title's refraction pass and framebuffer effects
+                // (Thunderclap graphics-backend.md section 12). The XDK body would
+                // blit on NV2A 2D subchannels; the bridge copies checked linear
+                // ARGB8 surfaces and writes the active target back first.
+                Check(cpu,5);
+#ifdef HULK_ENABLE_GLES_DEVICE_PROBE
+                if(default_trace_||!live_d3d_||live_d3d_->owner!=cpu.thread_handle)
+                    throw std::runtime_error("D3D copy without owned live device");
+                auto& live=*live_d3d_;
+                DrainLivePush(live);
+                SyncLiveTargets(live);
+                if(live.copy_traces<8){
+                    ++live.copy_traces;
+                    std::fprintf(stderr,"D3D COPYRECTS caller=%08X src=%08X rects=%08X count=%u dst=%08X points=%08X\n",
+                        mem_.Read32(cpu.esp),Arg(cpu,0),Arg(cpu,1),Arg(cpu,2),Arg(cpu,3),Arg(cpu,4));
+                }
+                ++live.copy_calls;
+                live.bridge.Call("D3DDevice_CopyRects",cpu,D3dAbi::Stdcall(5));
+                cpu.eax=0;return;
+#else
+                throw std::runtime_error("D3D copy requires a live device");
+#endif
             }
             case kGraphicsDraw|0x1000u: case kGraphicsDrawIndexed|0x1000u: {
                 Check(cpu,3);

@@ -13,6 +13,11 @@ database does not name it. The symbol is emitted only when, locally:
 - sub_0037DD80 exists in the generated code and its disassembly comments are
   structurally identical to D3DDevice_SetMaterial (only numbers differ).
 
+D3DDevice_SetVerticalBlankCallback (0x0037DFB0), D3DDevice_DrawVerticesUP
+(0x00383210) and D3DDevice_CopyRects (0x0037F3B0, the frame copy behind the
+refraction pass and framebuffer effects) come from the same Thunderclap
+imports.h map and are accepted on the anchors plus function existence.
+
 Writes a header with HAS_/SYM_ defines to a work directory outside the
 cached object fingerprint. Prints addresses only, never code.
 """
@@ -29,7 +34,8 @@ ANCHORS = {"Direct3D_CreateDevice": "0037D900", "D3DDevice_SetMaterial": "0037DD
 # (the anchors prove the exact build whose Thunderclap address map is used).
 CANDIDATES = {"D3DDevice_SetBackMaterial": ("0037DD80", "D3DDevice_SetMaterial"),
               "D3DDevice_SetVerticalBlankCallback": ("0037DFB0", None),
-              "D3DDevice_DrawVerticesUP": ("00383210", None)}
+              "D3DDevice_DrawVerticesUP": ("00383210", None),
+              "D3DDevice_CopyRects": ("0037F3B0", None)}
 # Generated code defines X86_FUNC(__imp__sub_ADDR) plus X86_WEAK_FUNC(sub_ADDR, __imp__sub_ADDR);
 # the weak alias is what a strong guest hook replaces. 5b23947 matched only
 # X86_FUNC(sub_ADDR), so no real image ever produced a supplemental symbol.
@@ -115,6 +121,11 @@ def self_test() -> None:
         assert generate(d, out) == ["D3DDevice_SetBackMaterial=0037DD80"], "accept matching build"
         (d / "x86_recomp.1.cpp").write_text(func("0037DFB0", "0", "0"))
         assert generate(d, out) == ["D3DDevice_SetBackMaterial=0037DD80", "D3DDevice_SetVerticalBlankCallback=0037DFB0"]
+        # CopyRects (Thunderclap imports.h 0x0037F3B0): anchors + existence.
+        (d / "x86_recomp.2.cpp").write_text(func("0037F3B0", "0", "0"))
+        assert generate(d, out) == ["D3DDevice_SetBackMaterial=0037DD80", "D3DDevice_SetVerticalBlankCallback=0037DFB0",
+                                    "D3DDevice_CopyRects=0037F3B0"]
+        (d / "x86_recomp.2.cpp").unlink()
         (d / "x86_recomp.1.cpp").unlink()
         assert "#define SYM_D3DDevice_SetBackMaterial 0037DD80" in out.read_text()
         # Structurally different body: rejected.

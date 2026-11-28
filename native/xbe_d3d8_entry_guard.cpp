@@ -52,6 +52,7 @@ constexpr bool Stdcall(std::string_view name){
     if((id==(hulkpocket::kGraphicsDraw|0x1000u)||id==(hulkpocket::kGraphicsDrawIndexed|0x1000u))&&
         uint64_t(original_esp)+16==ctx.esp&&ctx.eax==0)return;
     if(id==(hulkpocket::kGraphicsDrawUP|0x1000u)&&uint64_t(original_esp)+20==ctx.esp&&ctx.eax==0)return;
+    if(id==hulkpocket::kGraphicsCopyRects&&uint64_t(original_esp)+24==ctx.esp&&ctx.eax==0)return;
     if(!sampled)log();
     throw std::runtime_error("D3D8 guest device integration checkpoint");
 }
@@ -192,6 +193,12 @@ HOOK(D3DDevice_DrawIndexedVertices,hulkpocket::kGraphicsDrawIndexed)
 #endif
 #if HAS_D3DDevice_DrawVerticesUP && HAS_D3D_Streams && HAS_D3D_RenderState && HAS_D3D_DeferredTextureState
 DRAW_HOOK(D3DDevice_DrawVerticesUP,hulkpocket::kGraphicsDrawUP|0x1000u)
+#endif
+// D3DDevice_CopyRects(src, rects, count, dst, points): the XDK body blits
+// through NV2A 2D objects on nonzero subchannels, which the push decoder
+// rejects. The bridge performs the checked copy instead.
+#if HAS_D3DDevice_CopyRects
+HOOK(D3DDevice_CopyRects,hulkpocket::kGraphicsCopyRects)
 #endif
 #if HAS_D3DDevice_Swap
 HOOK(D3DDevice_Swap,hulkpocket::kGraphicsSwap)

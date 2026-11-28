@@ -15,6 +15,7 @@ def main():
     names.update(("Direct3D_CreateDevice","DSound_StreamVtable","DSound_StreamVtable2","crt_pow"))
     # Compile the user-pointer draw adapter hook as well (needs the draw tables).
     names.update(("D3DDevice_DrawVerticesUP","D3D_Streams","D3D_RenderState","D3D_DeferredTextureState"))
+    names.add("D3DDevice_CopyRects")
     boundary=(root/"native/xbe_graphics_boundary.h").read_text()
     ids=set(re.findall(r"\b(kSound\w+)\s*=",boundary))
     hooks=set(re.findall(r"^(?:SOUND_HOOK|STREAM_CREATE)\(\w+,(kSound\w+),",source,re.M))
