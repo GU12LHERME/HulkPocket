@@ -5,6 +5,17 @@
 namespace hulkpocket::vkexp {
 // First real Backend ABI integration. Synchronous, offscreen and strict:
 // unsupported guest commands fail rather than silently corrupting frames.
+// Surface facts for rejection messages, so one device report names the
+// exact format/extent the title used (diagnostic text only).
+inline std::string SurfaceText(const gpu::Surface& s){
+    gpu::TextureDesc d{};char b[160];
+    if(!s.header||!gpu::DescribeSurface(s,d)){
+        std::snprintf(b,sizeof(b)," [header=%08X format=%08X undescribed]",s.header,s.format);return b;
+    }
+    std::snprintf(b,sizeof(b)," [header=%08X fmt=%02X linear=%d %ux%u pitch=%u levels=%u depth=%u data=%08X]",
+        s.header,d.format,int(d.linear),d.width,d.height,d.pitch,d.levels,d.depth,d.data);
+    return b;
+}
 class VulkanBridgeBackend final:public gpu::Backend {
     VulkanCore core_;
     gpu::Surface target_{};
@@ -72,7 +83,8 @@ class VulkanBridgeBackend final:public gpu::Backend {
         a.core->RestoreColor(gpu::CheckedGuestRange(a.address,uint64_t(a.pitch)*a.core->H),a.pitch);
     }
     void ClearAux(const gpu::TextureDesc& d,const gpu::State& s,uint32_t count,const uint8_t* rects,uint32_t flags,uint32_t color){
-        if(flags&3)throw std::logic_error("Vulkan auxiliary target depth/stencil clear unsupported");
+        if(flags&3)throw std::logic_error("Vulkan auxiliary target depth/stencil clear unsupported: flags="+
+            std::to_string(flags)+SurfaceText(s.rt));
         std::vector<VkClearRect> regions;
         for(unsigned i=0;i<count;++i){
             int32_t r[4];std::memcpy(r,rects+size_t(i)*16,16);
@@ -88,7 +100,8 @@ class VulkanBridgeBackend final:public gpu::Backend {
     }
     void DrawAux(const gpu::TextureDesc& d,const gpu::State& s,const gpu::Assembled& as){
         if(s.rs[gpu::kRsZEnable]||s.rs[gpu::kRsStencilEnable])
-            throw std::logic_error("Vulkan auxiliary target with depth/stencil test unsupported");
+            throw std::logic_error("Vulkan auxiliary target with depth/stencil test unsupported: zenable="+
+                std::to_string(s.rs[gpu::kRsZEnable])+" stencil="+std::to_string(s.rs[gpu::kRsStencilEnable])+SurfaceText(s.rt));
         auto& a=EnterAux(s.rt,d);
         auto& c=*a.core;
         EnsureAuxColor(a);
@@ -181,7 +194,8 @@ class VulkanBridgeBackend final:public gpu::Backend {
         gpu::TextureDesc d{};
         if(!s.header||!gpu::DescribeSurface(s,d)||!d.linear||d.format!=0x12||
            d.width!=core_.W||d.height!=core_.H||d.depth!=1||d.levels!=1||d.pitch<uint64_t(d.width)*4)
-            throw std::invalid_argument("Unsupported Vulkan bridge target");
+            throw std::invalid_argument("Unsupported Vulkan bridge target"+SurfaceText(s)+
+                " framebuffer="+std::to_string(core_.W)+"x"+std::to_string(core_.H));
         gpu::CheckedGuestRange(d.data,uint64_t(d.pitch)*d.height);
         if(DepthOverlap(d.data,uint64_t(d.pitch)*core_.H))
             throw std::logic_error("Vulkan color target aliases depth");
@@ -326,7 +340,7 @@ public:
             if(!gpu::DescribeSurface(s,d)||!d.linear||d.format!=0x12||d.depth!=1||d.levels!=1||
                !d.width||!d.height||d.width>4096||d.height>4096||d.pitch<uint64_t(d.width)*4||
                uint64_t(d.pitch)*d.height>64*1024*1024)
-                throw std::invalid_argument("Unsupported Vulkan copy surface");
+                throw std::invalid_argument("Unsupported Vulkan copy surface"+SurfaceText(s));
             gpu::CheckedGuestRange(d.data,uint64_t(d.pitch)*d.height);
             return d;
         };
@@ -354,8 +368,11 @@ public:
         };
         auto active=[&](const gpu::TextureDesc& d){
             if(!target_.header||!overlap(d.data,uint64_t(d.pitch)*d.height,address_,uint64_t(pitch_)*core_.H))return false;
-            if(d.data!=address_||d.pitch!=pitch_||d.width!=core_.W||d.height!=core_.H)
-                throw std::logic_error("Unsupported Vulkan partial target alias");
+            if(d.data!=address_||d.pitch!=pitch_||d.width!=core_.W||d.height!=core_.H){
+                char b[128];std::snprintf(b,sizeof(b),": copy %08X pitch=%u %ux%u, target %08X pitch=%u %ux%u",
+                    d.data,d.pitch,d.width,d.height,address_,pitch_,core_.W,core_.H);
+                throw std::logic_error(std::string("Unsupported Vulkan partial target alias")+b);
+            }
             EnsureColor();
             return true;
         };

@@ -990,6 +990,19 @@ int main(int argc,char** argv){
                 call("D3DDevice_CopyRects",{copy_surface,copy_rect,1,copy_surface,copy_point});
                 if(bridge_mem.Read32(0x80116004)!=0xff010203||bridge_mem.Read32(0x80116008)!=0xff040506)
                     throw std::runtime_error("Overlapping Vulkan copy corrupted source");
+                {
+                    // A rejected copy names the surface facts (diagnostic text only).
+                    bridge_mem.Write32(copy_surface+12,0x00011e21); // LIN_X8R8G8B8
+                    std::string why;
+                    try{call("D3DDevice_CopyRects",{surface,0,0,copy_surface,0});}
+                    catch(const std::invalid_argument& e){why=e.what();}
+                    std::printf("rejected copy: %s\n",why.c_str());
+                    if(why.find("Unsupported Vulkan copy surface")==std::string::npos||
+                       why.find("header=00020600")==std::string::npos||why.find("fmt=1E")==std::string::npos||
+                       why.find("64x64")==std::string::npos)
+                        throw std::runtime_error("Rejected copy lacks surface facts");
+                    bridge_mem.Write32(copy_surface+12,0x00011221);
+                }
                 // Active render target as a 64x64 linear texture: GPU
                 // snapshot must see newest color, not stale guest memory.
                 auto feedback=bridge.Snapshot();

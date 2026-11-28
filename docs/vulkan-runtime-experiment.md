@@ -392,3 +392,7 @@ What changed:
 - The hook fixture in xbe-startup-layout now compiles the override in both named and address-keyed modes.
 
 Copies the bridge does not support (scaled, swizzled, depth, partial target alias, any format other than LIN_A8R8G8B8) still stop with their named reason. The copy is CPU-staged; measure its cost on the RP6 before optimizing it.
+
+## Diagnostic detail on copy and target rejections (PC only, messages only)
+
+The copy and auxiliary-target paths connected above have not run on the RP6. When they reject something, the message now names the surface, so one report says exactly what the title used: `[header=... fmt=.. linear=. WxH pitch=.. levels=. depth=. data=...]` (or `undescribed`). This applies to `Unsupported Vulkan copy surface`, `Unsupported Vulkan bridge target` (plus the framebuffer extent), `Unsupported Vulkan partial target alias` (copy vs target address/pitch/extent) and the two auxiliary-target depth/stencil rejections (flags, or ZENABLE/STENCILENABLE values). The text is built only when the exception is thrown, and the accept/reject conditions are unchanged. `test_offscreen` rejects a LIN_X8R8G8B8 copy and checks the message: `Unsupported Vulkan copy surface [header=00020600 fmt=1E linear=1 64x64 pitch=256 levels=1 depth=1 data=80116000]`.
