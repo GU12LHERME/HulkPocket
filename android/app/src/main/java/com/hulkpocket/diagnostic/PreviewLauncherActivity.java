@@ -131,6 +131,35 @@ public final class PreviewLauncherActivity extends Activity {
         if(h[0]!=127||h[1]!='E'||h[2]!='L'||h[3]!='F'||h[4]!=2||h[5]!=1||h[16]!=3||h[17]!=0||(h[18]&255)!=183||h[19]!=0)throw new IOException("Módulo não é ELF ARM64 compartilhado");
         return p;
     }
+    // Why the app's processes ended (Android 11+). A native crash or a kill by
+    // the system leaves no line in the preview report (it is flushed every 2 s),
+    // so the export appends the system's record: reason, description, memory
+    // and, for native crashes, the tombstone text (bounded).
+    private String exitHistory(){
+        StringBuilder s=new StringBuilder("\nProcess exit history (Android):\n");
+        if(android.os.Build.VERSION.SDK_INT<30){s.append("unavailable before Android 11\n");return s.toString();}
+        try{
+            android.app.ActivityManager am=(android.app.ActivityManager)getSystemService(ACTIVITY_SERVICE);
+            java.util.List<android.app.ApplicationExitInfo> exits=am.getHistoricalProcessExitReasons(null,0,3);
+            for(android.app.ApplicationExitInfo e:exits){
+                s.append("exit time=").append(new java.util.Date(e.getTimestamp())).append(" process=").append(e.getProcessName())
+                 .append(" reason=").append(e.getReason()).append(" status=").append(e.getStatus())
+                 .append(" importance=").append(e.getImportance()).append(" pss_kb=").append(e.getPss()).append(" rss_kb=").append(e.getRss())
+                 .append(" description=").append(e.getDescription()).append('\n');
+                if(e.getReason()==android.app.ApplicationExitInfo.REASON_CRASH_NATIVE||e.getReason()==android.app.ApplicationExitInfo.REASON_ANR){
+                    try(InputStream trace=e.getTraceInputStream()){
+                        if(trace!=null){
+                            byte[] buf=new byte[64*1024];int total=0,n;
+                            while(total<buf.length&&(n=trace.read(buf,total,buf.length-total))>0)total+=n;
+                            s.append("trace (first ").append(total).append(" bytes):\n").append(new String(buf,0,total,java.nio.charset.StandardCharsets.UTF_8)).append('\n');
+                        }
+                    }
+                }
+            }
+            if(exits.isEmpty())s.append("none recorded\n");
+        }catch(Exception ex){s.append("unavailable: ").append(ex).append('\n');}
+        return s.toString();
+    }
     @Override protected void onActivityResult(int request,int result,Intent data){
         super.onActivityResult(request,result,data);
         if(result!=RESULT_OK||data==null||data.getData()==null||busy)return;
@@ -138,7 +167,9 @@ public final class PreviewLauncherActivity extends Activity {
         if(request==12){
             try(InputStream in=new FileInputStream(new File(root(),"preview-report.txt"));OutputStream out=getContentResolver().openOutputStream(uri,"wt")){
                 if(out==null)throw new IOException("Destino inacessível");
-                byte[] buf=new byte[8192];int n;while((n=in.read(buf))>0)out.write(buf,0,n);status.setText("Relatório exportado.");
+                byte[] buf=new byte[8192];int n;while((n=in.read(buf))>0)out.write(buf,0,n);
+                out.write(exitHistory().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                status.setText("Relatório exportado.");
             }catch(IOException ex){status.setText(ex.toString());}return;
         }
         if(request!=10&&request!=11)return;

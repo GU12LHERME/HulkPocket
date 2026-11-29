@@ -502,3 +502,23 @@ User report on Adreno 740 with "Coletar erros" enabled. The session ran into the
 - **Full PERF series:** the preview report now keeps every 60-frame window (up to 400) in its own section, not just the last.
 
 The next device run measures the effect and shows whether texture checks, readbacks (auxiliary targets and CopyRects) or queries dominate next. Nothing else was changed blind.
+
+## RP6 report d70d99d: app closed while saving; performance breakdown
+
+User report: the game closed when the user tried to save; performance did not change much. The preview report ends abruptly at frame 4480, with no `Guest stopped` line and no session summary, so the process died (native crash or system kill). The report is flushed every 2 s, which also lost the save attempt itself. The retained part shows XAPI enumerating `U:\` (QueryDirectory, three entries) and querying free space (FileFsSizeInformation, 5128606 free 16 KiB units), and both succeeded; no `XBOX SAVE` line was retained. Without the crash location, nothing was changed blind in the save path. The report export now appends the system's own record: ApplicationExitInfo (Android 11+, the RP6 runs 13) for the app's last three process exits, with reason, status, importance, PSS/RSS and description, plus the tombstone text (up to 64 KiB) for native crashes and ANRs. The next export says exactly where it died.
+
+Performance, now measured over 75 windows (about 4500 frames): average 20.6 fps, draw 27.7 ms for 264 draws, guest 15.8 ms. The 57 windows under 20 fps average draw 32.2 ms, 309 draws, guest 16.1 ms. The batch change worked: vk_submits fell from ~16 to ~8 per frame, and 62% of batches now close full (batch_full=15025 of 24032). Per frame: submit 5.6 ms, texture content checks 1.2 ms, readbacks 1.0 ms (1.85 per frame, from auxiliary-target entries and copies), decode 1.1 ms. That leaves about 18 ms of CPU draw-path time unexplained by GPU work. One concrete cost: `gpu::State` is 46.8 KB (32 KB of it is the 512-slot transform array), and the draw path copied it whole several times per draw:
+- **ApplyPush:** two copies per drain.
+- **SyncGuestDrawTables:** two copies.
+- **SyncFixedDiffuseShader:** two copies.
+- **Kernel Snapshot:** two copies.
+- **Every live render-state setter:** a Snapshot plus a trace copy.
+
+What changed:
+- **ApplyPush** edits the state in place with an 11 KB simple/vsc rollback.
+- **SyncGuestDrawTables** commits only rs/tss/streams.
+- **SyncFixedDiffuseShader** commits only the fields it sets (shader handles, texture modes, stage bump fields, textures, palettes, base vertex, seven matrices, viewport, supersample offsets).
+- **Live setters** run the trace on the bridge state in place (`ApplyLiveSetter`, `XbeD3dDefaultTrace::BindLive`).
+- **The kernel's draw-start copy** happens only for detailed captures, or on a declaration failure.
+
+Exception behaviour is unchanged: each path still commits nothing when it throws. The next run's PERF series shows the effect.

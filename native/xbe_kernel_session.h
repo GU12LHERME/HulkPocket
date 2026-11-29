@@ -17,6 +17,7 @@
 #include "hulk_preview_host.h"
 #include "hulk_frame_present.h"
 #include "hulk_collect.h"
+#include <optional>
 #include "xbe_resident_sections.h"
 #ifdef HULK_ENABLE_GLES_DEVICE_PROBE
 #include "xbe_d3d8_create_probe.h"
@@ -843,9 +844,12 @@ private:
                 // Preserve ordering with direct guest writes. Only supported
                 // state-only packets may be consumed; unknown ones stop.
                 DrainLivePush(live);
-                XbeD3dDefaultTrace trace(mem_,live.bridge.Snapshot(),live.TraceGraphics());
-                apply(trace);
-                live.bridge.AdoptLiveSetters(trace.State());
+                // In place on the bridge state: a Snapshot copy per setter cost
+                // two 46.8 KB copies per call (RP6 d70d99d guest time).
+                live.bridge.ApplyLiveSetter([&](gpu::State& s){
+                    XbeD3dDefaultTrace trace(mem_,s,live.TraceGraphics(),XbeD3dDefaultTrace::BindLive{});
+                    apply(trace);
+                });
             }
             Ret(cpu,n,0);return;
         }
@@ -1401,16 +1405,18 @@ private:
                         for(unsigned i=0;i<5;++i)std::fprintf(stderr,"D3D TEXTURE %u +%02X=%08X\n",st,4*i,mem_.Read32(p+4*i));
                 }
                 live.bridge.SyncGuestDrawTables(cpu.eax,cpu.ecx,cpu.edx);
-                auto state=live.bridge.Snapshot();
+                // A full state copy only for detailed captures (46.8 KB per draw otherwise).
+                std::optional<gpu::State> captured;
+                if(full_capture)captured=live.bridge.Snapshot();
                 if(full_capture)for(unsigned i=0;i<16;++i){
-                    auto st=state.streams[i];
+                    auto st=captured->streams[i];
                     std::fprintf(stderr,"D3D STREAM %u vb=%08X stride=%u\n",i,st.vb,st.stride);
                     if(st.vb)for(unsigned j=0;j<3;++j)std::fprintf(stderr,"D3D VB %u +%02X=%08X\n",i,j*4,mem_.Read32(st.vb+j*4));
                 }
                 if(full_capture)for(unsigned i=gpu::kRsDeferredFirst;i<gpu::kRsMax;++i)
-                    std::fprintf(stderr,"D3D DRAW RS %u=%08X\n",i,state.rs[i]);
+                    std::fprintf(stderr,"D3D DRAW RS %u=%08X\n",i,captured->rs[i]);
                 if(full_capture)for(unsigned st=0;st<4;++st)for(unsigned i=0;i<gpu::kTssCount;++i)
-                    std::fprintf(stderr,"D3D DRAW TSS %u %u=%08X\n",st,i,state.tss[st][i]);
+                    std::fprintf(stderr,"D3D DRAW TSS %u %u=%08X\n",st,i,captured->tss[st][i]);
                 DrainLivePush(live);
                 SyncLiveTargets(live);
                 uint32_t fvf=0;
@@ -1428,6 +1434,7 @@ private:
                         std::fprintf(stderr,"D3D DECLARATION FAILURE frame=%u draw=%u caller=%08X prim=%u args=%08X,%08X shader=%08X reason=%s\n",
                             live.diagnostic_swap_returns+1,live.diagnostic_draw_returns-live.draws_at_swap+1,
                             mem_.Read32(cpu.esp),Arg(cpu,0),Arg(cpu,1),Arg(cpu,2),ptr,ex.what());
+                        const auto fail_state=live.bridge.Snapshot(); // failure path only
                         if(ptr&&mem_.IsCommitted(ptr,0x114)){
                             std::fprintf(stderr,"D3D DECLARATION HEADER %08X %08X %08X %08X %08X\n",
                                 mem_.Read32(ptr),mem_.Read32(ptr+4),mem_.Read32(ptr+8),mem_.Read32(ptr+12),mem_.Read32(ptr+16));
@@ -1435,7 +1442,7 @@ private:
                                 auto a=ptr+0x14+16*i;
                                 std::fprintf(stderr,"D3D DECLARATION SLOT %u stream=%08X offset=%08X type=%08X extra=%08X vb=%08X stride=%u\n",
                                     i,mem_.Read32(a),mem_.Read32(a+4),mem_.Read32(a+8),mem_.Read32(a+12),
-                                    state.streams[i].vb,state.streams[i].stride);
+                                    fail_state.streams[i].vb,fail_state.streams[i].stride);
                             }
                         }
                     }

@@ -365,6 +365,12 @@ public:
     }
     // Transfer state-only setter updates without resetting render targets,
     // streams, shader constants or the pending NV2A constant cursor.
+    // Run a live setter trace on the bridge state in place (no state copy).
+    template<class F> void ApplyLiveSetter(F&& f){
+        std::lock_guard guard(lock_);
+        if(!initialized_||!state_.rt.header)throw std::logic_error("D3D targets not initialized");
+        f(state_);
+    }
     void AdoptLiveSetters(const gpu::State& captured){
         std::lock_guard guard(lock_);
         if(!initialized_||!state_.rt.header)throw std::logic_error("D3D targets not initialized");
@@ -380,29 +386,31 @@ public:
         gpu::CheckedGuestRange(streams,16*12);
         gpu::CheckedGuestRange(render,(gpu::kRsPsTextureModes+1)*4);
         gpu::CheckedGuestRange(texture,4*gpu::kTssCount*4);
-        auto next=state_;
+        // Only rs, tss and streams change: read them into locals and commit,
+        // instead of copying the whole 46.8 KB gpu::State twice per draw.
+        auto rs=state_.rs;auto tss=state_.tss;auto stream_table=state_.streams;
         for(uint32_t i=gpu::kRsDeferredFirst;i<gpu::kRsComplexFirst;++i)
-            next.rs[i]=Read(uint64_t(render)+i*4);
+            rs[i]=Read(uint64_t(render)+i*4);
         // D3DRS_PSTEXTUREMODES (136): the recompiled SetPixelShader copies the
         // definition's PSTextureModes here and the hooked setter mirrors the
         // title's own overrides into the same slot, so the guest table holds
         // what the replaced draw path would push to 0x1E70 (Cxbx-Reloaded
         // CxbxImpl_SetPixelShader notes the same copy; RP6 1cb2f07).
-        next.rs[gpu::kRsPsTextureModes]=Read(uint64_t(render)+gpu::kRsPsTextureModes*4);
-        ps_texture_modes_synced_=true;
+        rs[gpu::kRsPsTextureModes]=Read(uint64_t(render)+gpu::kRsPsTextureModes*4);
         for(unsigned st=0;st<4;++st)
             for(unsigned i=0;i<gpu::kTssBumpEnvMat00;++i)
-                next.tss[st][i]=Read(uint64_t(texture)+(st*gpu::kTssCount+i)*4);
+                tss[st][i]=Read(uint64_t(texture)+(st*gpu::kTssCount+i)*4);
         for(unsigned i=0;i<16;++i){
             auto base=uint64_t(streams)+12*i;
-            next.streams[i]={Read(base+8),Read(base)};
-            if(next.streams[i].vb){
-                gpu::CheckedGuestRange(next.streams[i].vb,12);
-                if(!next.streams[i].stride||next.streams[i].stride>65536)
+            stream_table[i]={Read(base+8),Read(base)};
+            if(stream_table[i].vb){
+                gpu::CheckedGuestRange(stream_table[i].vb,12);
+                if(!stream_table[i].stride||stream_table[i].stride>65536)
                     throw std::invalid_argument("Invalid guest stream stride");
             }
         }
-        state_=std::move(next);
+        state_.rs=rs;state_.tss=tss;state_.streams=stream_table;
+        ps_texture_modes_synced_=true;
     }
     // XDK 5849 shader object layout corroborated by Cxbx-Reloaded
     // X_D3DVertexShader / X_VERTEXSHADERINPUT. Accept only a declaration
@@ -644,7 +652,20 @@ public:
             packed=std::move(layout);fvf=ptr|1u;
         }
         if(!fvf)throw std::logic_error("Guest fixed vertex declaration not equivalent to supported diffuse or packed-normal layout");
-        auto next=state_;
+        // Only these fields change; committing them avoids copying the whole
+        // 46.8 KB gpu::State twice per draw (RP6 d70d99d: ~300 draws/frame,
+        // ~18 ms/frame of CPU draw time not explained by GPU work).
+        struct Pending {
+            uint32_t vs_handle=0;std::shared_ptr<gpu::VertexShader> vs;std::shared_ptr<gpu::PixelShader> ps;
+            uint32_t ps_modes=0;decltype(gpu::State::tss) tss{};
+            std::array<uint32_t,4> textures{},palettes{};uint32_t base_vertex=0;
+            std::array<std::array<float,16>,7> transforms{};std::array<unsigned,7> transform_slots{};unsigned transform_count=0;
+            gpu::Viewport viewport{};float ss_offset_x=0,ss_offset_y=0;
+        } next;
+        next.vs_handle=state_.vs_handle;next.vs=state_.vs;next.ps=state_.ps;
+        next.ps_modes=state_.rs[gpu::kRsPsTextureModes];next.tss=state_.tss;
+        next.textures=state_.textures;next.palettes=state_.palettes;next.base_vertex=state_.base_vertex;
+        next.viewport=state_.viewport;next.ss_offset_x=state_.ss_offset_x;next.ss_offset_y=state_.ss_offset_y;
         next.vs_handle=fvf;next.vs=std::move(packed);next.ps.reset();
         if(pixel){
             gpu::CheckedGuestRange(pixel,4);
@@ -667,14 +688,14 @@ public:
                 guest_def[54]=modes;
             }
             std::vector<uint32_t> from_def;
-            next.ps=CaptureNv2aCombiner(next,push_constants_,pixel,have_def?guest_def.data():nullptr,&from_def);
+            next.ps=CaptureNv2aCombiner(state_,push_constants_,pixel,have_def?guest_def.data():nullptr,&from_def);
             if(!from_def.empty()&&pixel_def_reports_.size()<16&&pixel_def_reports_.insert(pixel).second){
                 std::string regs;
                 for(auto m:from_def){char b[8];std::snprintf(b,sizeof(b),"%s%04X",regs.empty()?"":",",m);regs+=b;}
                 std::fprintf(stderr,"D3D PIXEL SHADER DEFINITION handle=%08X registers=%s (not pushed; taken from the title's definition)\n",
                     pixel,regs.c_str());
             }
-            next.rs[gpu::kRsPsTextureModes]=next.ps->def[54];
+            next.ps_modes=next.ps->def[54];
             for(unsigned st=0;st<4;++st){
                 auto mode=(next.ps->def[54]>>(5*st))&31;
                 const bool samples=mode==1||mode==2||mode==3||mode==6||mode==7||mode==0xf||mode==0x10;
@@ -718,8 +739,9 @@ public:
         for(unsigned tr=0;tr<=6;++tr){
             if(!capture_pixel&&tr>=2&&tr<=5)continue;
             auto pc=tr<2?tr+2:tr<6?tr+14:tr+250;
-            std::memcpy(next.transforms[pc].data(),gpu::CheckedGuestRange(uint64_t(device)+0xc60+64*tr,64),64);
-            for(float v:next.transforms[pc])if(!std::isfinite(v))
+            auto& matrix=next.transforms[next.transform_count];next.transform_slots[next.transform_count++]=pc;
+            std::memcpy(matrix.data(),gpu::CheckedGuestRange(uint64_t(device)+0xc60+64*tr,64),64);
+            for(float v:matrix)if(!std::isfinite(v))
                 throw std::invalid_argument("Nonfinite guest transform");
         }
         auto vp=uint64_t(device)+0xee0;
@@ -729,7 +751,12 @@ public:
         if(!std::isfinite(next.viewport.min_z)||!std::isfinite(next.viewport.max_z)||
            !std::isfinite(next.ss_offset_x)||!std::isfinite(next.ss_offset_y))
             throw std::invalid_argument("Nonfinite guest viewport");
-        state_=std::move(next);ViewportConstants(capture_pixel);return fvf;
+        state_.vs_handle=next.vs_handle;state_.vs=std::move(next.vs);state_.ps=std::move(next.ps);
+        state_.rs[gpu::kRsPsTextureModes]=next.ps_modes;state_.tss=next.tss;
+        state_.textures=next.textures;state_.palettes=next.palettes;state_.base_vertex=next.base_vertex;
+        for(unsigned i=0;i<next.transform_count;++i)state_.transforms[next.transform_slots[i]]=next.transforms[i];
+        state_.viewport=next.viewport;state_.ss_offset_x=next.ss_offset_x;state_.ss_offset_y=next.ss_offset_y;
+        ViewportConstants(capture_pixel);return fvf;
     }
     // Prove that the real stream can be assembled, even if later raster
     // translation must stop. No backend draw or guest return is implied.
@@ -1196,7 +1223,11 @@ public:
         // committing the scratch batch. Do not enable a draw just because
         // the image data decodes; sampler, shader and raster state still matter.
         auto methods=DecodeNv2aMethods(mem_,begin,end);
-        auto next=state_;auto cursor=push_constants_;
+        // The decoder changes only simple and vsc; keep a backup of those
+        // (11 KB) instead of copying the whole 46.8 KB state twice per drain.
+        auto& next=state_;const auto saved_simple=state_.simple;const auto saved_vsc=state_.vsc;
+        auto cursor=push_constants_;
+        try{
         gpu::ScopedGuestMemory scope(mem_);
         std::vector<Nv2aMethod> reports;
         if(capture_pixel){
@@ -1219,7 +1250,7 @@ public:
                 if(!collect_log.Enabled())throw;
                 // Collect mode: apply the packet method by method in order and
                 // drop only the ones the decoder rejects (named once each).
-                next=state_;cursor=push_constants_;
+                next.simple=saved_simple;next.vsc=saved_vsc;cursor=push_constants_;
                 for(auto method:state_methods){
                     try{ApplyNv2aState(next,cursor,{method},true);}
                     catch(const std::exception& e){
@@ -1257,7 +1288,8 @@ public:
             if(m==gpu::kMClearReport)backend_.ClearReport();
             else backend_.GetReport(gpu::PhysicalResourceAddress(v&0xffffffu));
         }
-        state_=std::move(next);push_constants_=cursor;
+        }catch(...){state_.simple=saved_simple;state_.vsc=saved_vsc;throw;}
+        push_constants_=cursor;
     }
     uint32_t Call(std::string_view name,X86Context& cpu,const D3dAbi& abi) {
         std::lock_guard guard(lock_);
