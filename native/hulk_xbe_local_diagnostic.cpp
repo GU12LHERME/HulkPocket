@@ -5,6 +5,7 @@
 #include "hulk_kernel_missing_data.h"
 #include "hulk_kernel_launch_data.h"
 #include "hulk_kernel_profile.h"
+#include "hulk_kernel_title_keys.h"
 #include "hulk_kernel_objects.h"
 #include <unistd.h>
 #include <sys/wait.h>
@@ -133,6 +134,9 @@ int main(int argc,char** argv) {
                 HulkKernelClock clock(guest,registry,0x07200000,10000);
                 RegisterLaunchData(guest,registry,0x07200100,0,"\\Device\\CdRom0\\default.xbe");
                 RegisterKernelProfile(guest,registry,0x07200200,kRetailDiagnosticProfile);
+                guest.Commit(0x07201000,guest.PageSize());
+                RegisterTitleSignatureKeys(guest,registry,0x07201000,loaded.base);
+                std::cout << "Title signature keys bound (local derivation: saves are not interchangeable with a retail Xbox)" << '\n';
                 std::cout << "Xbox retail diagnostic profile: kernel 1.0.5838.1, hardware flags 0x20" << '\n';
                 RegisterDispatcherObjectTypes(guest,registry,0x07200400);
                 RegisterDiagnosticIdeQueue(guest,registry,0x07200600);

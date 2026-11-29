@@ -548,3 +548,11 @@ What changed:
 - **Retained report lines:** `XBOX SAVE` and `XBOX WRITE` lines are now kept in the report's events, so a save attempt leaves a trace.
 
 The copy reductions stay reverted for now and return one at a time with live-path tests, as planned.
+
+## RP6 report e30b7b4: root cause — XboxSignatureKey was an unmapped guard
+
+User report: the same boot crash (guest 0x0F145000, thread 0x108). The save tree listing showed that the save from the d70d99d attempt was still present (`AAC893EC297A/SaveMeta.xbx` 42 bytes, `save.dat` 3072 bytes, from 21:18Z) and complete. The crash also sits inside `XCalculateSignatureBegin` (0x002120E1 per Thunderclap's xapi notes), before any save data is hashed. So the save was not corrupt. The fault address is the cause: `PlanMissingKernelDataGuards` puts every unbound kernel data export on an unmapped page at 0x0F000000 + ordinal × 4 KiB, and 0x0F145000 is ordinal 325, XboxSignatureKey. `RegisterKernelKeys` exists but is never called, by design, because it takes private key material.
+
+A retail kernel derives XboxSignatureKey (325) and XboxAlternateSignatureKeys (354) from the running title's own XBE certificate as HMAC-SHA1(XboxCertificateKey, certificate key)[0..16] (Cxbx-Reloaded CxbxKrnl.cpp, facts only). XboxCertificateKey is secret kernel material and is not embedded. `hulk_kernel_title_keys.h` applies the same derivation with a fixed, public local key ("HulkPocket local") to the certificate keys of the user's own XBE, read from guest memory at boot (certificate at header+0x118; signature key at +0xC0, alternate keys at +0xD0, size at least 0x1D0). Both exports are bound at 0x07201000.
+
+Saves are therefore signed and verified consistently on HulkPocket, but they are not interchangeable with a retail Xbox. XboxHDKey (323, per console) stays unbound, so a read of it would fault on its own guard page and name itself. `test_xbe_kernel_session` checks the bindings, the derivation against an independent HMAC, distinct keys for distinct inputs, and the rejection of a short certificate. Signatures written before this change (none were completed, because every attempt faulted in Begin) will not verify; the launcher's "Apagar saves do jogo" clears them.

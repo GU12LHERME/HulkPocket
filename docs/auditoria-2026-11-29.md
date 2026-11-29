@@ -202,3 +202,7 @@ Regra: **uma otimização por vez, sempre com a série de PERF do relatório ant
 ## Atualização — teste da `84ba46b`
 
 O app passou a fechar antes do menu: três saídas com `status=139` (SIGSEGV capturado pelo handler de falha, que encerra antes de o relatório gravar a linha). As otimizações nativas de cópia da `685086f` foram **revertidas** para você voltar a jogar. Elas voltam uma por vez, cada uma com teste do caminho ao vivo (setters e draws, hoje sem cobertura no PC). O handler de falha agora grava a falha num arquivo próprio e chama o tratador de crash do Android (tombstone com backtrace). A exportação anexa os dois. Novo risco registrado: `XbeKernelSession::Call` ocupa 339,5 KB de pilha por chamada e é reentrado pelo `DrawVerticesUP`.
+
+## Atualização — causa do crash ao salvar (e30b7b4)
+
+Não era save corrompido: o `XCalculateSignatureBegin` do XAPI lia a exportação de dados do kernel `XboxSignatureKey` (ordinal 325), que não estava ligada e por isso caía numa página de guarda sem memória (`0x0F000000 + 325 × 4 KB = 0x0F145000`). A chave agora é derivada do certificado do XBE do próprio usuário (mesma fórmula do Xbox, com uma chave local pública no lugar do segredo da Microsoft). Saves funcionam e são verificados no HulkPocket, mas não servem num Xbox real. Risco resolvido: **saves**. Item novo de auditoria: revisar a lista de exportações de dados ainda em página de guarda (a nota de falha nomeia a ordinal se alguma for lida).

@@ -1,5 +1,6 @@
 #include "xbe_kernel_session.h"
 #include "hulk_kernel_objects.h"
+#include "hulk_kernel_title_keys.h"
 #include <cassert>
 #include <atomic>
 #include <cstring>
@@ -841,6 +842,30 @@ int main() {
     }
     memory=&mem;
     mem.Commit(0x10000,0x10000);
+    {
+        // Title signature keys (RP6 e30b7b4: XCalculateSignatureBegin read the
+        // unbound XboxSignatureKey guard page). Synthetic header and
+        // certificate; keys are derived with the public local key.
+        constexpr uint32_t image=0x1A000,cert=0x1A400,keys=0x1A800;
+        mem.Write32(image+0x118,cert);mem.Write32(cert,0x1D0);
+        for(uint32_t i=0;i<0x110;++i)mem.Write(cert+0xC0+i,"\x5a",1);
+        mem.Write(cert+0xD0+16*3,"\x11",1);
+        HulkKernelDataRegistry key_registry;
+        RegisterTitleSignatureKeys(mem,key_registry,keys,image);
+        assert(key_registry.Resolve(325).guest_data==keys&&key_registry.Resolve(354).guest_data==keys+16);
+        assert(!key_registry.Resolve(323).guest_data); // XboxHDKey stays unbound (guarded)
+        std::array<uint8_t,16> sig{};std::array<uint8_t,20> expect{};
+        const std::array<uint8_t,16> raw=[]{std::array<uint8_t,16> r{};r.fill(0x5a);return r;}();
+        crypto::Hmac(kHulkPocketLocalCertificateKey.data(),16,raw.data(),16,nullptr,0,expect.data());
+        mem.Read(keys,sig.data(),16);
+        assert(std::memcmp(sig.data(),expect.data(),16)==0&&std::memcmp(sig.data(),raw.data(),16)!=0);
+        std::array<uint8_t,16> alt0{},alt3{};mem.Read(keys+16,alt0.data(),16);mem.Read(keys+16+48,alt3.data(),16);
+        assert(alt0==sig&&alt3!=sig); // same input -> same key; a different input -> different key
+        mem.Write32(cert,0x100);HulkKernelDataRegistry short_registry;bool rejected=false;
+        try{RegisterTitleSignatureKeys(mem,short_registry,keys,image);}catch(const std::invalid_argument&){rejected=true;}
+        assert(rejected&&!short_registry.Resolve(325).guest_data);
+        for(uint32_t a=image;a<keys+0x200;a+=4)mem.Write32(a,0);
+    }
     {
         HulkKernelDataRegistry clock_registry;
         HulkKernelClock clock(mem,clock_registry,0x12900,10000);
