@@ -109,6 +109,7 @@ struct VulkanCore{
     std::map<std::array<uint32_t,14>,VkSampler> sampler_cache;
     static constexpr size_t SamplerCacheLimit=512;
     uint64_t sampler_creates=0,sampler_cache_hits=0;
+    bool clamp_ogl_reported=false;
     // Content-exact texture cache: key plus a full copy of the guest bytes
     // (and palette) compared on every lookup, so a hit is byte-identical to a
     // fresh decode. Images stay alive while bound or referenced by pending
@@ -470,7 +471,19 @@ struct VulkanCore{
         }
         decltype(stage_sampler_keys)::value_type key={t[gpu::kTssAddressU],t[gpu::kTssAddressV],t[gpu::kTssMinFilter],t[gpu::kTssMagFilter],t[gpu::kTssMipFilter],tex_levels[stage],std::bit_cast<uint32_t>(effective_bias),lod,border?t[gpu::kTssBorderColor]:0,std::bit_cast<uint32_t>(aniso),address_w,uint32_t(shadow),compare,uint32_t(tex_depth_snapshot[stage])};
         if(stage_samplers[stage]&&key==stage_sampler_keys[stage])return;
-        auto address=[](uint32_t v){switch(v){case 1:return VK_SAMPLER_ADDRESS_MODE_REPEAT;case 2:return VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT;case 3:return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;case 4:return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;default:throw std::invalid_argument("Unsupported Vulkan address mode");}};
+        // NV2A address 5 is CLAMP_OGL (xemu nv2a_regs.h NV_PGRAPH_TEXADDRESS0_ADDRU_
+        // CLAMP_OGL, i.e. GL_CLAMP). With nearest filtering it equals
+        // CLAMP_TO_EDGE exactly. With linear filtering GL_CLAMP also blends
+        // the border colour into the outer half texel; Vulkan has no such
+        // mode, and xemu (pgraph/vk/constants.h) uses CLAMP_TO_EDGE as well.
+        // That case is reported once per run (RP6 6c37438: effect-pass
+        // sampling of the frame copy, linear, address 5 on U/V/W).
+        auto address=[](uint32_t v){switch(v){case 1:return VK_SAMPLER_ADDRESS_MODE_REPEAT;case 2:return VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT;case 3:case 5:return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;case 4:return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;default:{char d[64];std::snprintf(d,sizeof(d),"Unsupported Vulkan address mode %u",v);throw std::invalid_argument(d);}}};
+        if((key[0]==5||key[1]==5||key[10]==5)&&(key[2]!=1||key[3]!=1)&&!clamp_ogl_reported){
+            clamp_ogl_reported=true;
+            std::fprintf(stderr,"D3D SAMPLER CLAMP_OGL stage=%u address=%u/%u/%u min=%u mag=%u: linear filtering, outer half texel uses CLAMP_TO_EDGE (no border blend)\n",
+                stage,key[0],key[1],key[10],key[2],key[3]);
+        }
         auto filter=[](uint32_t v){if(v==1)return VK_FILTER_NEAREST;if(v==2||v==3)return VK_FILTER_LINEAR;throw std::invalid_argument("Unsupported Vulkan texture filter");};
         VkSamplerCreateInfo ci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
         ci.addressModeU=address(key[0]);ci.addressModeV=address(key[1]);ci.addressModeW=address(key[10]);

@@ -295,10 +295,14 @@ inline void ApplyNv2aState(gpu::State& state,Nv2aConstantCursor& cursor,
             // writes. Methods are applied in order and the host backend is
             // synchronous, so both only order work. A nonzero NO_OPERATION
             // argument requests a software notify, which is not integrated.
-            if(m==0x0100||m==0x0110){
+            // NV097_FLIP_STALL (0x0130, nxdk nv_regs.h) waits for a pending flip
+            // before rendering continues; the census places it in two
+            // SetRenderTarget paths (RP6 6c37438). Presentation here is
+            // synchronous on the host, so it also only orders work.
+            if(m==0x0100||m==0x0110||m==0x0130){
                 if(v){
                     char detail[80];std::snprintf(detail,sizeof(detail),"NV2A %s with argument %08X not integrated",
-                        m==0x0100?"NO_OPERATION":"WAIT_FOR_IDLE",v);
+                        m==0x0100?"NO_OPERATION":m==0x0110?"WAIT_FOR_IDLE":"FLIP_STALL",v);
                     throw std::logic_error(detail);
                 }
                 continue;

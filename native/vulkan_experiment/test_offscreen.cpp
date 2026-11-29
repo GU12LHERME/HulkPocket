@@ -329,6 +329,21 @@ int main(int argc,char** argv){
         stage[kTssBorderColor]=0xff000000;f.SetSampler(0,guest_state);
         f.Draw(argv[1],false,false,false,false,&guest_state,false,&assembled,true);
         Expect("Xbox changed black border",f.Pixel(32,32),{0,0,0,255});
+        {
+            // NV2A address 5 (CLAMP_OGL, RP6 6c37438 effect pass): same image as
+            // CLAMP_TO_EDGE (3); the linear-filter case is reported once.
+            stage[kTssAddressU]=stage[kTssAddressV]=3;stage[kTssBorderColor]=0;f.SetSampler(0,guest_state);
+            f.Draw(argv[1],false,false,false,false,&guest_state,false,&assembled,true);
+            const auto clamp_edge=f.Pixel(32,32);
+            if(f.clamp_ogl_reported)throw std::runtime_error("CLAMP_OGL reported without address 5");
+            stage[kTssAddressU]=stage[kTssAddressV]=5;f.SetSampler(0,guest_state);
+            f.Draw(argv[1],false,false,false,false,&guest_state,false,&assembled,true);
+            Expect("NV2A CLAMP_OGL as clamp to edge",f.Pixel(32,32),{clamp_edge[0],clamp_edge[1],clamp_edge[2],clamp_edge[3]});
+            if(!f.clamp_ogl_reported)throw std::runtime_error("Linear CLAMP_OGL not reported");
+            stage[kTssAddressU]=6;std::string why;
+            try{f.SetSampler(0,guest_state);}catch(const std::invalid_argument& e){why=e.what();}
+            if(why!="Unsupported Vulkan address mode 6")throw std::runtime_error("Unknown address mode accepted or misreported");
+        }
         stage[kTssAddressU]=stage[kTssAddressV]=3;stage[kTssBorderColor]=0;
         stage[kTssMipFilter]=1;stage[kTssMipLodBias]=std::bit_cast<uint32_t>(1.f);
         f.SetSampler(0,guest_state);
@@ -634,6 +649,8 @@ int main(int argc,char** argv){
             };
             reject(0x0100,1,"NO_OPERATION with argument 00000001");
             reject(0x0110,2,"WAIT_FOR_IDLE with argument 00000002");
+            reject(0x0130,1,"FLIP_STALL with argument 00000001");
+            {auto s=guest_state;hulkpocket::Nv2aConstantCursor c{};hulkpocket::ApplyNv2aState(s,c,{{0x0130,0}},true);}
             reject(0x0290,0x00010001,"CONTROL0 00010001");   // Z perspective (W buffer)
             reject(0x0290,0x00001000,"CONTROL0 00001000");   // float Z
             reject(0x030c,2,"depth/stencil test enable");
