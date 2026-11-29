@@ -46,7 +46,8 @@ class XbeD3d8Bridge {
     bool initialized_=false;
     bool material_captured_=false;
     std::set<std::vector<uint32_t>> two_sided_front_programs_;
-    std::set<uint32_t> pixel_def_reports_; // reported once each, bounded
+    std::set<uint32_t> pixel_def_reports_,texture_mode_reports_; // reported once each, bounded
+    bool ps_texture_modes_synced_=false;
     uint32_t light_defined_=0,light_enable_seen_=0;
     uint32_t presents_=0,framebuffer_w_=0,framebuffer_h_=0;
     static float Float(uint32_t x){return std::bit_cast<float>(x);}
@@ -374,11 +375,18 @@ public:
         if(!initialized_||!streams||!render||!texture)
             throw std::invalid_argument("Missing generated draw tables");
         gpu::CheckedGuestRange(streams,16*12);
-        gpu::CheckedGuestRange(render,gpu::kRsComplexFirst*4);
+        gpu::CheckedGuestRange(render,(gpu::kRsPsTextureModes+1)*4);
         gpu::CheckedGuestRange(texture,4*gpu::kTssCount*4);
         auto next=state_;
         for(uint32_t i=gpu::kRsDeferredFirst;i<gpu::kRsComplexFirst;++i)
             next.rs[i]=Read(uint64_t(render)+i*4);
+        // D3DRS_PSTEXTUREMODES (136): the recompiled SetPixelShader copies the
+        // definition's PSTextureModes here and the hooked setter mirrors the
+        // title's own overrides into the same slot, so the guest table holds
+        // what the replaced draw path would push to 0x1E70 (Cxbx-Reloaded
+        // CxbxImpl_SetPixelShader notes the same copy; RP6 1cb2f07).
+        next.rs[gpu::kRsPsTextureModes]=Read(uint64_t(render)+gpu::kRsPsTextureModes*4);
+        ps_texture_modes_synced_=true;
         for(unsigned st=0;st<4;++st)
             for(unsigned i=0;i<gpu::kTssBumpEnvMat00;++i)
                 next.tss[st][i]=Read(uint64_t(texture)+(st*gpu::kTssCount+i)*4);
@@ -646,6 +654,15 @@ public:
                     std::memcpy(guest_def.data(),gpu::CheckedGuestRange(def_ptr,240),240);have_def=true;
                 }
             }
+            // Texture modes: D3DRS_PSTEXTUREMODES from the guest table is what
+            // the XDK draw path pushes (definition copy or a later override).
+            if(have_def&&ps_texture_modes_synced_){
+                const auto modes=state_.rs[gpu::kRsPsTextureModes];
+                if(modes!=guest_def[54]&&texture_mode_reports_.size()<16&&texture_mode_reports_.insert(pixel).second)
+                    std::fprintf(stderr,"D3D PIXEL SHADER TEXTURE MODES handle=%08X definition=%08X render_state=%08X (render state used)\n",
+                        pixel,guest_def[54],modes);
+                guest_def[54]=modes;
+            }
             std::vector<uint32_t> from_def;
             next.ps=CaptureNv2aCombiner(next,push_constants_,pixel,have_def?guest_def.data():nullptr,&from_def);
             if(!from_def.empty()&&pixel_def_reports_.size()<16&&pixel_def_reports_.insert(pixel).second){
@@ -657,8 +674,12 @@ public:
             next.rs[gpu::kRsPsTextureModes]=next.ps->def[54];
             for(unsigned st=0;st<4;++st){
                 auto mode=(next.ps->def[54]>>(5*st))&31;
-                if((mode==1||mode==2||mode==3||mode==6||mode==7||mode==0xf||mode==0x10)!=bool(textures[st]))
-                    throw std::logic_error("Captured texture binding disagrees with pixel stage mode");
+                if((mode==1||mode==2||mode==3||mode==6||mode==7||mode==0xf||mode==0x10)!=bool(textures[st])){
+                    char detail[144];
+                    std::snprintf(detail,sizeof(detail),"Captured texture binding disagrees with pixel stage mode: stage %u mode %u texture %08X (modes %08X, handle %08X)",
+                        st,mode,textures[st],next.ps->def[54],pixel);
+                    throw std::logic_error(detail);
+                }
                 if(textures[st]){
                     gpu::TextureDesc d{};
                     if(!gpu::Describe(textures[st],d)||d.cube!=(mode==3)||((d.depth>1||gpu::Format(d.format).depth)!=(mode==2)))

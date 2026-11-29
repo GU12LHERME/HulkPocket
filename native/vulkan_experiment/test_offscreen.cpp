@@ -978,6 +978,24 @@ int main(int argc,char** argv){
                     call("D3DDevice_Clear",{0,0,0xf0,0xff0000ff,std::bit_cast<uint32_t>(1.f),0});
                     std::printf("pass-through vertex shader: captured %zu-word program drawn\n",size_t(8));
                 }
+                {
+                    // D3DRS_PSTEXTUREMODES (136) comes from the guest render table at
+                    // draw sync: SetPixelShader's copy or the title's later override
+                    // (RP6 1cb2f07). Restore the fixture state afterwards.
+                    const auto saved=bridge.Snapshot();
+                    constexpr uint32_t streams_tab=0x29000,render_tab=0x29200,texture_tab=0x29600;
+                    for(uint32_t k=0;k<16*12;k+=4)bridge_mem.Write32(streams_tab+k,0);
+                    for(uint32_t k=0;k<(gpu::kRsPsTextureModes+1)*4;k+=4)bridge_mem.Write32(render_tab+k,saved.rs[k/4]);
+                    for(uint32_t k=0;k<4*gpu::kTssCount*4;k+=4)bridge_mem.Write32(texture_tab+k,saved.tss[k/4/gpu::kTssCount][(k/4)%gpu::kTssCount]);
+                    bridge_mem.Write32(streams_tab,sizeof(Vertex));bridge_mem.Write32(streams_tab+8,buffer);
+                    bridge_mem.Write32(render_tab+gpu::kRsPsTextureModes*4,0x00000421);
+                    bridge.SyncGuestDrawTables(streams_tab,render_tab,texture_tab);
+                    if(bridge.Snapshot().rs[gpu::kRsPsTextureModes]!=0x00000421)
+                        throw std::runtime_error("D3DRS_PSTEXTUREMODES not read from the guest render table");
+                    bridge.AdoptLiveSetters(saved);
+                    call("D3DDevice_SetStreamSource",{0,buffer,sizeof(Vertex)});
+                    std::printf("guest render table: PSTEXTUREMODES synced at draw\n");
+                }
                 bridge_mem.Write32(tex1+4,0x115200);
                 bool mismatched=false;
                 try{bridge.SyncFixedDiffuseShader(device,true);}catch(const std::logic_error&){mismatched=true;}
