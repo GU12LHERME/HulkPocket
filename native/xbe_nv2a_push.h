@@ -82,6 +82,8 @@ struct Nv2aConstantCursor {
     uint32_t shadow_compare=0;
     bool current_v11_seen=false;
     uint32_t current_v11=0;
+    uint16_t current_4ub_seen=0; // NV097_SET_VERTEX_DATA4UB slots written
+
     // Surface state writes may be split between scratch drains. Validate
     // at the next actual target-use boundary, after guest mirrors update.
     uint8_t surface_pending=0;
@@ -394,7 +396,17 @@ inline void ApplyNv2aState(gpu::State& state,Nv2aConstantCursor& cursor,
         // NV097_SET_VERTEX_DATA4UB + 11*4: current v11, not a draw.
         // Missing programmable inputs that consume it are guarded at replay.
         if(capture_combiner&&m==0x196c){
-            next.current_v11_seen=true;next.current_v11=v;
+            next.current_v11_seen=true;next.current_v11=v;next.current_4ub_seen|=1u<<11;
+            simple[m/4]=v;next.pending_raw_configuration=true;continue;
+        }
+        // NV097_SET_VERTEX_DATA4UB for the other attributes: the current value
+        // used when no stream supplies that input. RP6 0445ffc: v10 =
+        // FF000000 (0,0,0,1) before a draw whose stage 1 coordinates come
+        // from reflection texgen. Retained; a vertex program that reads such
+        // an input without a stream is rejected at replay (only v11 is
+        // translated), and fixed draws already require a declared UV set.
+        if(capture_combiner&&m>=0x1940&&m<0x1980&&m%4==0){
+            next.current_4ub_seen|=uint16_t(1u<<((m-0x1940)/4));
             simple[m/4]=v;next.pending_raw_configuration=true;continue;
         }
         // NV097_SET_TEXGEN_S/T/R/Q. Admit the observed reflection-map

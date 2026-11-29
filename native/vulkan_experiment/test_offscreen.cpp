@@ -973,6 +973,29 @@ int main(int argc,char** argv){
                     bridge.ReplayCapturedShaderDiagnostic(6,0,4,0,true);
                     Expect("pass-through vertex shader object",backend.ReadPixel(32,32),{64,255,0,255});
                     Expect("pass-through outside quad",backend.ReadPixel(2,2),{0,0,255,255});
+                    {
+                        // RP6 0445ffc: current v10 (SET_VERTEX_DATA4UB + 10*4) is
+                        // accepted; a program reading v10 without a stream stops.
+                        const uint32_t reads_v10[8]={0,(1u<<21)|0x1b,2u<<26,0xf800,0,(1u<<21)|(10u<<9)|0x1b,2u<<26,0xf819};
+                        std::vector<hulkpocket::Nv2aMethod> v10={{0x1968,0xff000000},{0x1e9c,2}};
+                        for(unsigned k=0;k<8;++k)v10.push_back({0xb00+4*k,reads_v10[k]});
+                        for(unsigned k=0;k<v10.size();++k){
+                            bridge_mem.Write32(scratch+8*k,(1u<<18)|v10[k].method);bridge_mem.Write32(scratch+8*k+4,v10[k].value);
+                        }
+                        bridge.ApplyPush(scratch,scratch+8*v10.size(),true);
+                        bridge.SyncFixedDiffuseShader(device,true);
+                        std::string why;
+                        try{bridge.ReplayCapturedShaderDiagnostic(6,0,4,0,true);}catch(const std::logic_error& e){why=e.what();}
+                        if(why!="Program reads current NV2A v10 without a stream (not integrated)")
+                            throw std::runtime_error("Program reading current v10 accepted or misreported: "+why);
+                        // Restore the oD0 = c96 program for the checks below.
+                        std::vector<hulkpocket::Nv2aMethod> back={{0x1e9c,2}};
+                        for(unsigned k=0;k<8;++k)back.push_back({0xb00+4*k,prog[k]});
+                        for(unsigned k=0;k<back.size();++k){
+                            bridge_mem.Write32(scratch+8*k,(1u<<18)|back[k].method);bridge_mem.Write32(scratch+8*k+4,back[k].value);
+                        }
+                        bridge.ApplyPush(scratch,scratch+8*back.size(),true);
+                    }
                     // Without a final instruction in the upload the object is refused.
                     // The upload cursor (0x1E9C), not the method address, picks the word:
                     // rewrite slot 3 without its final flag; slot 4 was never written.

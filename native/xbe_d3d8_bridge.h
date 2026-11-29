@@ -1064,6 +1064,23 @@ public:
                     current_v11=true;
             if(current_v11&&!allow_fixed)throw std::logic_error("Current NV2A v11 requires Vulkan replay");
         }
+        if(program){
+            // A program reading an input with no stream and a pushed current
+            // value would need that constant; only v11 is translated. v3, v4,
+            // v7 and v8 were accepted before this check and drawn by the
+            // effect passes (RP6 1cb2f07..0445ffc), so they keep their
+            // behaviour; slots newly accepted (v10 from RP6 0445ffc) are guarded.
+            constexpr uint16_t kPreviouslyAccepted=(1u<<3)|(1u<<4)|(1u<<7)|(1u<<8)|(1u<<11);
+            const auto& words=state_.vs->program;
+            for(size_t n=0;n+4<=words.size();n+=4){
+                const unsigned r=(words[n+1]>>9)&15;
+                if((kPreviouslyAccepted&(1u<<r))||state_.vs->inputs[r].stream>=0||!(push_constants_.current_4ub_seen&(1u<<r)))continue;
+                if(((words[n+2]>>26)&3)==2||((words[n+2]>>11)&3)==2||((words[n+3]>>28)&3)==2){
+                    char detail[96];std::snprintf(detail,sizeof(detail),"Program reads current NV2A v%u without a stream (not integrated)",r);
+                    throw std::logic_error(detail);
+                }
+            }
+        }
         if(!program){
             gpu::VertexShader fvf_layout;
             if(!state_.vs)gpu::FvfInputs(state_.vs_handle,fvf_layout);
