@@ -196,3 +196,9 @@ Regra: **uma otimização por vez, sempre com a série de PERF do relatório ant
 | Camada D3D HLE | manter decodificação NV2A / migrar | Manter agora (zero lacunas na última sessão) |
 | Ordem Fase 1 x Fase 2 | estabilidade primeiro / desempenho primeiro | Estabilidade primeiro (o crash ao salvar bloqueia progresso real) |
 | Merge na `main` | quando | Depois da Fase 3 |
+
+---
+
+## Atualização — teste da `84ba46b`
+
+O app passou a fechar antes do menu: três saídas com `status=139` (SIGSEGV capturado pelo handler de falha, que encerra antes de o relatório gravar a linha). As otimizações nativas de cópia da `685086f` foram **revertidas** para você voltar a jogar. Elas voltam uma por vez, cada uma com teste do caminho ao vivo (setters e draws, hoje sem cobertura no PC). O handler de falha agora grava a falha num arquivo próprio e chama o tratador de crash do Android (tombstone com backtrace). A exportação anexa os dois. Novo risco registrado: `XbeKernelSession::Call` ocupa 339,5 KB de pilha por chamada e é reentrado pelo `DrawVerticesUP`.

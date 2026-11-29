@@ -136,7 +136,17 @@ public final class PreviewLauncherActivity extends Activity {
     // so the export appends the system's record: reason, description, memory
     // and, for native crashes, the tombstone text (bounded).
     private String exitHistory(){
-        StringBuilder s=new StringBuilder("\nProcess exit history (Android):\n");
+        StringBuilder s=new StringBuilder();
+        File note=new File(root(),"fault-note.txt");
+        if(note.isFile()&&note.length()>0){
+            s.append("\nNative fault note (written by the fault handler, ").append(new java.util.Date(note.lastModified())).append("):\n");
+            try(InputStream in=new FileInputStream(note)){
+                byte[] buf=new byte[16*1024];int total=0,n;
+                while(total<buf.length&&(n=in.read(buf,total,buf.length-total))>0)total+=n;
+                s.append(new String(buf,0,total,java.nio.charset.StandardCharsets.UTF_8));
+            }catch(IOException ex){s.append("unreadable: ").append(ex).append('\n');}
+        }
+        s.append("\nProcess exit history (Android):\n");
         if(android.os.Build.VERSION.SDK_INT<30){s.append("unavailable before Android 11\n");return s.toString();}
         try{
             android.app.ActivityManager am=(android.app.ActivityManager)getSystemService(ACTIVITY_SERVICE);

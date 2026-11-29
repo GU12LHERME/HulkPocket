@@ -1,6 +1,7 @@
 #include <jni.h>
 #include <android/native_window_jni.h>
 #include <unistd.h>
+#include <fcntl.h>
 #include <algorithm>
 #include <deque>
 #include <fstream>
@@ -156,9 +157,17 @@ extern "C" JNIEXPORT jint JNICALL Java_com_hulkpocket_diagnostic_GameActivity_na
         std::fprintf(stderr,"HULK AUTOMATION script=%s frame_limit=%s\n",automation_script.empty()?"none":automation_script.c_str(),
             std::getenv("HULK_FRAME_LIMIT"));
         hulkpocket::preview_host.enabled.store(true);
+        // Fault lines go straight to this file (the report pipe is lost when
+        // the process dies) and the system crash handler then records a
+        // tombstone; the launcher's export appends both (RP6 84ba46b).
+        const auto slash=l.find_last_of('/');
+        const std::string note=(slash==std::string::npos?std::string("."):l.substr(0,slash))+"/fault-note.txt";
+        hulkpocket::fault_note_fd=open(note.c_str(),O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC,0600);
+        hulkpocket::fault_chain_previous=true;
         std::vector<std::string> args={"hulk-preview",d+"/default.xbe",m,"--execute-diagnostic","--disc-root",d,"--partition1-root",p};
         std::vector<char*> argv;for(auto& s:args)argv.push_back(s.data());argv.push_back(nullptr);
         result=HulkPreviewMain(int(args.size()),argv.data());
     }catch(const std::exception&){result=5;}
+    if(hulkpocket::fault_note_fd>=0){close(hulkpocket::fault_note_fd);hulkpocket::fault_note_fd=-1;}
     alarm(0);hulkpocket::preview_host.enabled.store(false);running.store(false);return result;
 }

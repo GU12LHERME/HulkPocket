@@ -522,3 +522,16 @@ What changed:
 - **The kernel's draw-start copy** happens only for detailed captures, or on a declaration failure.
 
 Exception behaviour is unchanged: each path still commits nothing when it throws. The next run's PERF series shows the effect.
+
+## RP6 report 84ba46b: crash before the menu; copy optimizations reverted; fault capture
+
+User report (collect mode): the game no longer reached the menu. The new exit-history export showed three consecutive exits of `com.hulkpocket.diagnostic:game` about 15 s apart, each with `reason=1` (EXIT_SELF) and `status=139` (128+SIGSEGV). That is a native fault caught by `GuestFaultHandler`, which writes its line to stderr and calls `_exit`. The report lost that line because the drain thread is killed before its next 2 s flush, and EXIT_SELF leaves no tombstone. The retained tail stops near frame 402 (intro, file reads from the disc). The previous build reached gameplay, so the native changes of 685086f are the only native difference.
+- **Not a stack overflow:** `-fstack-usage` with the app's NDK flags shows `XbeKernelSession::Call` at 339.5 KB in both revisions (a standing risk, since DrawVerticesUP re-enters it); the bridge frames shrank.
+- **No semantic difference found:** a line-by-line review of the diff found none.
+- **Decision:** revert those native files to d70d99d (`xbe_d3d8_bridge.h`, `xbe_kernel_session.h`, `xbe_d3d8_default_trace.h`), so the user can play again. The exit-history export stays. The copy reductions return one at a time, each with a test of the live setter and draw paths, which have no PC coverage today.
+
+Fault capture, so a crash is never blind again:
+- **Fault note file.** `GuestFaultHandler` also writes its lines (fault, addresses, pc, module offset, last kernel ordinal, registers) to a pre-opened `fault-note.txt` next to the preview report, using write(2), which is async-signal-safe.
+- **Chained crash handler.** In the Android preview, `fault_chain_previous` restores the previous action (Android's crash handler, saved at install) and returns, so the system records a tombstone with the native backtrace, which the export's ApplicationExitInfo section includes.
+- **Export.** The launcher appends the note to the exported report.
+- **Defaults and test.** Host defaults are unchanged (stderr, `_exit(128+sig)`). `test_xbe_fault_diagnostic` adds the chained case: the note file holds the line, and the process dies by SIGSEGV itself.

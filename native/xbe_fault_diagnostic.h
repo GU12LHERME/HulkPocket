@@ -8,6 +8,15 @@
 namespace hulkpocket {
 // Fault handler only uses fixed storage and async-signal-safe write/_exit.
 inline uintptr_t fault_guest_base=0, fault_module_base=0;
+// Android preview (RP6 84ba46b: the app died before the menu and the fault
+// line never reached the report, which the drain thread flushes every 2 s):
+// a pre-opened file also receives the fault lines, and with chaining the
+// previous handler (Android's crash handler) then runs, so the system keeps
+// a tombstone with the native backtrace (ApplicationExitInfo). Defaults keep
+// the original behaviour: stderr only, then _exit(128+sig).
+inline int fault_note_fd=-1;
+inline bool fault_chain_previous=false;
+inline struct sigaction fault_previous[32]{};
 inline thread_local volatile sig_atomic_t fault_ordinal=0;
 inline thread_local volatile sig_atomic_t fault_thread=0;
 inline thread_local volatile sig_atomic_t fault_return=0;
@@ -46,6 +55,7 @@ inline void GuestFaultHandler(int sig,siginfo_t* info,void* context) noexcept {
     FaultHex(p," last_esp=0x",static_cast<uint32_t>(fault_stack));
     *p++='\n';
     (void)write(STDERR_FILENO,line,static_cast<size_t>(p-line));
+    if(fault_note_fd>=0)(void)write(fault_note_fd,line,static_cast<size_t>(p-line));
 #if defined(__aarch64__)
     // Raw ARM64 registers at the fault, not the older saved x86 context.
     // One bounded line per eight registers for easy local log inspection.
@@ -58,8 +68,15 @@ inline void GuestFaultHandler(int sig,siginfo_t* info,void* context) noexcept {
             FaultHex(p,name,regs[j]);
         }
         *p++='\n';(void)write(STDERR_FILENO,line,static_cast<size_t>(p-line));
+        if(fault_note_fd>=0)(void)write(fault_note_fd,line,static_cast<size_t>(p-line));
     }
 #endif
+    if(fault_chain_previous&&sig!=SIGALRM&&sig>0&&sig<32){
+        // Restore the previous action and return: the faulting instruction
+        // re-executes and the system crash handler records the tombstone.
+        if(fault_note_fd>=0)fsync(fault_note_fd);
+        if(sigaction(sig,&fault_previous[sig],nullptr)==0)return;
+    }
     _exit(128+sig);
 }
 inline void InstallGuestFaultHandler(uint8_t* base,uintptr_t module_base=0) {
@@ -69,8 +86,8 @@ inline void InstallGuestFaultHandler(uint8_t* base,uintptr_t module_base=0) {
     action.sa_sigaction=GuestFaultHandler;
     action.sa_flags=SA_SIGINFO|SA_ONSTACK;
     sigemptyset(&action.sa_mask);
-    if(sigaction(SIGSEGV,&action,nullptr)||sigaction(SIGBUS,&action,nullptr)||
-       sigaction(SIGILL,&action,nullptr)||sigaction(SIGALRM,&action,nullptr))
+    if(sigaction(SIGSEGV,&action,&fault_previous[SIGSEGV])||sigaction(SIGBUS,&action,&fault_previous[SIGBUS])||
+       sigaction(SIGILL,&action,&fault_previous[SIGILL])||sigaction(SIGALRM,&action,&fault_previous[SIGALRM]))
         throw std::runtime_error("Cannot install guest fault diagnostics");
 }
 // Prefer a still-running guest worker over the main thread waiting in
