@@ -48,7 +48,8 @@ jobs:
             exit 0
           fi
           key="$RUNNER_TEMP/hulkpocket-debug.keystore"
-          printf '%s' "$KEY_B64" | base64 -d > "$key"
+          # Tolerate line breaks a secret upload may add to the base64 text.
+          printf '%s' "$KEY_B64" | tr -d '[:space:]' | base64 -d > "$key"
           echo "HULK_DEBUG_KEYSTORE=$key" >> "$GITHUB_ENV"
           echo "HULK_DEBUG_KEYSTORE_PASSWORD=$KEY_PASS" >> "$GITHUB_ENV"
       - name: Build APK with bounded retries
