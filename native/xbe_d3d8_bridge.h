@@ -47,6 +47,7 @@ class XbeD3d8Bridge {
     bool material_captured_=false;
     std::set<std::vector<uint32_t>> two_sided_front_programs_;
     std::set<uint32_t> pixel_def_reports_,texture_mode_reports_; // reported once each, bounded
+    std::set<uint64_t> unused_texture_reports_;
     bool ps_texture_modes_synced_=false;
     uint32_t light_defined_=0,light_enable_seen_=0;
     uint32_t presents_=0,framebuffer_w_=0,framebuffer_h_=0;
@@ -674,7 +675,18 @@ public:
             next.rs[gpu::kRsPsTextureModes]=next.ps->def[54];
             for(unsigned st=0;st<4;++st){
                 auto mode=(next.ps->def[54]>>(5*st))&31;
-                if((mode==1||mode==2||mode==3||mode==6||mode==7||mode==0xf||mode==0x10)!=bool(textures[st])){
+                const bool samples=mode==1||mode==2||mode==3||mode==6||mode==7||mode==0xf||mode==0x10;
+                // A stage whose mode does not sample (0 none, 4 pass-through,
+                // 5 clip plane) ignores a texture left bound on it; the title
+                // leaves one on stage 3 of a 3-stage blur pass (RP6 c12dc75).
+                // Drop it from this draw's copy only; the guest binding stays.
+                if(!samples&&textures[st]){
+                    if(unused_texture_reports_.size()<16&&unused_texture_reports_.insert((uint64_t(pixel)<<2)|st).second)
+                        std::fprintf(stderr,"D3D PIXEL SHADER UNUSED TEXTURE handle=%08X stage=%u mode=%u texture=%08X (not sampled; dropped from the draw)\n",
+                            pixel,st,mode,textures[st]);
+                    textures[st]=0;palettes[st]=0;
+                }
+                if(samples!=bool(textures[st])){
                     char detail[144];
                     std::snprintf(detail,sizeof(detail),"Captured texture binding disagrees with pixel stage mode: stage %u mode %u texture %08X (modes %08X, handle %08X)",
                         st,mode,textures[st],next.ps->def[54],pixel);

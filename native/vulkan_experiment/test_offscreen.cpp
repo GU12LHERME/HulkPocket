@@ -925,6 +925,22 @@ int main(int argc,char** argv){
                 bridge.ReplayCapturedShaderDiagnostic(5,0,3);
                 Expect("live two-stage captured combiner",backend.ReadPixel(32,32),{128,128,64,255});
                 {
+                    // A texture left bound on a stage whose mode does not sample
+                    // (modes 0x21: stage 2 mode 0) is ignored, as NV2A does (RP6
+                    // c12dc75); it is dropped from the draw, the image is unchanged.
+                    std::vector<hulkpocket::Nv2aMethod> stage2={{0x1b80,0x115000},{0x1b84,format}};
+                    for(unsigned k=0;k<stage2.size();++k){
+                        bridge_mem.Write32(scratch+8*k,(1u<<18)|stage2[k].method);bridge_mem.Write32(scratch+8*k+4,stage2[k].value);
+                    }
+                    bridge.ApplyPush(scratch,scratch+8*stage2.size(),true);
+                    bridge_mem.Write32(device+0xf88+8,tex0);
+                    bridge.SyncFixedDiffuseShader(device,true);
+                    if(bridge.Snapshot().textures[2])throw std::runtime_error("Unsampled stage texture kept in the draw");
+                    bridge.ReplayCapturedShaderDiagnostic(5,0,3);
+                    Expect("unsampled stage texture ignored",backend.ReadPixel(32,32),{128,128,64,255});
+                    bridge_mem.Write32(device+0xf88+8,0);
+                }
+                {
                     // Pass-through vertex shader object (flags 0x0002, no function
                     // data) as the title's effect-pass DrawVerticesUP (RP6 ee2e8bd):
                     // the program comes from the NV2A upload, length from its final
