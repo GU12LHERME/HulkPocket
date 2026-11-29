@@ -6,6 +6,13 @@ on:
       - 'native/vulkan_experiment/**'
       - 'third_party/scda-vulkan/**'
       - 'third_party/xboxxberecomp/gpu/**'
+      # test_offscreen drives the live bridge, decoder and collect log too.
+      - 'native/xbe_d3d8_bridge.h'
+      - 'native/xbe_nv2a_push.h'
+      - 'native/xbe_nv2a_texture.h'
+      - 'native/hulk_state_ext.h'
+      - 'native/hulk_collect.h'
+      - 'native/xbox_guest_address_space.*'
       - '.github/workflows/xbe-vulkan-experiment.yml'
   workflow_dispatch:
 jobs:
