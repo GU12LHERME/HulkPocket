@@ -38,6 +38,19 @@ jobs:
           if [ "$GITHUB_REF_NAME" = experiment-vulkan-runtime ]; then
             echo "HULK_GRADLE_VK=-PhulkVulkanPreview=true" >> "$GITHUB_ENV"
           fi
+      - name: Use the stable debug signing key when configured
+        env:
+          KEY_B64: ${{ secrets.HULK_DEBUG_KEYSTORE_B64 }}
+          KEY_PASS: ${{ secrets.HULK_DEBUG_KEYSTORE_PASSWORD }}
+        run: |
+          if [ -z "${KEY_B64:-}" ] || [ -z "${KEY_PASS:-}" ]; then
+            echo "No stable debug key secrets: runner debug key (this APK cannot update a differently signed install)"
+            exit 0
+          fi
+          key="$RUNNER_TEMP/hulkpocket-debug.keystore"
+          printf '%s' "$KEY_B64" | base64 -d > "$key"
+          echo "HULK_DEBUG_KEYSTORE=$key" >> "$GITHUB_ENV"
+          echo "HULK_DEBUG_KEYSTORE_PASSWORD=$KEY_PASS" >> "$GITHUB_ENV"
       - name: Build APK with bounded retries
         run: |
           for attempt in 1 2 3; do
@@ -45,6 +58,10 @@ jobs:
             if [ "$attempt" -lt 3 ]; then sleep $((attempt * 60)); fi
           done
           exit 1
+      - name: Print APK signing certificate (public digest)
+        run: |
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs android/app/build/outputs/apk/debug/app-debug.apk | grep -i 'SHA-256 digest'
+          rm -f "$RUNNER_TEMP/hulkpocket-debug.keystore"
       - uses: actions/upload-artifact@v4
         with:
           name: HulkPocket-0.3.1-playable-preview-dev

@@ -19,4 +19,23 @@ android {
   ndk { abiFilters 'arm64-v8a' }
  }
  externalNativeBuild { cmake { path 'src/main/cpp/CMakeLists.txt'; version '3.22.1' } }
+ // Stable debug signing so each new APK installs over the previous one
+ // (Android refuses an update signed by a different key). The keystore is
+ // never in the repository: CI decodes it from a secret, local builds read
+ // it from the user profile (tools/dev.ps1). Without it, the default
+ // per-machine debug key is used, as before.
+ def hulkKeystore = System.getenv('HULK_DEBUG_KEYSTORE')
+ if (hulkKeystore) {
+  if (!file(hulkKeystore).isFile() || !System.getenv('HULK_DEBUG_KEYSTORE_PASSWORD'))
+   throw new GradleException('HULK_DEBUG_KEYSTORE set but keystore or password missing')
+  signingConfigs {
+   hulkDebug {
+    storeFile file(hulkKeystore)
+    storePassword System.getenv('HULK_DEBUG_KEYSTORE_PASSWORD')
+    keyAlias 'hulkpocket-debug'
+    keyPassword System.getenv('HULK_DEBUG_KEYSTORE_PASSWORD')
+   }
+  }
+  buildTypes { debug { signingConfig signingConfigs.hulkDebug } }
+ }
 }

@@ -39,6 +39,15 @@ function Set-AndroidEnv {
     if ($env:JAVA_TOOL_OPTIONS -notmatch 'jdk.net.unixdomain.tmpdir') {
         $env:JAVA_TOOL_OPTIONS = "$env:JAVA_TOOL_OPTIONS -Djdk.net.unixdomain.tmpdir=$tmp".Trim()
     }
+    # Stable debug signing (same key as CI, see android/app/build.gradle).
+    # Kept outside the repository; absent = default per-machine debug key.
+    $keys = Join-Path $env:USERPROFILE '.hulk-keys'
+    $store = Join-Path $keys 'hulkpocket-debug.keystore'
+    $pass = Join-Path $keys 'hulkpocket-debug.password'
+    if (-not $env:HULK_DEBUG_KEYSTORE -and (Test-Path $store) -and (Test-Path $pass)) {
+        $env:HULK_DEBUG_KEYSTORE = $store
+        $env:HULK_DEBUG_KEYSTORE_PASSWORD = (Get-Content -Raw $pass).Trim()
+    }
 }
 
 function Get-WslPath([string]$WindowsPath) {
