@@ -406,10 +406,15 @@ public:
         auto pixel=Read(uint64_t(device)+0x784);
         const auto program_size=Read(uint64_t(ptr)+8),program_slots=Read(uint64_t(ptr)+12);
         const bool programmable=capture_pixel&&(flags&0x10u);
-        if((pixel&&!capture_pixel)||(!programmable&&((flags!=0x400&&flags!=0)||program_size||program_slots))||
+        // X_VERTEXSHADER_FLAG_PASSTHROUGH (0x0002, Cxbx-Reloaded XbD3D8Types.h
+        // 585c49a5): pretransformed vertices through the XDK's own program,
+        // which it uploads itself; the object has no function data. RP6
+        // ee2e8bd: the effect-pass DrawVerticesUP (XYZRHW float4 + UV float2).
+        const bool passthrough=capture_pixel&&flags==0x2u&&!program_size&&!program_slots;
+        if((pixel&&!capture_pixel)||(!programmable&&!passthrough&&((flags!=0x400&&flags!=0)||program_size||program_slots))||
            (programmable&&((flags&~0x3c10u)||!program_size||program_size>136||program_slots<program_size)))
             throw std::logic_error("Unsupported guest shader program or flags");
-        if(capture_pixel&&!programmable&&push_constants_.execution_mode_seen&&push_constants_.execution_mode==2)
+        if(capture_pixel&&!programmable&&!passthrough&&push_constants_.execution_mode_seen&&push_constants_.execution_mode==2)
             throw std::logic_error("NV2A program selected without supported vertex declaration");
         // Vulkan can translate multiple checked fixed or programmable
         // stages. Keep the GLES capture restrictions unchanged.
@@ -592,10 +597,11 @@ public:
             if(layout->inputs[0].stream<0)throw std::logic_error("Fixed Xbox declaration lacks XYZ position");
             packed=std::move(layout);fvf=ptr|1u;
         }
-        if(programmable){
+        if(programmable||passthrough){
             auto layout=std::make_shared<gpu::VertexShader>();
             layout->handle=ptr|1u;layout->program_type=0x2078;
-            layout->program=CaptureNv2aVertexProgram(push_constants_,program_size);
+            layout->program=CaptureNv2aVertexProgram(push_constants_,
+                passthrough?CapturedNv2aProgramLength(push_constants_):program_size);
             for(unsigned i=0;i<16;++i){
                 auto slot=uint64_t(ptr)+0x14+16*i;
                 auto stream=Read(slot),offset=Read(slot+4),type=Read(slot+8);

@@ -168,6 +168,19 @@ inline std::vector<uint32_t> CaptureNv2aVertexProgram(const Nv2aConstantCursor& 
     }
     return result;
 }
+// Length of the captured program at the selected start slot, up to its
+// final-instruction flag. A pass-through vertex shader object carries no
+// function data: the XDK uploads its own program, so its length comes from
+// the upload itself (every word must have been written).
+inline uint32_t CapturedNv2aProgramLength(const Nv2aConstantCursor& c){
+    if(!c.execution_mode_seen||c.execution_mode!=2||!c.program_start_seen)
+        throw std::logic_error("NV2A pass-through shader without selected program");
+    for(uint32_t i=c.program_start;i<136;++i){
+        if(!c.program_seen.test(i*4+3))throw std::logic_error("Incomplete NV2A pass-through program upload");
+        if(c.program[i*4+3]&1u)return i-c.program_start+1;
+    }
+    throw std::logic_error("NV2A pass-through program has no final instruction");
+}
 // State-only method subset, based on XboxXBERecomp ApplyConstant/SetSimple.
 // Entire batch validated before committing; do not silently drop a method.
 // Immediate draws, texture commands, reports, and GPU control flow are pending.

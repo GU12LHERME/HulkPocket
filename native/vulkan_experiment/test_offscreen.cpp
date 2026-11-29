@@ -875,6 +875,60 @@ int main(int argc,char** argv){
                 if(bridge.VerifyGuestGeometry(5,0,3,0)!=3)throw std::runtime_error("Multi-stage geometry mismatch");
                 bridge.ReplayCapturedShaderDiagnostic(5,0,3);
                 Expect("live two-stage captured combiner",backend.ReadPixel(32,32),{128,128,64,255});
+                {
+                    // Pass-through vertex shader object (flags 0x0002, no function
+                    // data) as the title's effect-pass DrawVerticesUP (RP6 ee2e8bd):
+                    // the program comes from the NV2A upload, length from its final
+                    // flag. Declaration: v0 float4 screen XYZRHW, v9 float2, stride 24.
+                    const uint32_t saved_ps=bridge_mem.Read32(device+0x784);
+                    bridge_mem.Write32(device+0x784,0);
+                    for(unsigned st=0;st<2;++st)bridge_mem.Write32(device+0xf88+4*st,0);
+                    constexpr uint32_t pass=0x27600;
+                    for(unsigned k=0;k<0x14+16*16;k+=4)bridge_mem.Write32(pass+k,0);
+                    bridge_mem.Write32(pass+4,0x2);bridge_mem.Write32(pass+16,2);
+                    for(unsigned k=0;k<16;++k)bridge_mem.Write32(pass+0x14+16*k+8,2);
+                    bridge_mem.Write32(pass+0x14,0);bridge_mem.Write32(pass+0x14+4,0);bridge_mem.Write32(pass+0x14+8,0x42);
+                    bridge_mem.Write32(pass+0x14+16*9,0);bridge_mem.Write32(pass+0x14+16*9+4,16);bridge_mem.Write32(pass+0x14+16*9+8,0x22);
+                    bridge_mem.Write32(device+0x794,pass);
+                    const float quad[4][6]={{8,8,.5f,1,0,0},{56,8,.5f,1,1,0},{8,56,.5f,1,0,1},{56,56,.5f,1,1,1}};
+                    bridge_mem.Write(0x80114000,quad,sizeof(quad));
+                    // mov oPos,v0; mov oD0,c[96] (final) uploaded at slot 2.
+                    const uint32_t prog[8]={0,(1u<<21)|0x1b,2u<<26,0xf800,0,(1u<<21)|(96u<<13)|0x1b,3u<<26,0xf819};
+                    std::vector<hulkpocket::Nv2aMethod> upload={{0x1e94,6},{0x1e9c,2},{0x1ea0,2},{0x1ea4,96},
+                        {0xb80,std::bit_cast<uint32_t>(.25f)},{0xb84,std::bit_cast<uint32_t>(1.f)},{0xb88,0},{0xb8c,std::bit_cast<uint32_t>(1.f)}};
+                    for(unsigned k=0;k<8;++k)upload.push_back({0xb00+4*k,prog[k]});
+                    for(unsigned k=0;k<upload.size();++k){
+                        bridge_mem.Write32(scratch+8*k,(1u<<18)|upload[k].method);bridge_mem.Write32(scratch+8*k+4,upload[k].value);
+                    }
+                    bridge.ApplyPush(scratch,scratch+8*upload.size(),true);
+                    call("D3DDevice_Clear",{0,0,0xf0,0xff0000ff,std::bit_cast<uint32_t>(1.f),0});
+                    bridge.SyncFixedDiffuseShader(device,true);
+                    if(bridge.Snapshot().vs->program.size()!=8)throw std::runtime_error("Pass-through program length mismatch");
+                    if(bridge.VerifyGuestGeometry(6,0,4,0)!=4)throw std::runtime_error("Pass-through geometry mismatch");
+                    bridge.ReplayCapturedShaderDiagnostic(6,0,4,0,true);
+                    Expect("pass-through vertex shader object",backend.ReadPixel(32,32),{64,255,0,255});
+                    Expect("pass-through outside quad",backend.ReadPixel(2,2),{0,0,255,255});
+                    // Without a final instruction in the upload the object is refused.
+                    // The upload cursor (0x1E9C), not the method address, picks the word:
+                    // rewrite slot 3 without its final flag; slot 4 was never written.
+                    std::vector<hulkpocket::Nv2aMethod> unterminated={{0x1e9c,3},{0xb00,prog[4]},{0xb04,prog[5]},{0xb08,prog[6]},{0xb0c,0xf818}};
+                    for(unsigned k=0;k<unterminated.size();++k){
+                        bridge_mem.Write32(scratch+8*k,(1u<<18)|unterminated[k].method);bridge_mem.Write32(scratch+8*k+4,unterminated[k].value);
+                    }
+                    bridge.ApplyPush(scratch,scratch+8*unterminated.size(),true);
+                    std::string why;
+                    try{bridge.SyncFixedDiffuseShader(device,true);}catch(const std::logic_error& e){why=e.what();}
+                    if(why.find("pass-through")==std::string::npos)throw std::runtime_error("Unterminated pass-through program accepted");
+                    // Restore the fixed fixture: program mode off, FVF declaration,
+                    // pixel shader, textures and the triangle stream.
+                    bridge_mem.Write32(scratch,(1u<<18)|0x1e94);bridge_mem.Write32(scratch+4,0);
+                    bridge.ApplyPush(scratch,scratch+8,true);
+                    bridge_mem.Write32(device+0x794,decl);bridge_mem.Write32(device+0x784,saved_ps);
+                    bridge_mem.Write32(device+0xf88,tex0);bridge_mem.Write32(device+0xf8c,tex1);
+                    bridge_mem.Write(0x80114000,tri,sizeof(tri));
+                    call("D3DDevice_Clear",{0,0,0xf0,0xff0000ff,std::bit_cast<uint32_t>(1.f),0});
+                    std::printf("pass-through vertex shader: captured %zu-word program drawn\n",size_t(8));
+                }
                 bridge_mem.Write32(tex1+4,0x115200);
                 bool mismatched=false;
                 try{bridge.SyncFixedDiffuseShader(device,true);}catch(const std::logic_error&){mismatched=true;}
