@@ -962,6 +962,10 @@ public:
         else if(lighting&&!normal)reason="lighting without vertex normal";
         else if(lighting&&!material_captured_)reason="lighting without observed material";
         else if(lighting&&(!light_enable_seen_||(state_.light_enable&~light_defined_)))reason="enabled light not observed";
+        // NV2A takes the non-local-viewer specular eye direction from
+        // NV097_SET_EYE_VECTOR; the shared fixed shader assumes (0,0,1).
+        else if(lighting&&state_.rs[gpu::kRsSpecularEnable]&&!state_.rs[gpu::kRsLocalViewer]&&push_constants_.eye_vector_seen)
+            reason="fixed specular without local viewer after NV2A eye vector";
         else if(state_.rs[gpu::kRsFogEnable]>1)reason="invalid fog enable";
         else if(fixed&&state_.rs[gpu::kRsRangeFogEnable])reason="range fog";
         else if(state_.rs[gpu::kRsVertexBlend])reason="fixed-function vertex blending";

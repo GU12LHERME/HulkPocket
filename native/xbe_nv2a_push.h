@@ -2,6 +2,7 @@
 #include "xbox_guest_address_space.h"
 #include "gpu/state.h"
 #include <bit>
+#include <cmath>
 #include <bitset>
 #include <vector>
 #include <stdexcept>
@@ -88,6 +89,9 @@ struct Nv2aConstantCursor {
     uint32_t program_word=0,program_start=0,execution_mode=0;
     bool program_load_seen=false,program_start_seen=false,execution_mode_seen=false,context_write=false;
     bool execution_range_priv=false;
+    // NV097_SET_EYE_VECTOR, retained for the fixed specular check.
+    bool eye_vector_seen=false;
+    std::array<float,3> eye_vector{};
     bool TextureReady(unsigned stage)const{
         return texture_words.at(stage)==3&&texture_dirty.at(stage)&&
             (texture_dirty.at(stage)==3||texture_control.at(stage));
@@ -258,6 +262,21 @@ inline void ApplyNv2aState(gpu::State& state,Nv2aConstantCursor& cursor,
             if(m==0x030c||m==0x032c){
                 if(v>1)throw std::logic_error("Invalid NV2A depth/stencil test enable");
                 simple[m/4]=v;next.pending_raw_configuration=true;continue;
+            }
+            // NV097_SET_EYE_VECTOR (nxdk nv_regs.h, three floats): the eye
+            // direction of the fixed-function specular term without a local
+            // viewer. Vertex programs ignore it (RP6 2e807f2 wrote it before an
+            // effect-pass DrawVerticesUP drawn with a vertex program). Retained;
+            // the bridge rejects fixed specular draws without a local viewer
+            // once it is set, as the shared FixedVertexHlsl assumes (0,0,1).
+            if(m>=0x181c&&m<=0x1824){
+                const float f=std::bit_cast<float>(v);
+                if(!std::isfinite(f)){
+                    char detail[80];std::snprintf(detail,sizeof(detail),"Nonfinite NV2A eye vector %04X=%08X",m,v);
+                    throw std::invalid_argument(detail);
+                }
+                next.eye_vector[(m-0x181c)/4]=f;next.eye_vector_seen=true;
+                simple[m/4]=v;continue;
             }
             // NV097_SET_LINE_WIDTH (6.3 fixed, max 63 << 3): lines only.
             if(m==0x0380){

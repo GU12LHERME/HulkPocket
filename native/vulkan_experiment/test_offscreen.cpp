@@ -607,6 +607,20 @@ int main(int argc,char** argv){
             reject(0x030c,2,"depth/stencil test enable");
             reject(0x0380,64u<<3,"line width");
             reject(0x1d7c,0xffff0001,"anti-aliasing control FFFF0001");
+            {
+                // NV097_SET_EYE_VECTOR before the effect pass (RP6 2e807f2).
+                auto s=guest_state;hulkpocket::Nv2aConstantCursor c{};
+                hulkpocket::ApplyNv2aState(s,c,{{0x181c,0x3f0f286c},{0x1820,0x3eaf286c},{0x1824,0x3dca1af3}},true);
+                if(!c.eye_vector_seen||c.eye_vector[0]!=std::bit_cast<float>(0x3f0f286cu)||
+                   c.eye_vector[2]!=std::bit_cast<float>(0x3dca1af3u)||s.simple[0x1820/4]!=0x3eaf286c)
+                    throw std::runtime_error("NV2A eye vector not retained");
+                std::string why;
+                try{auto s2=guest_state;hulkpocket::Nv2aConstantCursor c2{};
+                    hulkpocket::ApplyNv2aState(s2,c2,{{0x1820,0x7fc00000}},true);}
+                catch(const std::invalid_argument& e){why=e.what();}
+                if(why.find("Nonfinite NV2A eye vector 1820=7FC00000")==std::string::npos)
+                    throw std::runtime_error("Nonfinite eye vector accepted");
+            }
             std::printf("XDK SetRenderTarget packet: %zu methods retained, strict rejections reported\n",packet.size());
         }
         hulkpocket::ApplyNv2aState(guest_state,cursor,{{0x1e94,0}},true);
