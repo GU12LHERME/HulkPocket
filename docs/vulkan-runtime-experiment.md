@@ -535,3 +535,16 @@ Fault capture, so a crash is never blind again:
 - **Chained crash handler.** In the Android preview, `fault_chain_previous` restores the previous action (Android's crash handler, saved at install) and returns, so the system records a tombstone with the native backtrace, which the export's ApplicationExitInfo section includes.
 - **Export.** The launcher appends the note to the exported report.
 - **Defaults and test.** Host defaults are unchanged (stderr, `_exit(128+sig)`). `test_xbe_fault_diagnostic` adds the chained case: the note file holds the line, and the process dies by SIGSEGV itself.
+
+## RP6 report 9a978af: the boot crash is in the title's save code (corrupt save)
+
+User report: the revert did not help, and three more exits followed about 20 s apart. This time both new captures worked. The fault note reads `Guest fault signal=0xB guest_address=0x0F145000 thread=0x108`, and the exit history now has `reason=5` (CRASH_NATIVE) with a tombstone: `SIGSEGV SEGV_ACCERR`. The faulting thread's backtrace is `__memcpy` ← `sub_00211DBB` ← `sub_00211F09` ← `sub_002120A0` ← `sub_002120E1` ← `sub_002781C0` ← `sub_00279490` ← `sub_00279630` ← `sub_00273CB0` ← `sub_002731D0` ← `sub_0026DB70`. The Thunderclap docs (facts only) name these: 0x002731D0 is the title's DriveThread (save/file worker), 0x00273CB0 is SaveGameOpenRequest, and 0x002781C0/0x00279490 are the C helpers that call XCalculateSignature. The copy reads 16 bytes at 0x0F145000, a page in the 4 MiB slot of guest thread #20 (0x0F000000), 2.7 MiB below that slot's committed stack top, read by thread 0x108. That is a wild pointer rather than a stack overflow, and it would not be mapped on a real Xbox either.
+
+So at boot the drive thread opens the save that the d70d99d save attempt left behind (that attempt crashed mid-save), and the signature check over its contents reads through a bad offset. The 84ba46b "menu does not open" crashes were the same thing, since the copy reductions were not involved. The original crash while saving probably runs the same signature path; the next attempt will leave its own fault note and tombstone.
+
+What changed:
+- **"Apagar saves do jogo" (launcher):** with a confirmation, deletes everything below `preview-partition1/UDATA/56550039`, walking the tree without following links and keeping the directory itself.
+- **Save tree listing in the export:** names, sizes and modification times only, no contents, at most 200 entries.
+- **Retained report lines:** `XBOX SAVE` and `XBOX WRITE` lines are now kept in the report's events, so a save attempt leaves a trace.
+
+The copy reductions stay reverted for now and return one at a time with live-path tests, as planned.

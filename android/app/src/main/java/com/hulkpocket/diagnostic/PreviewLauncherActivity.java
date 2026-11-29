@@ -41,6 +41,16 @@ public final class PreviewLauncherActivity extends Activity {
         collect.setEnabled(BuildConfig.VULKAN_PREVIEW);panel.addView(collect);
         playButton=new Button(this);playButton.setText("Jogar");panel.addView(playButton);
         Button report=new Button(this);report.setText("Exportar último relatório");panel.addView(report);
+        // RP6 9a978af: a save left by a crash during saving made the title's
+        // drive thread crash at every boot (XCalculateSignature over-read).
+        // Let the user clear the title's save tree; the directory itself stays.
+        Button wipe=new Button(this);wipe.setText("Apagar saves do jogo");panel.addView(wipe);
+        wipe.setOnClickListener(v->new android.app.AlertDialog.Builder(this).setTitle("Apagar saves")
+            .setMessage("Apaga todos os saves e dados salvos do jogo neste aparelho. Não pode ser desfeito.")
+            .setNegativeButton("Cancelar",null).setPositiveButton("Apagar",(a,c)->{
+                int removed=wipeSaves();
+                status.setText(removed<0?"Não foi possível apagar os saves.":"Saves apagados ("+removed+" itens).");
+            }).show());
         report.setOnClickListener(v->{
             File f=new File(root(),"preview-report.txt");
             if(!f.isFile()){status.setText("Nenhum relatório disponível.");return;}
@@ -131,6 +141,47 @@ public final class PreviewLauncherActivity extends Activity {
         if(h[0]!=127||h[1]!='E'||h[2]!='L'||h[3]!='F'||h[4]!=2||h[5]!=1||h[16]!=3||h[17]!=0||(h[18]&255)!=183||h[19]!=0)throw new IOException("Módulo não é ELF ARM64 compartilhado");
         return p;
     }
+    private java.nio.file.Path saveRoot(){return new File(getFilesDir(),"preview-partition1/UDATA/56550039").toPath();}
+    // Delete everything below the title save directory without following links.
+    private int wipeSaves(){
+        final java.nio.file.Path root=saveRoot();
+        if(!java.nio.file.Files.isDirectory(root,java.nio.file.LinkOption.NOFOLLOW_LINKS))return 0;
+        final int[] count={0};
+        try{
+            java.nio.file.Files.walkFileTree(root,new java.nio.file.SimpleFileVisitor<java.nio.file.Path>(){
+                @Override public java.nio.file.FileVisitResult visitFile(java.nio.file.Path p,java.nio.file.attribute.BasicFileAttributes a)throws IOException{
+                    java.nio.file.Files.delete(p);count[0]++;return java.nio.file.FileVisitResult.CONTINUE;
+                }
+                @Override public java.nio.file.FileVisitResult postVisitDirectory(java.nio.file.Path d,IOException e)throws IOException{
+                    if(e!=null)throw e;
+                    if(!d.equals(root)){java.nio.file.Files.delete(d);count[0]++;}
+                    return java.nio.file.FileVisitResult.CONTINUE;
+                }
+            });
+        }catch(IOException ex){return -1;}
+        return count[0];
+    }
+    // Names, sizes and dates of the title save tree (no contents), for the report.
+    private String saveTreeListing(){
+        StringBuilder s=new StringBuilder("\nTitle save tree (UDATA/56550039):\n");
+        final java.nio.file.Path root=saveRoot();
+        if(!java.nio.file.Files.isDirectory(root,java.nio.file.LinkOption.NOFOLLOW_LINKS)){s.append("missing\n");return s.toString();}
+        try{
+            final int[] n={0};
+            java.nio.file.Files.walkFileTree(root,new java.nio.file.SimpleFileVisitor<java.nio.file.Path>(){
+                @Override public java.nio.file.FileVisitResult visitFile(java.nio.file.Path p,java.nio.file.attribute.BasicFileAttributes a){
+                    if(n[0]++<200)s.append(root.relativize(p)).append(" size=").append(a.size()).append(" modified=").append(a.lastModifiedTime()).append('\n');
+                    return java.nio.file.FileVisitResult.CONTINUE;
+                }
+                @Override public java.nio.file.FileVisitResult preVisitDirectory(java.nio.file.Path d,java.nio.file.attribute.BasicFileAttributes a){
+                    if(!d.equals(root)&&n[0]++<200)s.append(root.relativize(d)).append("/ modified=").append(a.lastModifiedTime()).append('\n');
+                    return java.nio.file.FileVisitResult.CONTINUE;
+                }
+            });
+            if(n[0]==0)s.append("empty\n");
+        }catch(IOException ex){s.append("unreadable: ").append(ex).append('\n');}
+        return s.toString();
+    }
     // Why the app's processes ended (Android 11+). A native crash or a kill by
     // the system leaves no line in the preview report (it is flushed every 2 s),
     // so the export appends the system's record: reason, description, memory
@@ -178,7 +229,7 @@ public final class PreviewLauncherActivity extends Activity {
             try(InputStream in=new FileInputStream(new File(root(),"preview-report.txt"));OutputStream out=getContentResolver().openOutputStream(uri,"wt")){
                 if(out==null)throw new IOException("Destino inacessível");
                 byte[] buf=new byte[8192];int n;while((n=in.read(buf))>0)out.write(buf,0,n);
-                out.write(exitHistory().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                out.write((saveTreeListing()+exitHistory()).getBytes(java.nio.charset.StandardCharsets.UTF_8));
                 status.setText("Relatório exportado.");
             }catch(IOException ex){status.setText(ex.toString());}return;
         }
