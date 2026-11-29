@@ -578,6 +578,37 @@ int main(int argc,char** argv){
             catch(const std::logic_error& e){rejected=std::string(e.what()).find("00000003")!=std::string::npos;}
             if(!rejected)throw std::runtime_error("Invalid transform mode accepted or not reported");
         }
+        {
+            // XDK SetRenderTarget packet from RP6 f22580f (bloom target 320x240,
+            // no depth): NOP/WAIT_FOR_IDLE around the surface writes, CONTROL0,
+            // depth/stencil test off, line width, AA control disabled.
+            hulkpocket::Nv2aConstantCursor rt_cursor{};
+            auto rt_state=guest_state;
+            const std::vector<hulkpocket::Nv2aMethod> packet={
+                {0x0100,0},{0x020c,0x500},{0x0100,0},{0x0110,0},{0x0100,0},{0x0210,0x0309b000},
+                {0x0100,0},{0x0110,0},{0x0100,0},{0x0214,0},{0x0100,0},{0x0110,0},
+                {0x0290,0x00100001},{0x030c,0},{0x032c,0},{0x0208,0x128},{0x0380,8},{0x1d7c,0xffff0000},
+                {0x0200,0x01400000},{0x0204,0x00f00000},{0x02b4,0},{0x02c0,0x01400000},{0x02e0,0x00f00000},
+                {0x0a20,0x3f080000},{0x0a24,0x3f080000},{0x0a28,0},{0x0a2c,0},{0x0394,0},{0x0398,0x4b7fffff}};
+            hulkpocket::ApplyNv2aState(rt_state,rt_cursor,packet,true);
+            if(rt_state.simple[0x0290/4]!=0x00100001||rt_state.simple[0x1d7c/4]!=0xffff0000||
+               rt_state.simple[0x020c/4]!=0x500||rt_cursor.surface_pending!=0x0f)
+                throw std::runtime_error("SetRenderTarget packet not retained");
+            auto reject=[&](uint32_t m,uint32_t v,const char* text){
+                auto s=guest_state;hulkpocket::Nv2aConstantCursor c{};std::string why;
+                try{hulkpocket::ApplyNv2aState(s,c,{{m,v}},true);}catch(const std::logic_error& e){why=e.what();}
+                if(why.find(text)==std::string::npos)
+                    throw std::runtime_error(std::string("NV2A method accepted or misreported: ")+text);
+            };
+            reject(0x0100,1,"NO_OPERATION with argument 00000001");
+            reject(0x0110,2,"WAIT_FOR_IDLE with argument 00000002");
+            reject(0x0290,0x00010001,"CONTROL0 00010001");   // Z perspective (W buffer)
+            reject(0x0290,0x00001000,"CONTROL0 00001000");   // float Z
+            reject(0x030c,2,"depth/stencil test enable");
+            reject(0x0380,64u<<3,"line width");
+            reject(0x1d7c,0xffff0001,"anti-aliasing control FFFF0001");
+            std::printf("XDK SetRenderTarget packet: %zu methods retained, strict rejections reported\n",packet.size());
+        }
         hulkpocket::ApplyNv2aState(guest_state,cursor,{{0x1e94,0}},true);
         bool wrong_mode=false;
         try{(void)hulkpocket::CaptureNv2aVertexProgram(cursor,2);}catch(const std::logic_error&){wrong_mode=true;}
@@ -753,13 +784,34 @@ int main(int argc,char** argv){
                 if(backend.ReadPixel(32,32)!=std::array<uint8_t,4>{255,0,255,128}||
                    bridge_mem.Read32(0x80110000+(32*64+32)*4)!=0x80ff00ff||bridge_mem.Read32(0x80110000)!=0xff0000ff)
                     throw std::runtime_error("Main frame disturbed by auxiliary target");
-                // Depth tests on an auxiliary target are rejected, not ignored.
+                // No depth surface bound (SetRenderTarget(aux, NULL), as the
+                // title's bloom target, RP6 f22580f): ZENABLE/STENCILENABLE left
+                // set in the D3D mirror do not apply, the draw lands, and the
+                // guest render states are untouched.
                 call("D3DDevice_SetRenderTarget",{aux,0});viewport(32,32);
-                auto st=bridge.Snapshot();st.rs[gpu::kRsZEnable]=1;
-                bool rejected=false;
+                call("D3DDevice_Clear",{0,0,0xf0,0xff0000ff,std::bit_cast<uint32_t>(1.f),0});
+                auto st=bridge.Snapshot();st.rs[gpu::kRsZEnable]=1;st.rs[gpu::kRsStencilEnable]=1;
+                if(st.zs.header)throw std::runtime_error("Auxiliary fixture unexpectedly has depth");
+                {gpu::Assembled as{};if(!gpu::Assemble(st,5,0,3,nullptr,as))throw std::runtime_error("Aux assembly failed");
+                 backend.DrawAssembled(st,5,0,3,nullptr,as);}
+                if(st.rs[gpu::kRsZEnable]!=1||st.rs[gpu::kRsStencilEnable]!=1)
+                    throw std::runtime_error("Auxiliary draw changed caller render states");
+                call("D3DDevice_SetRenderTarget",{surface,0});viewport(64,64);
+                (void)bridge.Present(surface); // leaving the aux target writes its color back
+                std::printf("aux without depth: corner %08X centre %08X\n",
+                    bridge_mem.Read32(0x8011c000),bridge_mem.Read32(0x8011c000+(16*32+16)*4));
+                if(bridge_mem.Read32(0x8011c000)!=0xff0000ff||bridge_mem.Read32(0x8011c000+(16*32+16)*4)!=0x80ff00ff)
+                    throw std::runtime_error("Auxiliary draw without depth surface not rendered");
+                // With a depth surface bound, depth tests on an auxiliary
+                // target are still rejected, not ignored. Only the header
+                // matters for this check; the rejection precedes any use.
+                call("D3DDevice_SetRenderTarget",{aux,0});viewport(32,32);
+                st=bridge.Snapshot();st.rs[gpu::kRsZEnable]=1;st.zs.header=0x20400;
+                std::string why;
                 try{gpu::Assembled as{};if(gpu::Assemble(st,5,0,3,nullptr,as))backend.DrawAssembled(st,5,0,3,nullptr,as);}
-                catch(const std::logic_error&){rejected=true;}
-                if(!rejected)throw std::runtime_error("Auxiliary depth test accepted");
+                catch(const std::logic_error& e){why=e.what();}
+                if(why.find("depth/stencil test unsupported: zenable=1")==std::string::npos)
+                    throw std::runtime_error("Auxiliary depth test with depth surface accepted");
                 call("D3DDevice_SetRenderTarget",{surface,0});viewport(64,64);
                 std::printf("auxiliary target: 32x32 effect pass written back, main frame intact (%s)\n",backend.PerfCounters().c_str()+1);
             }

@@ -98,7 +98,19 @@ class VulkanBridgeBackend final:public gpu::Backend {
         else{EnsureAuxColor(a);a.core->ClearFrame(flags,color,1,0,regions);}
         a.dirty=true;
     }
-    void DrawAux(const gpu::TextureDesc& d,const gpu::State& s,const gpu::Assembled& as){
+    void DrawAux(const gpu::TextureDesc& d,const gpu::State& in,const gpu::Assembled& as){
+        // Without a depth surface there is no depth or stencil test: D3D
+        // ignores ZENABLE/STENCILENABLE then, and the XDK SetRenderTarget
+        // writes NV097 depth/stencil test enable 0 itself (RP6 f22580f, the
+        // 320x240 bloom target with zeta offset 0). The render states stay
+        // in the guest mirror for the next depth-bound target, so only this
+        // draw's copy drops them. A bound depth surface keeps the rejection.
+        std::unique_ptr<gpu::State> no_depth;
+        if(!in.zs.header&&(in.rs[gpu::kRsZEnable]||in.rs[gpu::kRsStencilEnable])){
+            no_depth=std::make_unique<gpu::State>(in);
+            no_depth->rs[gpu::kRsZEnable]=no_depth->rs[gpu::kRsStencilEnable]=0;
+        }
+        const gpu::State& s=no_depth?*no_depth:in;
         if(s.rs[gpu::kRsZEnable]||s.rs[gpu::kRsStencilEnable])
             throw std::logic_error("Vulkan auxiliary target with depth/stencil test unsupported: zenable="+
                 std::to_string(s.rs[gpu::kRsZEnable])+" stencil="+std::to_string(s.rs[gpu::kRsStencilEnable])+SurfaceText(s.rt));

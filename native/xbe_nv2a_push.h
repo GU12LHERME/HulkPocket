@@ -223,6 +223,57 @@ inline void ApplyNv2aState(gpu::State& state,Nv2aConstantCursor& cursor,
             if(v)throw std::logic_error("Unsupported vertex cache break argument");
             continue;
         }
+        // Surface reprogramming packet of the XDK SetRenderTarget (RP6 f22580f:
+        // the 320x240 bloom target after the effects CopyRects). Register facts
+        // from nxdk lib/pbkit/nv_regs.h (fafbe41b) and, for 0x1D7C, xemu
+        // hw/xbox/nv2a/nv2a_regs.h (bac5e7d0).
+        if(capture_combiner){
+            // NV097_NO_OPERATION / NV097_WAIT_FOR_IDLE bracket the surface
+            // writes. Methods are applied in order and the host backend is
+            // synchronous, so both only order work. A nonzero NO_OPERATION
+            // argument requests a software notify, which is not integrated.
+            if(m==0x0100||m==0x0110){
+                if(v){
+                    char detail[80];std::snprintf(detail,sizeof(detail),"NV2A %s with argument %08X not integrated",
+                        m==0x0100?"NO_OPERATION":"WAIT_FOR_IDLE",v);
+                    throw std::logic_error(detail);
+                }
+                continue;
+            }
+            // NV097_SET_CONTROL0: STENCIL_WRITE_ENABLE (bit 0) and
+            // TEXTURE_PERSPECTIVE_ENABLE (bit 20) only. Float Z (bit 12),
+            // Z_PERSPECTIVE (bit 16, W buffer) and colour-space conversion
+            // (bits 28-31) change depth or colour results and stay rejected.
+            if(m==0x0290){
+                if(v&~0x00100001u){
+                    char detail[80];std::snprintf(detail,sizeof(detail),"Unsupported NV2A CONTROL0 %08X",v);
+                    throw std::logic_error(detail);
+                }
+                simple[m/4]=v;next.pending_raw_configuration=true;continue;
+            }
+            // NV097_SET_DEPTH_TEST_ENABLE / SET_STENCIL_TEST_ENABLE. The XDK
+            // writes 0 when the new target has no depth surface (zeta offset
+            // 0, validated by the bridge). The draw path keeps using the D3D
+            // render states; a bound depth surface is required for them.
+            if(m==0x030c||m==0x032c){
+                if(v>1)throw std::logic_error("Invalid NV2A depth/stencil test enable");
+                simple[m/4]=v;next.pending_raw_configuration=true;continue;
+            }
+            // NV097_SET_LINE_WIDTH (6.3 fixed, max 63 << 3): lines only.
+            if(m==0x0380){
+                if(v>(63u<<3))throw std::logic_error("Invalid NV2A line width");
+                simple[m/4]=v;next.pending_raw_configuration=true;continue;
+            }
+            // NV097_SET_ANTI_ALIASING_CONTROL: bit 0 enable, sample mask in
+            // bits 16-31. Only disabled multisampling matches the targets.
+            if(m==0x1d7c){
+                if(v&0xffffu){
+                    char detail[80];std::snprintf(detail,sizeof(detail),"Unsupported NV2A anti-aliasing control %08X",v);
+                    throw std::logic_error(detail);
+                }
+                simple[m/4]=v;next.pending_raw_configuration=true;continue;
+            }
+        }
         if(capture_combiner&&m==gpu::kMCountEnable){
             if(v>1)throw std::logic_error("Invalid NV2A visibility count enable");
             simple[m/4]=v;continue;
