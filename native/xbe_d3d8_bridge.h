@@ -48,6 +48,7 @@ class XbeD3d8Bridge {
     std::set<std::vector<uint32_t>> two_sided_front_programs_;
     std::set<uint32_t> pixel_def_reports_,texture_mode_reports_; // reported once each, bounded
     std::set<uint64_t> unused_texture_reports_;
+    std::set<uint32_t> current_input_reports_;
     bool ps_texture_modes_synced_=false;
     uint32_t light_defined_=0,light_enable_seen_=0;
     uint32_t presents_=0,framebuffer_w_=0,framebuffer_h_=0;
@@ -1054,32 +1055,29 @@ public:
                 replay.textures[st]=0;replay.palettes[st]=0;
             }
         }
-        bool current_v11=false;
-        if(program&&push_constants_.current_v11_seen&&state_.vs->inputs[11].stream<0){
-            // Operand mux 2 = vertex input; shared input selector word1[12:9].
-            const auto& words=state_.vs->program;
-            for(size_t n=0;n+4<=words.size();n+=4)
-                if(((words[n+1]>>9)&15)==11&&
-                   (((words[n+2]>>26)&3)==2||((words[n+2]>>11)&3)==2||((words[n+3]>>28)&3)==2))
-                    current_v11=true;
-            if(current_v11&&!allow_fixed)throw std::logic_error("Current NV2A v11 requires Vulkan replay");
-        }
+        // Inputs a vertex program reads without a stream take the current value
+        // from NV097_SET_VERTEX_DATA4UB, as NV2A does: v11 since earlier runs,
+        // v10 for the skin program (RP6 916f341, 68 instructions, frame 5971).
+        // v3/v4/v7/v8 keep their earlier untranslated behaviour (the effect
+        // passes drew with it); a read of one is reported once.
+        uint16_t current_inputs=0;
         if(program){
-            // A program reading an input with no stream and a pushed current
-            // value would need that constant; only v11 is translated. v3, v4,
-            // v7 and v8 were accepted before this check and drawn by the
-            // effect passes (RP6 1cb2f07..0445ffc), so they keep their
-            // behaviour; slots newly accepted (v10 from RP6 0445ffc) are guarded.
-            constexpr uint16_t kPreviouslyAccepted=(1u<<3)|(1u<<4)|(1u<<7)|(1u<<8)|(1u<<11);
+            constexpr uint16_t kLegacy=(1u<<3)|(1u<<4)|(1u<<7)|(1u<<8);
+            // Operand mux 2 = vertex input; shared input selector word1[12:9].
             const auto& words=state_.vs->program;
             for(size_t n=0;n+4<=words.size();n+=4){
                 const unsigned r=(words[n+1]>>9)&15;
-                if((kPreviouslyAccepted&(1u<<r))||state_.vs->inputs[r].stream>=0||!(push_constants_.current_4ub_seen&(1u<<r)))continue;
-                if(((words[n+2]>>26)&3)==2||((words[n+2]>>11)&3)==2||((words[n+3]>>28)&3)==2){
-                    char detail[96];std::snprintf(detail,sizeof(detail),"Program reads current NV2A v%u without a stream (not integrated)",r);
-                    throw std::logic_error(detail);
+                if(state_.vs->inputs[r].stream>=0||!(push_constants_.current_4ub_seen&(1u<<r)))continue;
+                if(((words[n+2]>>26)&3)!=2&&((words[n+2]>>11)&3)!=2&&((words[n+3]>>28)&3)!=2)continue;
+                if(kLegacy&(1u<<r)){
+                    if(current_input_reports_.insert(0x100u|r).second)
+                        std::fprintf(stderr,"D3D CURRENT ATTRIBUTE v%u read without a stream: current value %08X not synthesized (earlier behaviour kept)\n",
+                            r,state_.simple[(0x1940+4*r)/4]);
+                    continue;
                 }
+                current_inputs|=uint16_t(1u<<r);
             }
+            if(current_inputs&&!allow_fixed)throw std::logic_error("Current NV2A vertex input requires Vulkan replay");
         }
         if(!program){
             gpu::VertexShader fvf_layout;
@@ -1154,7 +1152,7 @@ public:
             replay.simple[m/4]=state_.simple[m/4];
         for(uint32_t m=0;m<0x2000;m+=4)if(IsCombinerMethod(m))replay.simple[m/4]=state_.simple[m/4];
         auto* ip=indices?gpu::CheckedGuestRange(indices,uint64_t(count)*2):nullptr;
-        if(current_v11){
+        if(current_inputs){
             gpu::Assembled local;
             const auto* source=prepared;
             if(!source){
@@ -1162,21 +1160,29 @@ public:
                     throw std::logic_error("Cannot assemble latched NV2A vertex input");
                 source=&local;
             }
-            if(!source->vertex_count||source->vertex_count>262144||
-               source->buffer_count>=source->buffers.size()||(source->regs&(1u<<11)))
+            if(!source->vertex_count||source->vertex_count>262144||(source->regs&current_inputs))
                 throw std::logic_error("Invalid current NV2A vertex input assembly");
             // XboxXBERecomp ApplyImmediate decodes SET_VERTEX_DATA4UB as
             // low byte X, then Y,Z,W normalized by 255. R8G8B8A8_UNORM
             // provides exactly that ordering, unlike D3DCOLOR BGRA.
             // Repeat for every assembled vertex (including dense indexed
             // spans); original indices and source buffers stay untouched.
-            std::vector<uint32_t> values(source->vertex_count,push_constants_.current_v11);
+            std::array<std::vector<uint32_t>,16> values;
             auto expanded=*source; // source owns original pointed-to storage
-            const auto slot=expanded.buffer_count++;
-            expanded.buffers[slot]={reinterpret_cast<const uint8_t*>(values.data()),uint32_t(values.size()*4),4};
-            expanded.elements[11]={gpu::kVertexR8G8B8A8_UNORM,uint8_t(slot),0};
-            expanded.regs|=1u<<11;
-            expanded.decode&=~(uint64_t(15)<<(11*4));
+            for(unsigned r=0;r<16;++r){
+                if(!(current_inputs&(1u<<r)))continue;
+                if(expanded.buffer_count>=expanded.buffers.size())
+                    throw std::logic_error("Too many synthesized NV2A vertex inputs");
+                const uint32_t value=r==11?push_constants_.current_v11:state_.simple[(0x1940+4*r)/4];
+                if(r!=11&&current_input_reports_.insert(r).second)
+                    std::fprintf(stderr,"D3D CURRENT ATTRIBUTE v%u=%08X synthesized for program draws without a stream\n",r,value);
+                values[r].assign(source->vertex_count,value);
+                const auto slot=expanded.buffer_count++;
+                expanded.buffers[slot]={reinterpret_cast<const uint8_t*>(values[r].data()),uint32_t(values[r].size()*4),4};
+                expanded.elements[r]={gpu::kVertexR8G8B8A8_UNORM,uint8_t(slot),0};
+                expanded.regs|=1u<<r;
+                expanded.decode&=~(uint64_t(15)<<(r*4));
+            }
             backend_.DrawAssembled(replay,prim,start,count,ip,expanded);
         }else if(prepared)backend_.DrawAssembled(replay,prim,start,count,ip,*prepared);
         else backend_.Draw(replay,prim,start,count,ip);
