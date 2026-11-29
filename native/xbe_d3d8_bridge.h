@@ -45,7 +45,8 @@ class XbeD3d8Bridge {
     std::mutex lock_;
     bool initialized_=false;
     bool material_captured_=false;
-    std::set<std::vector<uint32_t>> two_sided_front_programs_; // reported once each, bounded
+    std::set<std::vector<uint32_t>> two_sided_front_programs_;
+    std::set<uint32_t> pixel_def_reports_; // reported once each, bounded
     uint32_t light_defined_=0,light_enable_seen_=0;
     uint32_t presents_=0,framebuffer_w_=0,framebuffer_h_=0;
     static float Float(uint32_t x){return std::bit_cast<float>(x);}
@@ -636,7 +637,23 @@ public:
         next.vs_handle=fvf;next.vs=std::move(packed);next.ps.reset();
         if(pixel){
             gpu::CheckedGuestRange(pixel,4);
-            next.ps=CaptureNv2aCombiner(next,push_constants_,pixel);
+            // X_PixelShader {RefCount, D3DOwned, pPSDef} (Cxbx-Reloaded
+            // XbD3D8Types.h): the title's own 60-dword D3DPIXELSHADERDEF.
+            std::array<uint32_t,60> guest_def{};bool have_def=false;
+            if(!(pixel%4)&&mem_.IsCommitted(pixel,12)){
+                const auto def_ptr=Read(uint64_t(pixel)+8);
+                if(def_ptr&&!(def_ptr%4)&&mem_.IsCommitted(def_ptr,240)){
+                    std::memcpy(guest_def.data(),gpu::CheckedGuestRange(def_ptr,240),240);have_def=true;
+                }
+            }
+            std::vector<uint32_t> from_def;
+            next.ps=CaptureNv2aCombiner(next,push_constants_,pixel,have_def?guest_def.data():nullptr,&from_def);
+            if(!from_def.empty()&&pixel_def_reports_.size()<16&&pixel_def_reports_.insert(pixel).second){
+                std::string regs;
+                for(auto m:from_def){char b[8];std::snprintf(b,sizeof(b),"%s%04X",regs.empty()?"":",",m);regs+=b;}
+                std::fprintf(stderr,"D3D PIXEL SHADER DEFINITION handle=%08X registers=%s (not pushed; taken from the title's definition)\n",
+                    pixel,regs.c_str());
+            }
             next.rs[gpu::kRsPsTextureModes]=next.ps->def[54];
             for(unsigned st=0;st<4;++st){
                 auto mode=(next.ps->def[54]>>(5*st))&31;

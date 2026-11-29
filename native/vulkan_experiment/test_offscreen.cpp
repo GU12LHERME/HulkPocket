@@ -523,6 +523,38 @@ int main(int argc,char** argv){
         f.Draw(argv[1],false,false,false,false,&guest_state,false,&assembled,true);
         Expect("captured NV2A pixel combiner",f.Pixel(32,32),{32,255,64,128});
         {
+            // RP6 89aa057: the XDK pushed the pixel shader except the final
+            // combiner (0x288/0x28C) and texture modes (0x1E70), which its
+            // replaced draw path writes. Those come from the title's
+            // X_D3DPIXELSHADERDEF; pushed program registers must agree with it.
+            hulkpocket::Nv2aConstantCursor partial_cursor{};
+            auto partial_state=guest_state;
+            hulkpocket::ApplyNv2aState(partial_state,partial_cursor,{{kMPsCombinerCount,0},
+                {kMPsFinalConstant0,0xff20ff40},{kMPsFinalConstant1,0x80000000}},true);
+            std::array<uint32_t,60> def{};def[8]=0x00000001;def[9]=0x00001200;def[53]=0;def[54]=0;
+            def[43]=0x11111111; // constant: the pushed value wins
+            std::string why;
+            try{(void)hulkpocket::CaptureNv2aCombiner(partial_state,partial_cursor,0x10002);}
+            catch(const std::logic_error& e){why=e.what();}
+            if(why.find("Incomplete NV2A pixel shader state: 0288 never pushed")==std::string::npos)
+                throw std::runtime_error("Missing combiner register not named");
+            std::vector<uint32_t> filled;
+            guest_state.ps=hulkpocket::CaptureNv2aCombiner(partial_state,partial_cursor,0x10002,def.data(),&filled);
+            if(filled!=std::vector<uint32_t>{0x0288,0x028c,0x1e70})throw std::runtime_error("Definition fill list mismatch");
+            if(guest_state.ps->def[43]!=0xff20ff40)throw std::runtime_error("Pushed constant replaced by definition");
+            guest_state.simple=partial_state.simple;
+            guest_state.rs[kRsPsTextureModes]=guest_state.ps->def[54];
+            f.Draw(argv[1],false,false,false,false,&guest_state,false,&assembled,true);
+            Expect("pixel shader from pushes plus title definition",f.Pixel(32,32),{32,255,64,128});
+            // A pushed program register that disagrees with the definition stops.
+            hulkpocket::ApplyNv2aState(partial_state,partial_cursor,{{kMPsFinalAbcd,0x00000002}},true);
+            why.clear();
+            try{(void)hulkpocket::CaptureNv2aCombiner(partial_state,partial_cursor,0x10002,def.data(),&filled);}
+            catch(const std::logic_error& e){why=e.what();}
+            if(why.find("0288=00000002 disagrees with pixel shader definition 00000001")==std::string::npos)
+                throw std::runtime_error("Disagreeing pushed combiner register accepted");
+        }
+        {
             // One general combiner stage in the shape of the title's run-time
             // xps.1.1 effect shaders (Thunderclap graphics-backend.md: tex,
             // dp3, mad, mul_x2, _bx2): r0 = dp3_x2(c0_bx2, c1), final D = r0,

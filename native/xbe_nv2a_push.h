@@ -1,6 +1,7 @@
 #pragma once
 #include "xbox_guest_address_space.h"
 #include "gpu/state.h"
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <bitset>
@@ -111,12 +112,55 @@ inline bool IsCombinerMethod(uint32_t m){
            m==kMPsFinalConstant0||m==kMPsFinalConstant1||m==kMPsCombinerCount||
            m==0x1e70||m==kMPsDotMapping||m==kMPsInputTexture;
 }
-inline std::shared_ptr<gpu::PixelShader> CaptureNv2aCombiner(const gpu::State& s,const Nv2aConstantCursor& cursor,uint32_t handle){
+// D3DPIXELSHADERDEF index of an NV097 combiner register (XDK layout,
+// Cxbx-Reloaded X_D3DPIXELSHADERDEF): 0-7 alpha inputs, 8/9 final, 10-17 and
+// 18-25 stage constants, 26-33 alpha outputs, 34-41 rgb inputs, 42 compare,
+// 43/44 final constants, 45-52 rgb outputs, 53 count, 54 texture modes,
+// 55 dot mapping, 56 input texture.
+inline unsigned CombinerDefIndex(uint32_t m){
+    using namespace gpu;
+    auto in=[&](uint32_t b,unsigned base)->int{return m>=b&&m<b+32&&m%4==0?int(base+(m-b)/4):-1;};
+    for(auto [b,base]:{std::pair<uint32_t,unsigned>{kMPsAlphaInputs,0},{kMPsConstant0,10},{kMPsConstant1,18},
+                       {kMPsAlphaOutputs,26},{kMPsRgbInputs,34},{kMPsRgbOutputs,45}})
+        if(int i=in(b,base);i>=0)return unsigned(i);
+    switch(m){
+        case kMPsFinalAbcd:return 8;case kMPsFinalEfgh:return 9;case kMPsCompareMode:return 42;
+        case kMPsFinalConstant0:return 43;case kMPsFinalConstant1:return 44;case kMPsCombinerCount:return 53;
+        case 0x1e70:return 54;case kMPsDotMapping:return 55;case kMPsInputTexture:return 56;
+        default:throw std::logic_error("Not an NV2A combiner register");
+    }
+}
+// Rebuild the active pixel shader from the combiner registers the XDK pushed.
+// guest_def is the title's own X_D3DPIXELSHADERDEF (60 dwords) for this
+// handle, when readable. The XDK pushes most of it in SetPixelShader but
+// writes some registers (the final combiner, texture modes) from its draw
+// path, which the live draw hooks replace (RP6 89aa057). A register never
+// pushed is taken from guest_def; a pushed program register must equal it.
+// Constants keep the pushed value (SetPixelShaderConstant). from_def lists
+// the registers taken from guest_def.
+inline std::shared_ptr<gpu::PixelShader> CaptureNv2aCombiner(const gpu::State& s,const Nv2aConstantCursor& cursor,uint32_t handle,
+    const uint32_t* guest_def=nullptr,std::vector<uint32_t>* from_def=nullptr){
     using namespace gpu;
     if(!handle)throw std::invalid_argument("No active guest pixel shader");
     auto get=[&](uint32_t m){
-        if(!cursor.combiner_seen.test(m/4))throw std::logic_error("Incomplete NV2A pixel shader state");
-        return s.simple[m/4];
+        const unsigned i=CombinerDefIndex(m);
+        const bool constant=(i>=10&&i<26)||i==43||i==44;
+        char detail[112];
+        if(cursor.combiner_seen.test(m/4)){
+            const auto v=s.simple[m/4];
+            if(guest_def&&!constant&&v!=guest_def[i]){
+                std::snprintf(detail,sizeof(detail),"Pushed NV2A combiner register %04X=%08X disagrees with pixel shader definition %08X",
+                    m,v,guest_def[i]);
+                throw std::logic_error(detail);
+            }
+            return v;
+        }
+        if(!guest_def){
+            std::snprintf(detail,sizeof(detail),"Incomplete NV2A pixel shader state: %04X never pushed",m);
+            throw std::logic_error(detail);
+        }
+        if(from_def&&std::find(from_def->begin(),from_def->end(),m)==from_def->end())from_def->push_back(m);
+        return guest_def[i];
     };
     auto shader=std::make_shared<PixelShader>();shader->handle=handle;
     auto* d=shader->def;
@@ -149,6 +193,8 @@ inline std::shared_ptr<gpu::PixelShader> CaptureNv2aCombiner(const gpu::State& s
     }
     // Shared factors must come from stage zero, even when later stages use them.
     if(n){d[10]=get(kMPsConstant0);d[18]=get(kMPsConstant1);}
+    // Constant mappings (D3D runtime only, not hardware) for later constant updates.
+    if(guest_def){d[57]=guest_def[57];d[58]=guest_def[58];d[59]=guest_def[59];}
     return shader;
 }
 // NV097 transform upload/selection: slots hold four dwords, the upload
