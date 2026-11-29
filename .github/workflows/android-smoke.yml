@@ -19,6 +19,8 @@ jobs:
         run: python3 tools/supplemental_d3d_symbols.py --self-test
       - name: Test local workflow selection
         run: python3 tools/local_validate.py --self-test
+      - name: Test NV2A method census
+        run: python3 tools/census_nv2a_methods.py --self-test
       - name: Test device automation report parsing and API coverage tool
         run: |
           python3 tools/rp6.py --self-test
