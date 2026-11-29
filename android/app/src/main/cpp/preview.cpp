@@ -34,7 +34,7 @@ public:
         }
         close(p[1]);
         drain_=std::thread([fd=p[0],path]{
-            std::deque<std::string> tail,events,input_events;
+            std::deque<std::string> tail,events,input_events,collect_events;
             std::string last_swap,last_checksum,last_perf;
             std::string line;char buffer[8192];uint64_t n=0;
             auto last=std::chrono::steady_clock::now();
@@ -43,6 +43,10 @@ public:
                 out<<"HulkPocket preview report lines="<<n<<"\n";
                 out<<"Retained input events:\n";
                 for(const auto& l:input_events)out<<l<<'\n';
+                if(!collect_events.empty()){
+                    out<<"Retained collect-mode events:\n";
+                    for(const auto& l:collect_events)out<<l<<'\n';
+                }
                 out<<"Retained graphics and error events:\n";
                 for(const auto& l:events)out<<l<<'\n';
                 out<<last_swap<<'\n'<<last_checksum<<'\n'<<last_perf<<"\nFinal raw context:\n";
@@ -55,6 +59,9 @@ public:
                 for(ssize_t i=0;i<count;++i){
                     if(buffer[i]=='\n'){
                         ++n;
+                        if(line.starts_with("HULK COLLECT ")){
+                            collect_events.push_back(line);if(collect_events.size()>1024)collect_events.pop_front();
+                        }
                         if(line.starts_with("HULK INPUT ")){
                             input_events.push_back(line);if(input_events.size()>256)input_events.pop_front();
                         }
@@ -103,6 +110,12 @@ extern "C" JNIEXPORT void JNICALL Java_com_hulkpocket_diagnostic_GameActivity_na
 // Automated runs (debug launcher extras): bounded input script and frame limit.
 // Empty script / non-positive limit keep the interactive defaults.
 static std::string automation_script;static int automation_frames=0;
+// Opt-in collect mode (launcher checkbox / hulk_collect extra): skip
+// unsupported draws and drop rejected NV2A methods, list every reason.
+static bool collect_failures=false;
+extern "C" JNIEXPORT void JNICALL Java_com_hulkpocket_diagnostic_GameActivity_nativeCollect(JNIEnv*,jclass,jboolean on){
+    collect_failures=on;
+}
 extern "C" JNIEXPORT void JNICALL Java_com_hulkpocket_diagnostic_GameActivity_nativeConfigure(JNIEnv* e,jclass,jstring script,jint frames){
     automation_script=script?Str(e,script):std::string();
     automation_frames=frames>0&&frames<=10800?frames:0;
@@ -130,6 +143,9 @@ extern "C" JNIEXPORT jint JNICALL Java_com_hulkpocket_diagnostic_GameActivity_na
         unsetenv("HULK_INPUT_SCRIPT");unsetenv("HULK_AUDIO_PCM");unsetenv("HULK_REPLAY_BITMAP");
         if(!automation_script.empty())setenv("HULK_INPUT_SCRIPT",automation_script.c_str(),1);
         if(automation_frames)setenv("HULK_FRAME_LIMIT",std::to_string(automation_frames).c_str(),1);
+        hulkpocket::collect_log.Enable(collect_failures&&vulkan);
+        if(hulkpocket::collect_log.Enabled())
+            std::fprintf(stderr,"HULK COLLECT MODE enabled: unsupported draws are skipped and rejected NV2A methods dropped; images are not trustworthy\n");
         std::fprintf(stderr,"HULK AUTOMATION script=%s frame_limit=%s\n",automation_script.empty()?"none":automation_script.c_str(),
             std::getenv("HULK_FRAME_LIMIT"));
         hulkpocket::preview_host.enabled.store(true);

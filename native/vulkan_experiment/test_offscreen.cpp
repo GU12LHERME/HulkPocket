@@ -1035,6 +1035,28 @@ int main(int argc,char** argv){
                     call("D3DDevice_SetStreamSource",{0,buffer,sizeof(Vertex)});
                     std::printf("guest render table: PSTEXTUREMODES synced at draw\n");
                 }
+                {
+                    // Collect mode: a rejected method is dropped from its packet,
+                    // the rest applies, and the reason is counted once. Default
+                    // (strict) mode still rejects the whole packet.
+                    std::vector<hulkpocket::Nv2aMethod> mixed={{0x0a20,0x3f080000},{0x1d7c,0xffff0001},{0x0a24,0x3f080000}};
+                    for(unsigned k=0;k<mixed.size();++k){
+                        bridge_mem.Write32(scratch+8*k,(1u<<18)|mixed[k].method);bridge_mem.Write32(scratch+8*k+4,mixed[k].value);
+                    }
+                    bool strict=false;
+                    try{bridge.ApplyPush(scratch,scratch+8*mixed.size(),true);}catch(const std::logic_error&){strict=true;}
+                    if(!strict)throw std::runtime_error("Strict mode accepted a rejected method");
+                    hulkpocket::collect_log.Enable(true);
+                    bridge.ApplyPush(scratch,scratch+8*mixed.size(),true);
+                    bridge.ApplyPush(scratch,scratch+8*mixed.size(),true);
+                    const auto applied=bridge.Snapshot();
+                    if(applied.simple[0x0a20/4]!=0x3f080000||applied.simple[0x0a24/4]!=0x3f080000||applied.simple[0x1d7c/4]==0xffff0001)
+                        throw std::runtime_error("Collect mode did not apply the valid methods only");
+                    if(hulkpocket::collect_log.Distinct()!=1||hulkpocket::collect_log.Total()!=2)
+                        throw std::runtime_error("Collect mode reason count mismatch");
+                    hulkpocket::collect_log.Summary();
+                    hulkpocket::collect_log.Enable(false);
+                }
                 bridge_mem.Write32(tex1+4,0x115200);
                 bool mismatched=false;
                 try{bridge.SyncFixedDiffuseShader(device,true);}catch(const std::logic_error&){mismatched=true;}

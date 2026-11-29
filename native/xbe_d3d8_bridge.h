@@ -6,6 +6,7 @@
 #include "xbe_nv2a_push.h"
 #include "xbe_nv2a_texture.h"
 #include "hulk_state_ext.h"
+#include "hulk_collect.h"
 #include "gpu/guest_memory.h"
 #include "gpu/texture.h"
 #include "gpu/vertex.h"
@@ -1213,7 +1214,20 @@ public:
                     reports.push_back(method);
                 }else state_methods.push_back(method);
             }
-            ApplyNv2aState(next,cursor,state_methods,true);
+            try{ApplyNv2aState(next,cursor,state_methods,true);}
+            catch(const std::exception& whole){
+                if(!collect_log.Enabled())throw;
+                // Collect mode: apply the packet method by method in order and
+                // drop only the ones the decoder rejects (named once each).
+                next=state_;cursor=push_constants_;
+                for(auto method:state_methods){
+                    try{ApplyNv2aState(next,cursor,{method},true);}
+                    catch(const std::exception& e){
+                        if(collect_log.Record("method",e.what())==CollectLog::Result::First)
+                            std::fprintf(stderr,"HULK COLLECT DROPPED METHOD %04X=%08X\n",method.method,method.value);
+                    }
+                }
+            }
         }else ApplyNv2aState(next,cursor,methods,false);
         for(unsigned stage=0;stage<4;++stage){
             if(!cursor.TextureReady(stage))continue;

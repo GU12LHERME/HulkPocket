@@ -37,6 +37,8 @@ public final class PreviewLauncherActivity extends Activity {
         discButton=new Button(this);discButton.setText("Importar pasta do jogo");panel.addView(discButton);
         moduleButton=new Button(this);moduleButton.setText("Importar HulkPocket-module.zip");panel.addView(moduleButton);
         CheckBox vulkan=new CheckBox(this);vulkan.setText("Vulkan (experimental)");vulkan.setEnabled(BuildConfig.VULKAN_PREVIEW);panel.addView(vulkan);
+        CheckBox collect=new CheckBox(this);collect.setText("Coletar erros (não para; a imagem pode sair errada)");
+        collect.setEnabled(BuildConfig.VULKAN_PREVIEW);panel.addView(collect);
         playButton=new Button(this);playButton.setText("Jogar");panel.addView(playButton);
         Button report=new Button(this);report.setText("Exportar último relatório");panel.addView(report);
         report.setOnClickListener(v->{
@@ -53,7 +55,8 @@ public final class PreviewLauncherActivity extends Activity {
             }).show());
         playButton.setOnClickListener(v->{
             Intent i=new Intent(this,GameActivity.class);i.putExtra("disc",disc().getAbsolutePath());i.putExtra("module",module().getAbsolutePath());
-            i.putExtra("fvf",getPreferences(0).getString("moduleFvf",""));i.putExtra("vulkan",vulkan.isChecked());startActivity(i);
+            i.putExtra("fvf",getPreferences(0).getString("moduleFvf",""));i.putExtra("vulkan",vulkan.isChecked());
+            i.putExtra("collect",collect.isChecked()&&vulkan.isChecked());startActivity(i);
         });
         update();
         automate(getIntent());
@@ -186,6 +189,7 @@ public final class PreviewLauncherActivity extends Activity {
         final String module=i.getStringExtra("hulk_import_module");
         final boolean autoplay=i.getBooleanExtra("hulk_autoplay",false),vk=i.getBooleanExtra("hulk_vulkan",true);
         final String script=i.getStringExtra("hulk_input_script");final int frames=i.getIntExtra("hulk_frame_limit",0);
+        final boolean collectRun=i.getBooleanExtra("hulk_collect",false);
         busy=true;update();status.setText("Execução automatizada...");
         new Thread(()->{
             String error=null;
@@ -212,6 +216,7 @@ public final class PreviewLauncherActivity extends Activity {
                     Intent g=new Intent(this,GameActivity.class);g.putExtra("disc",disc().getAbsolutePath());g.putExtra("module",module().getAbsolutePath());
                     g.putExtra("fvf",getPreferences(0).getString("moduleFvf",""));g.putExtra("vulkan",vk&&BuildConfig.VULKAN_PREVIEW);
                     if(script!=null)g.putExtra("input_script",script);if(frames>0)g.putExtra("frame_limit",frames);
+                    g.putExtra("collect",collectRun&&vk&&BuildConfig.VULKAN_PREVIEW);
                     startActivity(g);
                 }
             });

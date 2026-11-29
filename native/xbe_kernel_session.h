@@ -16,6 +16,7 @@
 #include "hulk_pad_script.h"
 #include "hulk_preview_host.h"
 #include "hulk_frame_present.h"
+#include "hulk_collect.h"
 #include "xbe_resident_sections.h"
 #ifdef HULK_ENABLE_GLES_DEVICE_PROBE
 #include "xbe_d3d8_create_probe.h"
@@ -252,11 +253,16 @@ private:
             live.bridge.ApplyPush(begin,end,VulkanPreviewSelected(),!trace);
             if(flush_before_reuse)live.backend.Flush();
         }
-        catch(...){
+        catch(const std::exception& ex){
+            // Collect mode: rejected methods are already dropped one by one in
+            // the bridge; any other packet failure drops this packet (consumed).
+            const auto collected=VulkanPreviewSelected()?collect_log.Record("packet",ex.what()):CollectLog::Result::Off;
+            if(collected==CollectLog::Result::Repeat)return;
             if(!trace){
                 std::fprintf(stderr,"D3D LIVE PUSH FAILURE begin=%08X end=%08X\n",begin,end);
                 try{dump();}catch(...){/* keep original failure */}
             }
+            if(collected==CollectLog::Result::First)return;
             throw;
         }
         });
@@ -1410,6 +1416,11 @@ private:
                 uint32_t fvf=0;
                 try{fvf=live.bridge.SyncFixedDiffuseShader(dev,VulkanPreviewSelected());}
                 catch(const std::exception& ex){
+                    // Collect mode: the bridge commits nothing on failure, so
+                    // the draw can be skipped; the dump is printed once per reason.
+                    collect_log.SetFrame(live.diagnostic_swap_returns+1);
+                    const auto collected=VulkanPreviewSelected()?collect_log.Record("declaration",ex.what()):CollectLog::Result::Off;
+                    if(collected==CollectLog::Result::Repeat){Ret(cpu,3,0);return;}
                     // Capture the rejected declaration even when hot tracing
                     // is sampled. Fixed-size checked reads only, no mutation.
                     if(VulkanPreviewSelected()){
@@ -1428,6 +1439,7 @@ private:
                             }
                         }
                     }
+                    if(collected==CollectLog::Result::First){Ret(cpu,3,0);return;}
                     throw;
                 }
                 bool indexed=ordinal==(kGraphicsDrawIndexed|0x1000u);
@@ -1478,8 +1490,11 @@ private:
                     // No hardcoded callsite or one-texture profile for
                     // nonzero-view Vulkan draws. The bridge validates the
                     // captured declaration, primitive, states and resources.
+                    collect_log.SetFrame(live.diagnostic_swap_returns+1);
                     try{live.bridge.ReplayCapturedShaderDiagnostic(Arg(cpu,0),start,count,indices,true,&prepared);}
-                    catch(...){
+                    catch(const std::exception& ex){
+                        const auto collected=collect_log.Record("draw",ex.what());
+                        if(collected==CollectLog::Result::Repeat){Ret(cpu,3,0);return;}
                         // program = captured vertex program instructions (0: fixed or declaration only).
                         std::fprintf(stderr,"D3D VULKAN DRAW FAILURE frame=%u draw=%u caller=%08X prim=%u start=%u count=%u indices=%08X fvf=%08X ps=%08X program=%zu\n",
                             live.diagnostic_swap_returns+1,frame_draws,caller,Arg(cpu,0),start,count,indices,fvf,synced.ps?synced.ps->handle:0,
@@ -1489,6 +1504,8 @@ private:
                             for(unsigned i=0;i<gpu::kTssCount;++i)std::fprintf(stderr,"D3D FAILURE TSS %u %u=%08X\n",st,i,synced.tss[st][i]);
                         }
                         for(unsigned i=gpu::kRsDeferredFirst;i<gpu::kRsMax;++i)std::fprintf(stderr,"D3D FAILURE RS %u=%08X\n",i,synced.rs[i]);
+                        // Collect mode: the draw is skipped (not drawn) and the run goes on.
+                        if(collected==CollectLog::Result::First){Ret(cpu,3,0);return;}
                         throw;
                     }
                     ++live.diagnostic_draw_returns;live.diagnostic_vertices+=vertices;
@@ -2484,6 +2501,7 @@ private:
         Join();
         if(vblank_data_)std::fprintf(stderr,"HULK VBLANK SUMMARY callback=%08X calls=%llu dropped=%llu\n",
             vblank_callback_,(unsigned long long)vblank_calls_,(unsigned long long)vblank_dropped_);
+        collect_log.Summary();
     }
 public:
     XbeKernelSession(XboxGuestAddressSpace& mem,uint32_t base,uint32_t size,

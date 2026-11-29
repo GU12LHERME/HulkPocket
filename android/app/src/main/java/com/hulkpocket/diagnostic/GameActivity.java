@@ -13,6 +13,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     private static native void nativeInput(boolean connected,int buttons,byte[] analog,int lx,int ly,int rx,int ry);
     private static native void nativeStop();
     private static native void nativeConfigure(String inputScript,int frameLimit);
+    private static native void nativeCollect(boolean on);
     private static native int nativeRun(String disc,String module,String partition,String log,String fvf,boolean vulkan);
     private boolean started=false,finished=false;
     private int device=-1,keys=0,hat=0,lx=0,ly=0,rx=0,ry=0;
@@ -49,6 +50,8 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         for(String dir:new String[]{"TDATA","UDATA"})new File(partition,dir+"/56550039").mkdirs();
         // Automated runs (rp6.py): optional reproducible input script and frame limit.
         nativeConfigure(getIntent().getStringExtra("input_script"),getIntent().getIntExtra("frame_limit",0));
+        // Collect mode: skip unsupported draws/methods and list every reason (diagnostic only).
+        nativeCollect(getIntent().getBooleanExtra("collect",false));
         new Thread(()->{
             int code=nativeRun(disc,module,partition.getAbsolutePath(),new File(getFilesDir(),"preview-report.txt").getAbsolutePath(),getIntent().getStringExtra("fvf"),getIntent().getBooleanExtra("vulkan",false));
             publishRun(code);
