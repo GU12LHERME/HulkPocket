@@ -482,3 +482,23 @@ Each strict run stops at the first unsupported draw or method, and reaching it m
 - **Scope.** Default runs are unchanged (strict), and collect mode never covers kernel, memory-safety or non-Vulkan failures.
 
 A collect run therefore lists every graphics gap the player reaches in one session, and the next strict build fixes them together. Images after a skipped draw or dropped method are not evidence. Game saves live in the app's partition (TDATA/UDATA), which survives installing over the APK, so in-game saves also let a test resume near a problem area. `test_offscreen` checks a mixed packet: strict mode rejects it; collect mode applies the valid methods, drops the rejected one and counts it once over two packets.
+
+## RP6 report 50a22bf (collect mode): full 10800-frame session, zero gaps; saves; performance
+
+User report on Adreno 740 with "Coletar erros" enabled. The session ran into the preview's frame budget (`D3D diagnostic frame budget reached`, 10800 presents, VBLANK 31678), and `HULK COLLECT SUMMARY distinct=0 skipped=0`: no draw or method was skipped during six minutes of the user's gameplay. The user reported two problems: saving did not work, and performance was far below normal.
+
+**Saves.** The partition was read-only by design. `XbeDiscFiles` refused every create/write except the three title metadata files (TitleMeta/TitleImage/SaveImage.xbx), and the volume message said "writes disabled", so XAPI could not create a save directory or its files. It now has a sandboxed title save tree, covering `\Device\Harddisk0\Partition1\UDATA\56550039\<dir>[\<file>]` (normally through the `U:` link):
+- **Scope:** at most two levels, FATX-style names (1-42 printable characters, no `\/:*?"<>|`, no `.`/`..`). Deeper paths and escapes never reach the writable code.
+- **Opening rules:** every component is opened relative to a directory descriptor with O_NOFOLLOW. The title directory and every entry must be owned by the app user and not group/world writable, and regular files must have a single link.
+- **NtCreateFile:** all dispositions (supersede, open, create, open-if, overwrite, overwrite-if) with NT information codes and collision/not-found/path-not-found statuses. Directories are created 0700, files 0600, and directory creation is allowed only at the first level.
+- **Read/write and file information:** read/write up to 16 MiB per file. NtSetInformationFile supports disposition (delete on close; a non-empty directory returns DIRECTORY_NOT_EMPTY), end-of-file (ftruncate), allocation (no-op) and basic information (times/attributes are not stored, accepted). Flush fsyncs.
+- **Unchanged:** plain read opens keep the read-only path.
+
+`test_xbe_kernel_session` covers create/collision, write/read back/truncate, overwrite reporting, delete on close, the non-empty directory refusal, and the escapes (`..`, depth 3, a sub-directory, a planted symlink whose target stays untouched, OPEN of a missing file). Saves still need an RP6 check: save in game, close the app, reopen and load.
+
+**Performance.** The only retained PERF window, a heavy scene, showed 12.94 fps: frame 77 ms, draw 52.8 ms for ~490 draws, guest 22.4 ms, vblank sleep 0. Over the session there were vk_submits=173263 (~16 per frame) and t_submit_ms=86120. `VulkanCore::Submit` waits for completion and the batch limit was 16 draws, so a 490-draw frame waited about 30 times, serializing CPU and GPU. Visibility-query draws also flush and wait each. Changes, from these measurements:
+- **Batch limit raised to 64:** per-slot vertex/index buffers grow on demand up to 2 MiB each; descriptor sets and uniforms scale with the limit.
+- **New PERF fields:** `batch_full` (batches closed because full), `query_flushes` (per-draw visibility flushes), `readbacks`, `t_texcheck_ms` (per-draw texture content comparison, a full memcmp of every bound texture) and `t_readback_ms`.
+- **Full PERF series:** the preview report now keeps every 60-frame window (up to 400) in its own section, not just the last.
+
+The next device run measures the effect and shows whether texture checks, readbacks (auxiliary targets and CopyRects) or queries dominate next. Nothing else was changed blind.

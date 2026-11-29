@@ -34,7 +34,7 @@ public:
         }
         close(p[1]);
         drain_=std::thread([fd=p[0],path]{
-            std::deque<std::string> tail,events,input_events,collect_events;
+            std::deque<std::string> tail,events,input_events,collect_events,perf_events;
             std::string last_swap,last_checksum,last_perf;
             std::string line;char buffer[8192];uint64_t n=0;
             auto last=std::chrono::steady_clock::now();
@@ -43,6 +43,11 @@ public:
                 out<<"HulkPocket preview report lines="<<n<<"\n";
                 out<<"Retained input events:\n";
                 for(const auto& l:input_events)out<<l<<'\n';
+                if(!perf_events.empty()){
+                    // Every 60-frame window, so slow scenes stay visible after the run.
+                    out<<"Retained performance windows:\n";
+                    for(const auto& l:perf_events)out<<l<<'\n';
+                }
                 if(!collect_events.empty()){
                     out<<"Retained collect-mode events:\n";
                     for(const auto& l:collect_events)out<<l<<'\n';
@@ -77,7 +82,9 @@ public:
                         }
                         if(line.starts_with("D3D ORIGINAL SWAP OFFSCREEN PASS:"))last_swap=line;
                         if(line.starts_with("D3D FRAME CHECKSUM "))last_checksum=line;
-                        if(line.starts_with("D3D PERF "))last_perf=line;
+                        if(line.starts_with("D3D PERF ")){
+                            last_perf=line;perf_events.push_back(line);if(perf_events.size()>400)perf_events.pop_front();
+                        }
                         tail.push_back(std::move(line));line.clear();if(tail.size()>4096)tail.pop_front();
                     }
                     else if(line.size()<4096)line+=buffer[i];

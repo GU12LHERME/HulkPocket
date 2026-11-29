@@ -908,6 +908,64 @@ int main() {
     assert(link(path.c_str(),metadata.c_str())==0);
     assert(files.Open(0x10960,0x40100000,0x10950,0x10968,3,0x22)==0xc0000022u);
     assert(unlink(metadata.c_str())==0);
+    {
+        // Title save tree (RP6 50a22bf: saving did not work). Paths go through
+        // the U: link XAPI creates; dispositions follow NtCreateFile.
+        const char u_name[]="U:";const char u_target[]="\\Device\\Harddisk0\\Partition1\\UDATA\\56550039";
+        mem.Write(0x11200,u_name,sizeof(u_name));mem.Write(0x11210,u_target,sizeof(u_target));
+        mem.Write32(0x11280,(uint32_t(sizeof(u_name))<<16)|uint32_t(sizeof(u_name)-1));mem.Write32(0x11284,0x11200);
+        mem.Write32(0x11288,(uint32_t(sizeof(u_target))<<16)|uint32_t(sizeof(u_target)-1));mem.Write32(0x1128c,0x11210);
+        assert(files.CreateLink(0x11280,0x11288)==0);
+        auto guest_open=[&](const std::string& p,uint32_t access,uint32_t disposition,uint32_t options){
+            mem.Write(0x11000,p.data(),p.size());
+            mem.Write32(0x11100,(uint32_t(p.size()+1)<<16)|uint32_t(p.size()));mem.Write32(0x11104,0x11000);
+            mem.Write32(0x11110,0);mem.Write32(0x11114,0x11100);
+            return files.Open(0x11120,access,0x11110,0x11128,disposition,options);
+        };
+        auto info=[&]{return mem.Read32(0x1112c);};
+        auto handle=[&]{return mem.Read32(0x11120);};
+        const std::string save_dir=fake_title+"/5A0F0001";
+        // Create the save directory; a second CREATE collides.
+        assert(guest_open("U:\\5A0F0001",0x00100001,2,0x21)==0&&info()==2);
+        struct stat st{};assert(stat(save_dir.c_str(),&st)==0&&S_ISDIR(st.st_mode)&&(st.st_mode&0777)==0700);
+        auto dir_handle=handle();
+        assert(guest_open("U:\\5A0F0001",0x00100001,2,0x21)==0xc0000035u);
+        // Create, write and read back a file; set its size.
+        assert(guest_open("U:\\5A0F0001\\SaveMeta.xbx",0xc0100000,5,0x60)==0&&info()==2);
+        auto file=handle();
+        mem.Write(0x11300,"HULKSAVE",8);
+        assert(files.WriteMetadata(file,0x11128,0x11300,8,0)==0&&mem.Read32(0x1112c)==8);
+        int64_t zero=0;mem.Write(0x11310,&zero,8);
+        assert(files.Read(file,0x11128,0x11320,8,0x11310)==0&&std::memcmp(mem.Base()+0x11320,"HULKSAVE",8)==0);
+        int64_t four=4;mem.Write(0x11330,&four,8);
+        assert(files.Set(file,0x11128,0x11330,8,20)==0);
+        assert(stat((save_dir+"/SaveMeta.xbx").c_str(),&st)==0&&st.st_size==4&&(st.st_mode&0777)==0600);
+        assert(files.Close(file));
+        // OVERWRITE_IF on an existing file truncates and reports overwritten.
+        assert(guest_open("U:\\5A0F0001\\savemeta.xbx",0xc0100000,5,0x60)==0&&info()==3);
+        file=handle();
+        assert(stat((save_dir+"/SaveMeta.xbx").c_str(),&st)==0&&st.st_size==0);
+        // A non-empty directory cannot be deleted; the file can.
+        uint8_t yes=1;mem.Write(0x11340,&yes,1);
+        assert(files.Set(dir_handle,0x11128,0x11340,1,13)==0xc0000101u);
+        assert(files.Set(file,0x11128,0x11340,1,13)==0&&files.Close(file));
+        assert(stat((save_dir+"/SaveMeta.xbx").c_str(),&st)!=0);
+        assert(files.Set(dir_handle,0x11128,0x11340,1,13)==0&&files.Close(dir_handle));
+        assert(stat(save_dir.c_str(),&st)!=0);
+        // Escapes and limits: "..", depth 3, a directory below a save, a
+        // planted symlink and OPEN of a missing file never write the host.
+        assert(guest_open("U:\\..\\Escape",0xc0100000,2,0x60)!=0);
+        assert(stat((udata+"/Escape").c_str(),&st)!=0);
+        assert(guest_open("U:\\5A0F0002",0x00100001,2,0x21)==0);assert(files.Close(handle()));
+        assert(guest_open("U:\\5A0F0002\\Sub\\File",0xc0100000,2,0x60)!=0);
+        assert(guest_open("U:\\5A0F0002\\Sub",0x00100001,2,0x21)==0xc0000022u);
+        assert(symlink(path.c_str(),(fake_title+"/5A0F0002/evil").c_str())==0);
+        assert(guest_open("U:\\5A0F0002\\evil",0xc0100000,5,0x60)==0xc0000022u);
+        int check=open(path.c_str(),O_RDONLY);char head[4]={};assert(check>=0&&read(check,head,4)==4&&std::memcmp(head,"Hulk",4)==0);close(check);
+        assert(guest_open("U:\\5A0F0002\\Missing",0xc0100000,1,0x60)==0xc0000034u);
+        assert(unlink((fake_title+"/5A0F0002/evil").c_str())==0&&rmdir((fake_title+"/5A0F0002").c_str())==0);
+        assert(files.DeleteLink(0x11280)==0);
+    }
     assert(rmdir(fake_title.c_str())==0&&symlink(dir,fake_title.c_str())==0);
     assert(files.Open(0x10960,0x40100000,0x10950,0x10968,3,0x22)==0xc0000034u);
     assert(unlink(fake_title.c_str())==0&&rmdir(udata.c_str())==0&&rmdir(title_dir.c_str())==0&&rmdir(tdata.c_str())==0);

@@ -10,6 +10,7 @@
 #include <map>
 #include <memory>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -18,7 +19,7 @@
 #include <vector>
 #include <optional>
 namespace hulkpocket {
-// Read-only disc directory and a narrowly writable private title metadata file.
+// Read-only disc directory, private title metadata files and the title save tree.
 // Every guest component is opened relative to a
 // directory descriptor with O_NOFOLLOW; guest paths never become host paths.
 class XbeDiscFiles {
@@ -30,13 +31,24 @@ class XbeDiscFiles {
     struct File {
         int fd; bool directory,partition1; uint64_t pos=0;
         bool metadata_write=false;
+        // Title save tree handle (UDATA\56550039\...): read/write, may be
+        // deleted on close; parent/leaf locate it without guest paths.
+        bool save=false,delete_on_close=false;
+        int parent=-1;
+        std::string leaf;
         std::shared_ptr<XbeIoCompletion> completion;
         uint32_t completion_key=0;
         bool listed=false;
         size_t next_entry=0;
         std::vector<DirEntry> entries;
         explicit File(int value,bool dir,bool hdd):fd(value),directory(dir),partition1(hdd){}
-        ~File(){if(fd>=0)close(fd);}
+        ~File(){
+            if(fd>=0)close(fd);
+            if(parent>=0){
+                if(delete_on_close&&!leaf.empty())unlinkat(parent,leaf.c_str(),directory?AT_REMOVEDIR:0);
+                close(parent);
+            }
+        }
         File(const File&)=delete;
         File& operator=(const File&)=delete;
     };
@@ -259,6 +271,116 @@ class XbeDiscFiles {
         std::fprintf(stderr,"XBOX TITLE METADATA OPEN PASS created=%u file=%s (private file, max 64 KiB)\n",unsigned(created),filename);
         return Finish(iosb,0,created?2u:1u);
     }
+    // Title save tree: \Device\Harddisk0\Partition1\UDATA\56550039 plus one
+    // save directory and one file level (XAPI XCreateSaveGame layout). Names
+    // follow FATX limits (1-42 printable characters, no \/:*?"<>|); ".." and
+    // deeper paths never reach the writable code.
+    static constexpr uint64_t kSaveFileLimit=16ull*1024*1024;
+    static bool SaveName(const std::string& s){
+        if(s.empty()||s.size()>42||s=="."||s=="..")return false;
+        for(unsigned char c:s)if(c<32||c>126||std::strchr("\"*/:<>?\\|",c))return false;
+        return true;
+    }
+    bool SavePath(std::string path,uint32_t root,std::vector<std::string>& parts){
+        if(root!=0&&root!=kDosDevicesDirectory)return false;
+        std::replace(path.begin(),path.end(),'/','\\');
+        std::string dos=path;
+        if(root!=kDosDevicesDirectory&&Upper(dos).rfind("\\??\\",0)==0)dos.erase(0,4);
+        if(dos.size()>=2&&dos[1]==':'){
+            if(dos.size()>2&&dos[2]!='\\')return false;
+            auto it=links_.find(Upper(dos.substr(0,2)));
+            if(it==links_.end())return false;
+            path=it->second+dos.substr(2);
+        }else if(root==kDosDevicesDirectory)return false;
+        static const std::string prefix="\\DEVICE\\HARDDISK0\\PARTITION1\\UDATA\\56550039\\";
+        if(path.size()<=prefix.size()||Upper(path).rfind(prefix,0)!=0)return false;
+        std::string rest=path.substr(prefix.size());
+        while(!rest.empty()&&rest.back()=='\\')rest.pop_back();
+        parts.clear();
+        for(size_t s=0;;){
+            const auto e=rest.find('\\',s);
+            auto part=rest.substr(s,e==std::string::npos?std::string::npos:e-s);
+            if(!SaveName(part))return false;
+            parts.push_back(std::move(part));
+            if(e==std::string::npos)break;
+            s=e+1;
+        }
+        return !parts.empty()&&parts.size()<=2;
+    }
+    // Owned, not group/world writable title directory (as OpenTitleMetadata).
+    int SaveRoot(){
+        bool hdd=false;
+        int dir=Resolve("\\Device\\Harddisk0\\partition1\\UDATA\\56550039",0,&hdd);
+        if(dir<0)return -1;
+        struct stat st{},root{};
+        if(!hdd||fstat(dir,&st)||fstat(partition1_,&root)||
+           st.st_uid!=geteuid()||root.st_uid!=geteuid()||
+           (st.st_mode&0022)||(root.st_mode&0022)||
+           faccessat(dir,".",W_OK|X_OK,0)!=0){close(dir);return -2;}
+        return dir;
+    }
+    // NtCreateFile dispositions 0 supersede, 1 open, 2 create, 3 open-if,
+    // 4 overwrite, 5 overwrite-if; information 0 superseded, 1 opened,
+    // 2 created, 3 overwritten. Every component is opened relative to a
+    // directory descriptor with O_NOFOLLOW; symlinks, hardlinks, special
+    // files and foreign or group/world-writable entries are refused.
+    uint32_t OpenSave(uint32_t out,uint32_t iosb,uint32_t disposition,uint32_t options,
+                      const std::vector<std::string>& parts,const std::string& name){
+        if(disposition>5||(options&0x41u)==0x41u)return Finish(iosb,invalid);
+        if(files_.size()+link_handles_.size()>=256)return Finish(iosb,0xc000011fu);
+        int dir=SaveRoot();
+        if(dir==-1)return Finish(iosb,0xc000003au);
+        if(dir<0)return Finish(iosb,denied);
+        for(size_t i=0;i+1<parts.size();++i){
+            const auto match=Match(dir,parts[i]);
+            if(match.empty()){close(dir);return Finish(iosb,0xc000003au);}
+            const int next=openat(dir,match.c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+            close(dir);
+            if(next<0)return Finish(iosb,0xc000003au);
+            struct stat st{};
+            if(fstat(next,&st)||st.st_uid!=geteuid()||(st.st_mode&0022)){close(next);return Finish(iosb,denied);}
+            dir=next;
+        }
+        const bool want_dir=(options&1u)!=0;
+        if(want_dir&&parts.size()!=1){close(dir);return Finish(iosb,denied);}
+        const auto existing=Match(dir,parts.back());
+        struct stat st{};
+        const bool exists=!existing.empty();
+        if(exists&&(fstatat(dir,existing.c_str(),&st,AT_SYMLINK_NOFOLLOW)||
+           (!S_ISREG(st.st_mode)&&!S_ISDIR(st.st_mode))||st.st_uid!=geteuid()||(st.st_mode&0022)||
+           (S_ISREG(st.st_mode)&&st.st_nlink!=1))){close(dir);return Finish(iosb,denied);}
+        const std::string leaf=exists?existing:parts.back();
+        uint32_t info=1;int fd=-1;bool is_dir=false;
+        if(exists){
+            if(disposition==2){close(dir);return Finish(iosb,0xc0000035u);}
+            is_dir=S_ISDIR(st.st_mode);
+            if(want_dir&&!is_dir){close(dir);return Finish(iosb,0xc0000103u);}
+            if(is_dir&&(options&0x40u)){close(dir);return Finish(iosb,0xc00000bau);}
+            if(is_dir){
+                if(disposition==0||disposition==4||disposition==5){close(dir);return Finish(iosb,invalid);}
+                fd=openat(dir,leaf.c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+            }else{
+                const bool truncate=disposition==0||disposition==4||disposition==5;
+                fd=openat(dir,leaf.c_str(),O_RDWR|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK|(truncate?O_TRUNC:0));
+                info=disposition==0?0u:truncate?3u:1u;
+            }
+        }else{
+            if(disposition==1||disposition==4){close(dir);return Finish(iosb,missing);}
+            if(want_dir){
+                if(mkdirat(dir,leaf.c_str(),0700)){close(dir);return Finish(iosb,0xc0000185u);}
+                fd=openat(dir,leaf.c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);is_dir=true;
+            }else fd=openat(dir,leaf.c_str(),O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK,0600);
+            info=2;
+        }
+        if(fd<0){close(dir);return Finish(iosb,denied);}
+        std::shared_ptr<File> file;
+        try{file=std::make_shared<File>(fd,is_dir,true);}catch(...){close(fd);close(dir);throw;}
+        file->save=true;file->parent=dir;file->leaf=leaf;file->delete_on_close=(options&0x1000u)!=0;
+        const auto h=next_;next_+=4;
+        files_.emplace(h,std::move(file));mem_.Write32(out,h);
+        std::fprintf(stderr,"XBOX SAVE OPEN PASS type=%s info=%u name=%s\n",is_dir?"directory":"file",info,LogName(name).c_str());
+        return Finish(iosb,0,info);
+    }
     uint32_t Finish(uint32_t iosb,uint32_t status,uint32_t info=0) {
         if(!mem_.IsCommitted(iosb,8)) return invalid;
         mem_.Write32(iosb,status);mem_.Write32(iosb+4,info);return status;
@@ -386,6 +508,14 @@ public:
             return OpenTitleMetadata(out,iosb,leaf=="SAVEIMAGE.XBX"?"SaveImage.xbx":
                 leaf=="TITLEIMAGE.XBX"?"TitleImage.xbx":"TitleMeta.xbx");
         }
+        // Saves: create, overwrite or open-for-write inside the title save
+        // tree (RP6 50a22bf: the title could not save). Plain read opens keep
+        // the read-only path below.
+        {
+            std::vector<std::string> parts;
+            const bool write_intent=(access&0x500d0116u)||disposition!=1||(options&0x1000u);
+            if(write_intent&&SavePath(name,root,parts))return OpenSave(out,iosb,disposition,options,parts,name);
+        }
         const bool title_directory_intent=root==0&&access==0x00120117u&&
             disposition==3&&options==0x00004021u&&
             (canonical=="\\DEVICE\\HARDDISK0\\PARTITION1\\TDATA\\56550039"||
@@ -431,8 +561,9 @@ public:
     uint32_t Flush(uint32_t h,uint32_t iosb){
         if(!mem_.IsCommitted(iosb,8))return invalid;
         if(!Contains(h))return Finish(iosb,bad_handle);
-        // Only the private metadata file may have dirty host data.
-        if(files_.at(h)->metadata_write&&fsync(files_.at(h)->fd))return Finish(iosb,0xc0000185u);
+        // Only the private metadata and save files may have dirty host data.
+        const auto& f=*files_.at(h);
+        if((f.metadata_write||(f.save&&!f.directory))&&fsync(f.fd))return Finish(iosb,0xc0000185u);
         return Finish(iosb,0);
     }
     uint32_t FullAttributes(uint32_t attrs,uint32_t out){
@@ -460,7 +591,7 @@ public:
         auto it=files_.find(h);if(it==files_.end())return Finish(iosb,bad_handle);
         auto& f=*it->second;
         if(f.directory)return Finish(iosb,0xc00000bau);
-        if(f.metadata_write)return Finish(iosb,denied);
+        if(f.metadata_write)return Finish(iosb,denied); // write-only metadata file; save files are read/write
         int64_t pos=-2;
         if(offset){if(!mem_.IsCommitted(offset,8))return Finish(iosb,invalid);mem_.Read(offset,&pos,8);}
         if(pos==-2)pos=static_cast<int64_t>(f.pos);
@@ -477,12 +608,13 @@ public:
         auto it=files_.find(h);
         if(it==files_.end())return Finish(iosb,bad_handle);
         auto& f=*it->second;
-        if(!f.metadata_write||f.directory||!f.partition1)return Finish(iosb,denied);
-        if(len>kMetadataLimit||!mem_.IsCommitted(buf,len))return Finish(iosb,invalid);
+        if(!(f.metadata_write||f.save)||f.directory||!f.partition1)return Finish(iosb,denied);
+        const uint64_t limit=f.save?kSaveFileLimit:kMetadataLimit;
+        if(len>limit||!mem_.IsCommitted(buf,len))return Finish(iosb,invalid);
         int64_t pos=-2;
         if(offset){if(!mem_.IsCommitted(offset,8))return Finish(iosb,invalid);mem_.Read(offset,&pos,8);}
         if(pos==-2)pos=static_cast<int64_t>(f.pos);
-        if(pos<0||uint64_t(pos)>kMetadataLimit-len)return Finish(iosb,invalid);
+        if(pos<0||uint64_t(pos)>limit-len)return Finish(iosb,invalid);
         struct stat st{};
         if(fstat(f.fd,&st)||!S_ISREG(st.st_mode)||st.st_uid!=geteuid()||
            st.st_nlink!=1||(st.st_mode&0022))return Finish(iosb,denied);
@@ -494,7 +626,7 @@ public:
             done+=uint32_t(n);
         }
         f.pos=uint64_t(pos)+done;
-        std::fprintf(stderr,"XBOX TITLE METADATA WRITE PASS bytes=%u offset=%llu\n",done,
+        std::fprintf(stderr,"XBOX %s WRITE PASS bytes=%u offset=%llu\n",f.save?"SAVE":"TITLE METADATA",done,
             static_cast<unsigned long long>(pos));
         return Finish(iosb,0,done);
     }
@@ -584,7 +716,7 @@ public:
                 put64(0,total);put64(2,available);
                 if(cls==7){put64(4,actual);data[6]=32;data[7]=512;}
                 else {data[4]=32;data[5]=512;}
-                std::fprintf(stderr,"XBOX VOLUME SIZE partition1 total_units=%llu available_units=%llu unit_bytes=16384 (host backed; writes disabled)\n",
+                std::fprintf(stderr,"XBOX VOLUME SIZE partition1 total_units=%llu available_units=%llu unit_bytes=16384 (host backed; title save tree writable)\n",
                     static_cast<unsigned long long>(total),static_cast<unsigned long long>(available));
                 break;
             }
@@ -620,6 +752,32 @@ public:
     uint32_t Set(uint32_t h,uint32_t iosb,uint32_t in,uint32_t len,uint32_t cls) {
         if(!mem_.IsCommitted(iosb,8))return invalid;
         auto it=files_.find(h);if(it==files_.end())return Finish(iosb,bad_handle);
+        if(it->second->save&&cls!=14){
+            auto& f=*it->second;
+            switch(cls){
+                case 13:{ // FileDispositionInformation: BOOLEAN DeleteFile
+                    if(len<1||!mem_.IsCommitted(in,1))return Finish(iosb,invalid);
+                    uint8_t del=0;mem_.Read(in,&del,1);
+                    if(del&&f.directory){
+                        std::vector<DirEntry> entries;
+                        if(!List(f.fd,entries,65536))return Finish(iosb,0xc0000185u);
+                        if(!entries.empty())return Finish(iosb,0xc0000101u); // DIRECTORY_NOT_EMPTY
+                    }
+                    f.delete_on_close=del!=0;return Finish(iosb,0);
+                }
+                case 19: // FileAllocationInformation: no preallocation on the host
+                case 20:{ // FileEndOfFileInformation
+                    if(f.directory||len<8||!mem_.IsCommitted(in,8))return Finish(iosb,invalid);
+                    int64_t size;mem_.Read(in,&size,8);
+                    if(size<0||uint64_t(size)>kSaveFileLimit)return Finish(iosb,invalid);
+                    if(cls==20&&ftruncate(f.fd,static_cast<off_t>(size)))return Finish(iosb,0xc0000185u);
+                    return Finish(iosb,0);
+                }
+                case 4: // FileBasicInformation: times/attributes are not stored by the host tree
+                    return Finish(iosb,0);
+                default:return Finish(iosb,denied);
+            }
+        }
         if(cls!=14)return Finish(iosb,denied);
         if(it->second->directory)return Finish(iosb,invalid);
         if(len<8||!mem_.IsCommitted(in,8))return Finish(iosb,invalid);

@@ -68,7 +68,12 @@ struct VulkanCore{
     std::unique_ptr<gpu::FrameFences<1>> fence;
     // Draws per synchronous submit. RP6 (6013d48): 2459 submits, each a GPU round
     // trip; 4 per batch made busy scenes pay one wait per four draws.
-    static constexpr unsigned BatchLimit=16;
+    // Draws recorded per submission. Each Submit waits for completion, so the
+    // limit bounds CPU/GPU serialization: at 16, RP6 50a22bf scenes with
+    // ~490 draws/frame waited ~30 times per frame (draw 52.8 ms, 12.9 fps).
+    // Per-slot storage (extra vertex/index buffers, grown on demand up to
+    // ExtraSlotLimit) and descriptor sets scale with it.
+    static constexpr unsigned BatchLimit=64;
     static constexpr VkDeviceSize ExtraSlotLimit=2*1024*1024;
     Buffer verts,indices,uniform,vertex_constants,readback,staging,depth_readback,stencil_readback;
     std::array<Buffer,BatchLimit-1> extra_verts{},extra_indices{};
@@ -147,6 +152,9 @@ struct VulkanCore{
     VkRenderPass pass{},load_pass{};bool frame_valid=false;VkFramebuffer fb{};VkSampler sampler{};
     bool readback_valid=false;
     uint64_t readback_copies=0,readback_hits=0,draw_submissions=0;
+    // Where draw time goes (PERF line): batches closed because full, per-draw
+    // flushes for visibility queries, texture content checks, readback waits.
+    uint64_t batch_full=0,query_flushes=0,us_texture_check=0,us_readback=0;
     VkDescriptorSetLayout set_layout{};VkPipelineLayout pipeline_layout{};
     VkDescriptorPool descriptors{};VkDescriptorSet set{};
     VkPipeline pipeline{};
@@ -697,6 +705,7 @@ struct VulkanCore{
         // Bound arithmetic before asking for a checked guest span. Only
         // layouts already successfully decoded can ever hit this cache.
         auto& raw=raw_textures[stage];
+        std::optional<ScopedUs> check_timing;check_timing.emplace(us_texture_check);
         std::array<uint32_t,10> raw_key={desc.data,desc.format,desc.width,desc.height,desc.depth,desc.levels,
             desc.pitch,uint32_t(desc.cube),uint32_t(desc.linear),desc.format==0x0b?palette:0};
         const uint8_t* source=nullptr;const uint8_t* colors=nullptr;
@@ -738,6 +747,7 @@ struct VulkanCore{
                 }
             }
         }
+        check_timing.reset();
         ++texture_decodes;
         std::vector<uint8_t> pixels;std::vector<VkBufferImageCopy> copies;
         std::optional<ScopedUs> decode_timing;decode_timing.emplace(us_decode);
@@ -917,6 +927,7 @@ struct VulkanCore{
     const uint8_t* ColorPixels(){
         if(!frame_valid)throw std::logic_error("Readback of uninitialized Vulkan frame");
         if(!readback_valid){
+            ScopedUs readback_timing{us_readback};
             // Draw records end outside the render pass, with attachment
             // visibility established. Append the transfer to the same
             // command buffer instead of submitting and waiting twice.
@@ -1128,6 +1139,7 @@ struct VulkanCore{
         vkCmdEndRenderPass(cmd);
         gpu::RenderPassBarrier(cmd);
         ++pending_draws;frame_valid=true;++draw_submissions;
+        if(counted)++query_flushes;else if(pending_draws==BatchLimit)++batch_full;
         if(counted||pending_draws==BatchLimit||vb_bytes>ExtraSlotLimit||ib_bytes>ExtraSlotLimit)FlushBatch();
         if(counted){
             uint64_t pixels=0;
