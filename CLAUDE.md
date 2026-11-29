@@ -65,8 +65,10 @@ Gradle on Windows can fail with `Unable to establish loopback connection` (JDK A
 
 ## Validating a change
 
-1. `.\tools\dev.ps1 test` and the relevant `.\tools\dev.ps1 ci <workflow>` (pick workflows whose `paths:` filter matches your change; `xbe-recomp-arm64` and `xbe-startup-layout` cover most of `native/`).
-2. `.\tools\dev.ps1 apk-vk` for anything touching `android/` or JNI-linked sources.
+Local first (user decision 2026-11-29): validate every fix on the PC and send the locally built APK. GitHub Actions is the final check and the release record, so do not wait on it for each fix. Pushes still trigger it; check its result before calling a version final, and before any merge request.
+
+1. `.\tools\dev.ps1 validate` runs the Windows tests and publish-safety scan. It then runs, in WSL, every workflow a push of the changes would trigger (`tools/local_validate.py` applies the workflows' `push` `branches:`/`paths:` filters against `origin/<branch>`), plus `extra` workflows whose paths match but whose branch filter skips this branch. When `android-apk` is selected, it builds `apk-vk` on Windows. On a clean, committed tree it records `build/local-apk/<rev>/app-debug.apk` with `validation.txt` (revision, SHA-256, signer digest, workflows). Commit before building an APK for the user: the APK embeds `git rev-parse HEAD` and the module must match it.
+2. Equivalence: the local APK uses the same pinned JDK/Gradle/AGP/NDK/build-tools and the same stable debug key as CI, so the signer digest must match CI's. Built on a different host, it is functionally equivalent, not byte-identical. `android-apk` itself cannot run in WSL; everything else runs its real steps through `run_ci_local.py`.
 3. On the RP6: `.\tools\dev.ps1 cycle` (or `rp6 run`). Never claim gameplay/rendering results that were not observed on hardware; automated runs only prove what their report and screenshots show.
 
 ## Device loop (RP6 over adb)

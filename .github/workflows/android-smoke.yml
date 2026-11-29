@@ -17,6 +17,8 @@ jobs:
         run: python3 -m unittest discover -s tools -p 'test_ndk_tools.py' -v
       - name: Test supplemental D3D symbol verification
         run: python3 tools/supplemental_d3d_symbols.py --self-test
+      - name: Test local workflow selection
+        run: python3 tools/local_validate.py --self-test
       - name: Test device automation report parsing and API coverage tool
         run: |
           python3 tools/rp6.py --self-test

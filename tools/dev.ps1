@@ -9,6 +9,7 @@
   .\tools\dev.ps1 compile-db     # compile_commands.json for clangd (after an APK build)
   .\tools\dev.ps1 ci android-smoke xbe-startup-layout   # run workflows in WSL2
   .\tools\dev.ps1 test           # Python unit tests that run on Windows
+  .\tools\dev.ps1 validate [--base REF]   # tests + workflows a push would run (WSL) + APK; records build/local-apk/<rev>
   .\tools\dev.ps1 doctor         # print tool versions
   .\tools\dev.ps1 rp6 status     # any tools/rp6.py command (install, run, compare, pull-xbe, ...)
   .\tools\dev.ps1 module-pc      # build HulkPocket-module.zip in WSL2 from game-data\default.xbe
@@ -68,6 +69,45 @@ try {
             Set-AndroidEnv
             Invoke-Checked python @('-B', 'tools/fetch_sdk_context.py')
             Invoke-Checked gradle @('-p', 'android', '--no-daemon', '-PhulkVulkanPreview=true', 'assembleDebug')
+        }
+        'validate' {
+            # Local-first validation (GitHub Actions is the final check):
+            # Windows tests + publish-safety, the workflows a push of these
+            # changes would run (tools/local_validate.py, plus branch-filtered
+            # ones whose paths match), then the APK on Windows when android-apk
+            # is selected. A clean tree records a publishable local APK.
+            & $PSCommandPath test
+            if ($LASTEXITCODE -ne 0) { throw 'tests failed' }
+            $selection = & python @('-B', 'tools/local_validate.py') @Rest
+            if ($LASTEXITCODE -ne 0) { throw 'workflow selection failed' }
+            $wsl = @($selection | ForEach-Object { $n, $k = $_ -split ' '; if ($k -ne 'windows') { $n } })
+            $apk = [bool]($selection | Where-Object { $_ -match ' windows$' })
+            Write-Host ("Selected: " + ($selection -join ', '))
+            if ($wsl.Count) {
+                $repo = Get-WslPath $Root
+                $workflowArgs = ($wsl | ForEach-Object { "'$_'" }) -join ' '
+                Invoke-Checked wsl @('-d', $Distro, '--cd', $repo, '--', 'bash', '-lc', "python3 -B tools/run_ci_local.py $workflowArgs")
+            }
+            if (-not $apk) { Write-Host 'No APK-affecting change: APK not rebuilt.'; break }
+            & $PSCommandPath apk-vk
+            if ($LASTEXITCODE -ne 0) { throw 'APK build failed' }
+            Set-AndroidEnv
+            $apkPath = 'android/app/build/outputs/apk/debug/app-debug.apk'
+            $signer = (& "$env:ANDROID_HOME\build-tools\35.0.0\apksigner.bat" verify --print-certs $apkPath | Select-String 'SHA-256 digest').ToString().Split(':')[-1].Trim()
+            $hash = (Get-FileHash -Algorithm SHA256 $apkPath).Hash.ToLower()
+            $rev = (git rev-parse --short HEAD).Trim()
+            if (-not $env:HULK_DEBUG_KEYSTORE) { Write-Warning 'No stable debug key: this APK cannot update the installed one.' }
+            if (git status --porcelain --untracked-files=no) {
+                Write-Warning "Uncommitted changes: APK built for testing only (revision $rev would not match its module)."
+                break
+            }
+            $out = Join-Path 'build/local-apk' $rev
+            New-Item -ItemType Directory -Force $out | Out-Null
+            Copy-Item $apkPath (Join-Path $out 'app-debug.apk') -Force
+            @("revision=$(git rev-parse HEAD)", "sha256=$hash", "signer_sha256=$signer",
+              "workflows=$($selection -join ', ')", "built=$(Get-Date -Format s)") |
+                Set-Content -Encoding ascii (Join-Path $out 'validation.txt')
+            Write-Host "Publishable local APK: $out\app-debug.apk sha256=$hash signer=$signer"
         }
         'compile-db' { Invoke-Checked python @('-B', 'tools/gen_compile_commands.py') }
         'test' {
