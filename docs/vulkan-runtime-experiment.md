@@ -556,3 +556,25 @@ User report: the same boot crash (guest 0x0F145000, thread 0x108). The save tree
 A retail kernel derives XboxSignatureKey (325) and XboxAlternateSignatureKeys (354) from the running title's own XBE certificate as HMAC-SHA1(XboxCertificateKey, certificate key)[0..16] (Cxbx-Reloaded CxbxKrnl.cpp, facts only). XboxCertificateKey is secret kernel material and is not embedded. `hulk_kernel_title_keys.h` applies the same derivation with a fixed, public local key ("HulkPocket local") to the certificate keys of the user's own XBE, read from guest memory at boot (certificate at header+0x118; signature key at +0xC0, alternate keys at +0xD0, size at least 0x1D0). Both exports are bound at 0x07201000.
 
 Saves are therefore signed and verified consistently on HulkPocket, but they are not interchangeable with a retail Xbox. XboxHDKey (323, per console) stays unbound, so a read of it would fault on its own guard page and name itself. `test_xbe_kernel_session` checks the bindings, the derivation against an independent HMAC, distinct keys for distinct inputs, and the rejection of a short certificate. Signatures written before this change (none were completed, because every attempt faulted in Begin) will not verify; the launcher's "Apagar saves do jogo" clears them.
+
+## RP6 report acaf843: first save works, the second never writes; audio stops; report flood
+
+User report: the boot and the first save now work. The save tree holds `AAC893EC297A/SaveMeta.xbx` (42 bytes) and `save.dat` (3072 bytes). A later save "did not save the progress", sound stopped partway, and performance is unchanged (session average 23.9 fps, draw 21.5 ms, guest 14.8 ms, 29 slow windows out of 70). Two exits are `reason=2 status=9` (SIGKILL while in the background, PSS about 1.37 GB).
+
+Save analysis:
+- **No write at all.** The session has no `XBOX WRITE` line. While the save menu is open the title repeats one sequence every frame:
+  - list `U:\` and read `SaveMeta.xbx` (2 + 280 bytes);
+  - open `SaveMeta.xbx` with OPEN_IF;
+  - open `save.dat` read/write with FILE_OPEN, which succeeds (`info=1`);
+  - reopen `save.dat` read-only, read 3072 bytes, and query free space.
+- **Likely cause:** every partition1 file and folder was reported with the disc's attributes, READONLY (1) and READONLY|DIRECTORY (0x11), through NtQueryFullAttributesFile and NtQueryDirectoryFile. A new save is created without asking, so the first save worked. Overwriting an existing one sees READONLY and stops.
+- **Fix.** Partition1 entries now report NORMAL (0x80) for files and DIRECTORY (0x10) for folders on every query path. The disc keeps READONLY. `test_xbe_kernel_session` checks all three query paths and the second-save flow: reopen read/write, write at offset 0, read back.
+- **If it still fails,** the cause is elsewhere (for example the title's signature check of the existing save). The report now shows what the title asked between those opens. `XBOX SAVE ATTRIBUTES`, `QUERY` and `SET` lines name the leaf, class and status. `XBOX SAVE CLOSE` gives the bytes written through each handle. Each distinct line prints once.
+
+Audio:
+- **Mostly silent, not underrun.** The mixer rendered 180 s and 61% of the frames were nonzero. Underrun was only 0.25 s (11987 frames), so the output was fed: what it was fed was mostly silence (about 70 s). The 600 s audio budget was not reached.
+- **Instrumentation, no guessed fix.** `HULK AUDIO WINDOW` lines every 10 s of mixed audio give voices and playing voices, streams with queued packets, completed packets, nonzero %, underrun frames and whether output is attached. The report retains up to 360 of them in "Retained audio windows". The next report shows when sound stopped and whether voices stopped, streams starved or the output dropped.
+
+Report flood and its cost:
+- **The flood.** The session wrote 1.53 million lines to the report pipe, each one a write(2) from the guest thread. Most were steady-state repetition: DirectSound SetFrequency/SetMixBinVolumes for every voice every frame, the save-list file calls, guest callback entry/exit, vblank and wait passes, and accepted light observations. The 283 identical `XBOX SAVE OPEN PASS` lines had also pushed every other retained event out of the report.
+- **Sampling (compact report mode only, `HULK_COMPACT_REPORT=1`, `hulk_trace_sample.h`).** Those lines now print the first 16 times and then every 1024th. The first open of each distinct request (access, disposition, options, name) always prints. Free-space lines print only when the values change. Failures always print. Host and CI runs without compact mode keep every line.

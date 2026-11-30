@@ -35,7 +35,7 @@ public:
         }
         close(p[1]);
         drain_=std::thread([fd=p[0],path]{
-            std::deque<std::string> tail,events,input_events,collect_events,perf_events;
+            std::deque<std::string> tail,events,input_events,collect_events,perf_events,audio_events;
             std::string last_swap,last_checksum,last_perf;
             std::string line;char buffer[8192];uint64_t n=0;
             auto last=std::chrono::steady_clock::now();
@@ -48,6 +48,11 @@ public:
                     // Every 60-frame window, so slow scenes stay visible after the run.
                     out<<"Retained performance windows:\n";
                     for(const auto& l:perf_events)out<<l<<'\n';
+                }
+                if(!audio_events.empty()){
+                    // Ten-second mixer windows: shows when and how sound stopped.
+                    out<<"Retained audio windows:\n";
+                    for(const auto& l:audio_events)out<<l<<'\n';
                 }
                 if(!collect_events.empty()){
                     out<<"Retained collect-mode events:\n";
@@ -67,6 +72,9 @@ public:
                         ++n;
                         if(line.starts_with("HULK COLLECT ")){
                             collect_events.push_back(line);if(collect_events.size()>1024)collect_events.pop_front();
+                        }
+                        if(line.starts_with("HULK AUDIO WINDOW ")){
+                            audio_events.push_back(line);if(audio_events.size()>360)audio_events.pop_front();
                         }
                         if(line.starts_with("HULK INPUT ")){
                             input_events.push_back(line);if(input_events.size()>256)input_events.pop_front();

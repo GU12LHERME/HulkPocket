@@ -206,3 +206,20 @@ O app passou a fechar antes do menu: três saídas com `status=139` (SIGSEGV cap
 ## Atualização — causa do crash ao salvar (e30b7b4)
 
 Não era save corrompido: o `XCalculateSignatureBegin` do XAPI lia a exportação de dados do kernel `XboxSignatureKey` (ordinal 325), que não estava ligada e por isso caía numa página de guarda sem memória (`0x0F000000 + 325 × 4 KB = 0x0F145000`). A chave agora é derivada do certificado do XBE do próprio usuário (mesma fórmula do Xbox, com uma chave local pública no lugar do segredo da Microsoft). Saves funcionam e são verificados no HulkPocket, mas não servem num Xbox real. Risco resolvido: **saves**. Item novo de auditoria: revisar a lista de exportações de dados ainda em página de guarda (a nota de falha nomeia a ordinal se alguma for lida).
+
+## Atualização — segundo save, áudio e excesso de log (acaf843)
+
+- **Save:**
+  - O primeiro save funciona. Na segunda tentativa, o jogo nunca chegou a gravar.
+  - Causa provável: o kernel informava os arquivos do save com o atributo de disco (somente leitura).
+  - Corrigido: no partition1, arquivos agora aparecem como NORMAL e pastas como DIRECTORY. Há teste do fluxo de regravação.
+  - Se ainda falhar, o relatório passa a mostrar as consultas de atributo e as escritas por handle.
+- **Áudio:**
+  - O som não parou por falta de dados (underrun de só 0,25 s). O mixer gerou silêncio por cerca de 70 s.
+  - Agora, a cada 10 s, uma linha `HULK AUDIO WINDOW` registra o estado das vozes e streams, para achar a causa sem chute.
+- **Desempenho/relatório:**
+  - Foram 1,5 milhão de linhas de log por sessão, cada uma uma chamada de sistema na thread do jogo.
+  - No modo compacto, as linhas repetitivas passam a ser amostradas; erros continuam sempre registrados.
+  - É um ganho pequeno e seguro. Os ganhos grandes seguem no plano: cópias por draw, submissão assíncrona e verificação de texturas.
+- **Memória:** PSS de cerca de 1,37 GB, e o Android mata o app em segundo plano. A investigar: buffers do lote Vulkan, cores auxiliares e cópias de textura.
+- **Collect:** apareceu uma lacuna nova, "Fixed texture argument lacks resource" (frame 1615, 116 draws).

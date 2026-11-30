@@ -1659,7 +1659,8 @@ private:
                 Pause(cpu,lock);
                 if(live.expanded_preview)PumpPreviewAudio();
                 ++live.diagnostic_vblanks;
-                std::fprintf(stderr,"D3D LIVE VBLANK PASS caller=%08X (offscreen 60 Hz host pacing)\n",mem_.Read32(cpu.esp));
+                static std::atomic<unsigned> vblank_trace{0};
+                if(TraceSample(vblank_trace))std::fprintf(stderr,"D3D LIVE VBLANK PASS caller=%08X (offscreen 60 Hz host pacing)\n",mem_.Read32(cpu.esp));
                 Ret(cpu,0,0);return;
 #else
                 throw std::runtime_error("D3D vertical wait requires GLES backend");
@@ -1674,7 +1675,9 @@ private:
                 const auto dev=live.buffers.DeviceAddress();
                 const auto target=Arg(cpu,0),flags=Arg(cpu,1);
                 const auto current=mem_.Read32(dev+0x2c),callback=mem_.Read32(dev+0x19fc);
-                std::fprintf(stderr,"D3D LIVE WAIT caller=%08X target=%08X current=%08X flags=%08X callback=%08X\n",
+                static std::atomic<unsigned> wait_trace{0};
+                const bool trace_wait=TraceSample(wait_trace);
+                if(trace_wait)std::fprintf(stderr,"D3D LIVE WAIT caller=%08X target=%08X current=%08X flags=%08X callback=%08X\n",
                     mem_.Read32(cpu.esp),target,current,flags,callback);
                 const char* allow=std::getenv("HULK_CONTINUE_DRAW");
                 if(!allow||std::strcmp(allow,"1")||!live.diagnostic_draw_returns||live.WaitLimitReached(false))
@@ -1684,7 +1687,7 @@ private:
                 SyncLiveTargets(live);
                 live.bridge.CompleteInitialGpuWait(target,current,flags,callback);
                 ++live.diagnostic_gpu_waits;
-                std::fprintf(stderr,"D3D LIVE WAIT PASS: GPU completed synchronous work, initial timeline only\n");
+                if(trace_wait)std::fprintf(stderr,"D3D LIVE WAIT PASS: GPU completed synchronous work, initial timeline only\n");
                 Ret(cpu,2,0);return;
 #else
                 throw std::runtime_error("D3D wait requires GLES backend");
@@ -1907,7 +1910,7 @@ private:
                 unsigned n=ordinal==190?9:6;Check(cpu,n);
                 auto status=files_.Open(Arg(cpu,0),Arg(cpu,1),Arg(cpu,2),Arg(cpu,3),
                     ordinal==190?Arg(cpu,7):1,Arg(cpu,n-1));
-                std::fprintf(stderr,"DISC OPEN CALL ordinal=%u caller=%08X access=%08X attrs=%08X disposition=%u options=%08X status=%08X\n",
+                if(status||files_.TracedOpen())std::fprintf(stderr,"DISC OPEN CALL ordinal=%u caller=%08X access=%08X attrs=%08X disposition=%u options=%08X status=%08X\n",
                     ordinal,mem_.Read32(cpu.esp),Arg(cpu,1),Arg(cpu,2),ordinal==190?Arg(cpu,7):1,Arg(cpu,n-1),status);
                 Ret(cpu,n,status);return;
             }
@@ -1920,14 +1923,16 @@ private:
                 }
                 auto status=files_.QueryDirectory(Arg(cpu,0),Arg(cpu,4),Arg(cpu,5),Arg(cpu,6),Arg(cpu,7),Arg(cpu,8),(Arg(cpu,9)&255u)!=0);
                 if(event){mem_.Write32(events_.at(event).body+4,1);cv_.notify_all();}
-                std::fprintf(stderr,"DISC DIRECTORY caller=%08X handle=%08X class=%u status=%08X\n",
+                static std::atomic<unsigned> directory_trace{0};
+                if((status&&status!=0x80000006u)||TraceSample(directory_trace))std::fprintf(stderr,"DISC DIRECTORY caller=%08X handle=%08X class=%u status=%08X\n",
                     mem_.Read32(cpu.esp),Arg(cpu,0),Arg(cpu,7),status);
                 Ret(cpu,10,status);return;
             }
             case 218: {
                 Check(cpu,5);
                 auto status=files_.QueryVolume(Arg(cpu,0),Arg(cpu,1),Arg(cpu,2),Arg(cpu,3),Arg(cpu,4));
-                std::fprintf(stderr,"XBOX VOLUME QUERY caller=%08X handle=%08X length=%u class=%u status=%08X\n",
+                static std::atomic<unsigned> volume_trace{0};
+                if(status||TraceSample(volume_trace))std::fprintf(stderr,"XBOX VOLUME QUERY caller=%08X handle=%08X length=%u class=%u status=%08X\n",
                     mem_.Read32(cpu.esp),Arg(cpu,0),Arg(cpu,3),Arg(cpu,4),status);
                 Ret(cpu,5,status);return;
             }
@@ -1997,7 +2002,8 @@ private:
                     cv_.notify_all();
                 }
                 if(event){mem_.Write32(events_.at(event).body+4,1);cv_.notify_all();}
-                std::fprintf(stderr,"DISC READ caller=%08X handle=%08X requested=%u status=%08X\n",
+                static std::atomic<unsigned> read_trace{0};
+                if(status||TraceSample(read_trace))std::fprintf(stderr,"DISC READ caller=%08X handle=%08X requested=%u status=%08X\n",
                     mem_.Read32(cpu.esp),Arg(cpu,0),Arg(cpu,6),status);
                 Ret(cpu,8,status);return;
             }
@@ -2555,7 +2561,8 @@ public:
                     bool ok=ordinal==kLightingMaterialTrace?live->bridge.ObserveMaterial(a):
                         ordinal==kLightingBackMaterialTrace?live->bridge.ObserveBackMaterial(a):
                         ordinal==kLightingLightTrace?live->bridge.ObserveLight(a,b):live->bridge.ObserveLightEnable(a,b);
-                    std::fprintf(stderr,"D3D LIGHT OBSERVE id=%08X a=%08X b=%08X accepted=%u\n",ordinal,a,b,unsigned(ok));
+                    static std::atomic<unsigned> light_trace{0};
+                    if(!ok||TraceSample(light_trace))std::fprintf(stderr,"D3D LIGHT OBSERVE id=%08X a=%08X b=%08X accepted=%u\n",ordinal,a,b,unsigned(ok));
                 }
             }
 #endif

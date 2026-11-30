@@ -96,6 +96,7 @@ private:
             throw std::runtime_error("Stream completion pointer no longer committed");
         if((v.callback||p.context)&&stream_done_.size()>=1024)
             throw std::runtime_error("Stream completion queue exhausted");
+        ++window_completed_;
         if(p.completed)mem_.Write32(p.completed,used);
         if(p.status)mem_.Write32(p.status,status);
         if(v.callback||p.context)stream_done_.push_back({v.callback,v.context,p.context,status});
@@ -142,6 +143,28 @@ private:
 #endif
     }
     uint64_t rendered_=0,nonzero_=0;
+    // Ten-second audio windows for the report: when sound stops, they show
+    // whether voices stopped playing, streams starved of packets, or the
+    // output underran (RP6 acaf843: audio went silent, cause unknown).
+    uint64_t window_rendered_=0,window_nonzero_=0,window_completed_=0;
+    uint32_t window_underrun_=0;
+    void AudioWindow(){
+        unsigned playing=0,active=0;size_t packets=0;
+        for(const auto& item:voices_){const auto& v=item.second;if(v.playing&&!v.paused&&!v.sync&&!v.locked)++playing;}
+        for(const auto& item:streams_){
+            const auto& v=item.second;packets+=v.packets.size();
+            if(!v.paused&&!v.sync&&!v.packets.empty())++active;
+        }
+        uint32_t underrun=0;
+#ifdef HULK_HAS_AAUDIO_OUTPUT
+        if(android_audio_){const auto total=android_audio_->queue.Underrun();underrun=total-window_underrun_;window_underrun_=total;}
+#endif
+        std::fprintf(stderr,"HULK AUDIO WINDOW t=%llus voices=%zu playing=%u streams=%zu streaming=%u packets=%zu completed=%llu nonzero=%llu%% underrun=%u output=%u\n",
+            static_cast<unsigned long long>(rendered_/kRate),voices_.size(),playing,streams_.size(),active,packets,
+            static_cast<unsigned long long>(window_completed_),
+            static_cast<unsigned long long>(window_rendered_?window_nonzero_*100/window_rendered_:0),underrun,unsigned(output_!=nullptr));
+        window_rendered_=window_nonzero_=window_completed_=0;
+    }
     std::chrono::steady_clock::time_point last_{};
     HulkAudioClock mixer_clock_{};
     uint64_t pump_calls_=0;
@@ -826,8 +849,11 @@ public:
         if(reverb_)environment::Mix(*reverb_,environmental_send,mix);
         std::vector<int16_t> pcm(mix.size());
         for(size_t i=0;i<mix.size();++i)pcm[i]=int16_t(std::clamp(mix[i],-32768.0f,32767.0f));
-        for(unsigned i=0;i<frames;++i)if(pcm[2*i]||pcm[2*i+1])++nonzero_;
-        rendered_+=frames;return pcm;
+        uint64_t nonzero=0;
+        for(unsigned i=0;i<frames;++i)if(pcm[2*i]||pcm[2*i+1])++nonzero;
+        nonzero_+=nonzero;rendered_+=frames;window_nonzero_+=nonzero;window_rendered_+=frames;
+        if(window_rendered_>=uint64_t(kRate)*10)AudioWindow();
+        return pcm;
     }
     void PumpAt(std::chrono::steady_clock::time_point now){
         if(!device_)return;

@@ -1,6 +1,7 @@
 #pragma once
 #include "xbe_kernel_io_completion.h"
 #include "xbox_guest_address_space.h"
+#include "hulk_trace_sample.h"
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -18,6 +19,7 @@
 #include <unistd.h>
 #include <vector>
 #include <optional>
+#include <set>
 namespace hulkpocket {
 // Read-only disc directory, private title metadata files and the title save tree.
 // Every guest component is opened relative to a
@@ -34,6 +36,7 @@ class XbeDiscFiles {
         // Title save tree handle (UDATA\56550039\...): read/write, may be
         // deleted on close; parent/leaf locate it without guest paths.
         bool save=false,delete_on_close=false;
+        uint64_t written=0; // save handles: bytes written through this handle
         int parent=-1;
         std::string leaf;
         std::shared_ptr<XbeIoCompletion> completion;
@@ -59,6 +62,36 @@ class XbeDiscFiles {
     uint32_t next_=0x4000;
     static constexpr uint32_t invalid=0xc000000d, denied=0xc0000022,
         missing=0xc0000034, bad_handle=0xc0000008, small=0xc0000023;
+    // FATX attributes. The extracted disc is read-only (READONLY, plus
+    // DIRECTORY for folders). Partition1 holds the writable title save tree:
+    // NORMAL files and plain DIRECTORY folders. Reporting the save files as
+    // READONLY let the first save be created but kept the title from ever
+    // overwriting it (RP6 acaf843: second save never reached NtWriteFile).
+    static constexpr uint32_t Attributes(bool directory,bool partition1){
+        return partition1?(directory?0x10u:0x80u):(directory?0x11u:0x01u);
+    }
+    static std::string Hex(uint32_t v){char b[9];std::snprintf(b,sizeof b,"%08X",v);return b;}
+    // Save-tree diagnostics, each distinct line once (the title polls its
+    // save list every frame while a save menu is open).
+    std::set<std::string> save_notes_;
+    // Compact reports: the first open of each distinct request always
+    // prints, repeats are sampled (the save list is re-read every frame).
+    std::set<std::string> opens_seen_;
+    std::atomic<unsigned> open_trace_count_{0};
+    bool trace_open_=true;
+    uint64_t volume_total_=0,volume_available_=0;
+    bool TraceOpen(const std::string& key){
+        const bool fresh=opens_seen_.size()<4096&&opens_seen_.insert(key).second;
+        return TraceSample(open_trace_count_)||fresh;
+    }
+    void SaveNote(const std::string& text){
+        if(save_notes_.size()>=256||!save_notes_.insert(text).second)return;
+        std::fprintf(stderr,"XBOX SAVE %s\n",text.c_str());
+    }
+    void NoteSaveHandle(uint32_t h,const char* op,uint32_t cls,uint32_t status){
+        auto it=files_.find(h);if(it==files_.end()||!it->second->save)return;
+        SaveNote(std::string(op)+" leaf="+it->second->leaf+" class="+std::to_string(cls)+" status="+Hex(status));
+    }
     static std::string Upper(std::string s) {
         for(auto& c:s) if(c>='a'&&c<='z') c=char(c-32);
         return s;
@@ -378,7 +411,7 @@ class XbeDiscFiles {
         file->save=true;file->parent=dir;file->leaf=leaf;file->delete_on_close=(options&0x1000u)!=0;
         const auto h=next_;next_+=4;
         files_.emplace(h,std::move(file));mem_.Write32(out,h);
-        std::fprintf(stderr,"XBOX SAVE OPEN PASS type=%s info=%u name=%s\n",is_dir?"directory":"file",info,LogName(name).c_str());
+        if(trace_open_)std::fprintf(stderr,"XBOX SAVE OPEN PASS type=%s info=%u name=%s\n",is_dir?"directory":"file",info,LogName(name).c_str());
         return Finish(iosb,0,info);
     }
     uint32_t Finish(uint32_t iosb,uint32_t status,uint32_t info=0) {
@@ -479,8 +512,14 @@ public:
     bool Close(uint32_t h) {
         if(link_handles_.erase(h))return true;
         auto it=files_.find(h);if(it==files_.end())return false;
+        if(it->second->save&&!it->second->directory)
+            SaveNote("CLOSE leaf="+it->second->leaf+" written="+std::to_string(it->second->written)+
+                     (it->second->delete_on_close?" delete=1":""));
         files_.erase(it);return true;
     }
+    // Whether the last Open printed its request (the caller's DISC OPEN CALL
+    // line follows the same decision; failures always print).
+    bool TracedOpen()const{return trace_open_;}
     uint32_t Open(uint32_t out,uint32_t access,uint32_t attrs,uint32_t iosb,uint32_t disposition,uint32_t options) {
         if(!mem_.IsCommitted(out,4)||!mem_.IsCommitted(iosb,8))return invalid;
         // Decode first for diagnostics even when policy denies the request.
@@ -489,7 +528,8 @@ public:
             std::fprintf(stderr,"DISC NAME INVALID attrs=%08X root=%08X options=%08X\n",attrs,root,options);
             return Finish(iosb,invalid);
         }
-        std::fprintf(stderr,"DISC REQUEST root=%08X access=%08X disposition=%u options=%08X name=%s\n",
+        trace_open_=TraceOpen(std::to_string(access)+"/"+std::to_string(disposition)+"/"+std::to_string(options)+"/"+name);
+        if(trace_open_)std::fprintf(stderr,"DISC REQUEST root=%08X access=%08X disposition=%u options=%08X name=%s\n",
             root,access,disposition,options,LogName(name).c_str());
         // FILE_DIRECTORY_FILE is not a write. FILE_DELETE_ON_CLOSE is.
         // Never create or modify a file; OPEN_IF only opens existing entries.
@@ -542,7 +582,7 @@ public:
         if(!directory&&(options&1u)){close(fd);return Finish(iosb,0xc0000103u);}
         std::shared_ptr<File> file;
         try{file=std::make_shared<File>(fd,directory,hdd);}catch(...){close(fd);throw;}
-        std::fprintf(stderr,"DISC OPEN PASS type=%s name=%s\n",directory?"directory":"file",LogName(name).c_str());
+        if(trace_open_)std::fprintf(stderr,"DISC OPEN PASS type=%s name=%s\n",directory?"directory":"file",LogName(name).c_str());
         auto h=next_;next_+=4;
         files_.emplace(h,std::move(file));mem_.Write32(out,h);
         return Finish(iosb,0,1);
@@ -570,7 +610,8 @@ public:
         if(!mem_.IsCommitted(out,56))return invalid;
         std::string name;uint32_t root=0;if(!Name(attrs,name,root))return invalid;
         if(!ValidRoot(root))return bad_handle;
-        int fd=Resolve(name,root);if(fd<0)return missing;
+        bool hdd=false;int fd=Resolve(name,root,&hdd);
+        if(fd<0){if(hdd)SaveNote("ATTRIBUTES name="+LogName(name)+" status=C0000034");return missing;}
         struct stat st{};int status=fstat(fd,&st);close(fd);
         if(status||st.st_size<0)return 0xc0000185u;
         std::array<uint32_t,14> data{};
@@ -583,7 +624,8 @@ public:
         const bool directory=S_ISDIR(st.st_mode);
         const auto size=directory?0ull:uint64_t(st.st_size);
         put64(8,(size+4095)&~uint64_t(4095));put64(10,size);
-        data[12]=directory?0x11:1; // READONLY and optionally DIRECTORY
+        data[12]=Attributes(directory,hdd);
+        if(hdd)SaveNote("ATTRIBUTES name="+LogName(name)+" attributes="+Hex(data[12]));
         mem_.Write(out,data.data(),sizeof(data));return 0;
     }
     uint32_t Read(uint32_t h,uint32_t iosb,uint32_t buf,uint32_t len,uint32_t offset) {
@@ -625,7 +667,7 @@ public:
             if(n<=0){f.pos=uint64_t(pos)+done;return Finish(iosb,0xc0000185u,done);}
             done+=uint32_t(n);
         }
-        f.pos=uint64_t(pos)+done;
+        f.pos=uint64_t(pos)+done;f.written+=done;
         std::fprintf(stderr,"XBOX %s WRITE PASS bytes=%u offset=%llu\n",f.save?"SAVE":"TITLE METADATA",done,
             static_cast<unsigned long long>(pos));
         return Finish(iosb,0,done);
@@ -665,7 +707,7 @@ public:
         const bool directory=S_ISDIR(st.st_mode);
         const auto size=directory?0ull:uint64_t(st.st_size);
         put64(10,size);put64(12,(size+4095)&~uint64_t(4095));
-        data[14]=directory?0x11:1;data[15]=uint32_t(entry.name.size());
+        data[14]=Attributes(directory,file.partition1);data[15]=uint32_t(entry.name.size());
         mem_.Write(out,data.data(),64);mem_.Write(out+64,entry.name.data(),entry.name.size());
         ++file.next_entry;return Finish(iosb,0,need);
     }
@@ -716,7 +758,9 @@ public:
                 put64(0,total);put64(2,available);
                 if(cls==7){put64(4,actual);data[6]=32;data[7]=512;}
                 else {data[4]=32;data[5]=512;}
-                std::fprintf(stderr,"XBOX VOLUME SIZE partition1 total_units=%llu available_units=%llu unit_bytes=16384 (host backed; title save tree writable)\n",
+                const bool changed=total!=volume_total_||available!=volume_available_;
+                volume_total_=total;volume_available_=available;
+                if(changed)std::fprintf(stderr,"XBOX VOLUME SIZE partition1 total_units=%llu available_units=%llu unit_bytes=16384 (host backed; title save tree writable)\n",
                     static_cast<unsigned long long>(total),static_cast<unsigned long long>(available));
                 break;
             }
@@ -728,7 +772,14 @@ public:
         if(!mem_.IsCommitted(out,need))return Finish(iosb,invalid);
         mem_.Write(out,data.data(),need);return Finish(iosb,0,need);
     }
-    uint32_t Query(uint32_t h,uint32_t iosb,uint32_t out,uint32_t len,uint32_t cls) {
+    uint32_t Query(uint32_t h,uint32_t iosb,uint32_t out,uint32_t len,uint32_t cls){
+        const auto status=QueryFile(h,iosb,out,len,cls);NoteSaveHandle(h,"QUERY",cls,status);return status;
+    }
+    uint32_t Set(uint32_t h,uint32_t iosb,uint32_t in,uint32_t len,uint32_t cls){
+        const auto status=SetFile(h,iosb,in,len,cls);NoteSaveHandle(h,"SET",cls,status);return status;
+    }
+private:
+    uint32_t QueryFile(uint32_t h,uint32_t iosb,uint32_t out,uint32_t len,uint32_t cls) {
         if(!mem_.IsCommitted(iosb,8))return invalid;
         auto it=files_.find(h);if(it==files_.end())return Finish(iosb,bad_handle);
         struct stat st{};if(fstat(it->second->fd,&st))return Finish(iosb,0xc0000185u);
@@ -737,19 +788,21 @@ public:
         uint32_t need=0;const bool directory=it->second->directory;
         const auto size=directory?0ull:uint64_t(st.st_size);
         const auto time=uint64_t(int64_t(st.st_mtime)+11644473600LL)*10000000;
+        // Handle queries keep their historical disc answer (NORMAL files).
+        const uint32_t attributes=it->second->partition1?Attributes(directory,true):(directory?0x11u:0x80u);
         switch(cls) {
-            case 4:need=40;for(unsigned i=0;i<8;i+=2)put64(i,time);data[8]=directory?0x11:0x80;break;
+            case 4:need=40;for(unsigned i=0;i<8;i+=2)put64(i,time);data[8]=attributes;break;
             case 5:need=24;put64(0,(size+4095)&~uint64_t(4095));put64(2,size);data[4]=1;data[5]=directory?0x100:0;break;
             case 14:if(directory)return Finish(iosb,invalid);need=8;put64(0,it->second->pos);break;
             case 34:need=56;for(unsigned i=0;i<8;i+=2)put64(i,time);
-                put64(8,(size+4095)&~uint64_t(4095));put64(10,size);data[12]=directory?0x11:0x80;break;
+                put64(8,(size+4095)&~uint64_t(4095));put64(10,size);data[12]=attributes;break;
             default:return Finish(iosb,invalid);
         }
         if(len<need)return Finish(iosb,small);
         if(!mem_.IsCommitted(out,need))return Finish(iosb,invalid);
         mem_.Write(out,data.data(),need);return Finish(iosb,0,need);
     }
-    uint32_t Set(uint32_t h,uint32_t iosb,uint32_t in,uint32_t len,uint32_t cls) {
+    uint32_t SetFile(uint32_t h,uint32_t iosb,uint32_t in,uint32_t len,uint32_t cls) {
         if(!mem_.IsCommitted(iosb,8))return invalid;
         auto it=files_.find(h);if(it==files_.end())return Finish(iosb,bad_handle);
         if(it->second->save&&cls!=14){

@@ -491,12 +491,13 @@ namespace {
     bool log=true;
     unsigned count=0;
     if(compact&&std::strcmp(compact,"1")==0){
-        static thread_local unsigned pump=0,position=0,commit=0;
-        unsigned* p=nullptr;
-        if(id==hulkpocket::kSoundPump)p=&pump;
-        else if(id==hulkpocket::kSoundBufferGetPosition)p=&position;
-        else if(id==hulkpocket::kSoundCommit3d)p=&commit;
-        if(p){count=++*p;log=hulkpocket::DiagnosticTracePoll(count);}
+        // Every DirectSound entry is sampled per entry point: the title
+        // calls SetFrequency/SetMixBinVolumes for each voice every frame
+        // (a quarter of all report lines at acaf843). Failures still print.
+        static thread_local unsigned counts[256]{};
+        static thread_local unsigned other=0;
+        unsigned* p=id>=0x10400u&&id<0x10500u?&counts[id-0x10400u]:&other;
+        count=++*p;log=hulkpocket::DiagnosticTracePoll(count);
     }
     if(log)std::fprintf(stderr,"HULK DSOUND CALL %s ESP=%08X thread=%08X\n",name,esp,ctx.thread_handle);
     try{hulkpocket::graphics_callback(ctx,base,id);}

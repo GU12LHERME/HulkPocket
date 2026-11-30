@@ -9,8 +9,11 @@
 #include "hulk_live_fibers.h"
 #endif
 #endif
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <vector>
 #include <stdexcept>
@@ -74,7 +77,12 @@ int hulk_entry_execute_with_kernel(X86Context* cpu, uint8_t* base, uint32_t entr
             all.data(),all.size(),X86CodeBase,X86CodeEnd,kernel ? kernel : stop_kernel);
         hulkpocket::ScopedXbeDispatch scope(dispatch);
         hulkpocket::ScopedGraphicsCallback graphics_scope(kernel);
-        std::fprintf(stderr,"Entering guest at %08X ESP=%08X\n",entry,cpu->esp);
+        // Callback entries repeat every frame; compact reports sample them.
+        static std::atomic<unsigned> entries{0};
+        const unsigned entry_count=entries.fetch_add(1,std::memory_order_relaxed)+1;
+        const char* compact=std::getenv("HULK_COMPACT_REPORT");
+        const bool trace=!(compact&&std::strcmp(compact,"1")==0)||hulkpocket::DiagnosticTracePoll(entry_count);
+        if(trace)std::fprintf(stderr,"Entering guest at %08X ESP=%08X\n",entry,cpu->esp);
 #if defined(HULK_VERIFIED_FIBERS) && HULK_VERIFIED_FIBERS
         if(kernel && !hulkpocket::HulkLiveFibers::Active()){
             hulkpocket::HulkLiveFibers fibers(*cpu,base,x86_icall,hulkpocket::kHulkUsaFiberLayout);
@@ -83,7 +91,7 @@ int hulk_entry_execute_with_kernel(X86Context* cpu, uint8_t* base, uint32_t entr
 #else
         dispatch.Call(*cpu,base,entry);
 #endif
-        std::fprintf(stderr,"Guest entry returned\n");
+        if(trace)std::fprintf(stderr,"Guest entry returned\n");
         return 0;
     } catch(const hulkpocket::GuestThreadExit& e) {
         cpu->eax=e.code;

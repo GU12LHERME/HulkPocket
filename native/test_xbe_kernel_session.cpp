@@ -970,6 +970,30 @@ int main() {
         assert(guest_open("U:\\5A0F0001\\savemeta.xbx",0xc0100000,5,0x60)==0&&info()==3);
         file=handle();
         assert(stat((save_dir+"/SaveMeta.xbx").c_str(),&st)==0&&st.st_size==0);
+        // Save entries are writable FATX entries, not READONLY like the disc
+        // (RP6 acaf843: the first save was created, the second never written).
+        auto set_name=[&](const std::string& p){
+            mem.Write(0x11000,p.data(),p.size());
+            mem.Write32(0x11100,(uint32_t(p.size()+1)<<16)|uint32_t(p.size()));
+        };
+        set_name("U:\\5A0F0001\\SaveMeta.xbx");
+        assert(files.FullAttributes(0x11110,0x11400)==0&&mem.Read32(0x11400+48)==0x80);
+        set_name("U:\\5A0F0001");
+        assert(files.FullAttributes(0x11110,0x11400)==0&&mem.Read32(0x11400+48)==0x10);
+        assert(files.Query(file,0x11128,0x11400,40,4)==0&&mem.Read32(0x11400+32)==0x80);
+        assert(files.Query(dir_handle,0x11128,0x11400,40,4)==0&&mem.Read32(0x11400+32)==0x10);
+        assert(files.Query(file,0x11128,0x11400,56,34)==0&&mem.Read32(0x11400+48)==0x80);
+        assert(files.QueryDirectory(dir_handle,0x11128,0x11500,256,1,0,true)==0);
+        assert(mem.Read32(0x11500+56)==0x80&&std::memcmp(mem.Base()+0x11500+64,"SaveMeta.xbx",12)==0);
+        // The second save: reopen the existing file read/write (FILE_OPEN),
+        // write at offset 0 and read the new bytes back.
+        assert(files.Close(file));
+        assert(guest_open("U:\\5A0F0001\\SaveMeta.xbx",0xc0100080,1,0x60)==0&&info()==1);
+        file=handle();
+        mem.Write(0x11300,"SECOND",6);mem.Write(0x11310,&zero,8);
+        assert(files.WriteMetadata(file,0x11128,0x11300,6,0x11310)==0&&mem.Read32(0x1112c)==6);
+        assert(files.Read(file,0x11128,0x11320,6,0x11310)==0&&std::memcmp(mem.Base()+0x11320,"SECOND",6)==0);
+        assert(stat((save_dir+"/SaveMeta.xbx").c_str(),&st)==0&&st.st_size==6);
         // A non-empty directory cannot be deleted; the file can.
         uint8_t yes=1;mem.Write(0x11340,&yes,1);
         assert(files.Set(dir_handle,0x11128,0x11340,1,13)==0xc0000101u);
