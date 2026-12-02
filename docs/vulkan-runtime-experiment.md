@@ -591,7 +591,18 @@ Two sessions. The module was built on the PC (`pc_module.py`, 74 s) for the firs
   - **First save works.** It created `AAC893EC297A`, wrote SaveMeta.xbx (42 bytes), created save.dat and wrote 3072 bytes, then reopened save.dat and wrote it twice more. Every file is stamped 12:54:08Z.
   - **Overwrite does not write.** Later save attempts opened SaveMeta.xbx and save.dat with write intent (`info=1`) and closed both with `written=0`.
   - **Why the cause is not visible.** The once-per-line deduplication from dde7e78 hid every call between those opens and closes that matched a call already seen.
-  - **Diagnostics now.** Every partition1 operation prints with its handle: opens (save and read-only), reads (offset/requested/got), directory entries, queries, sets, writes and closes. The budget is 6000 lines, and the report keeps the newest 1500 in "Retained save events".
+  - **Diagnostics now.** Every partition1 operation prints with its handle: opens (save and read-only), reads (offset/requested/got), directory entries, queries, sets, writes and closes. The budget is 6000 lines (200000 from 7ba9444+1, since the menu polls exhausted 6000), and the report keeps the newest 1500 in "Retained save events".
 - **Audio.** Session two's windows show sound until about 80 s. Then voices drop to 0 (a cutscene; the tail has a second `DirectSoundCreate` and a new streaming thread), and from 130 s on 14 voices play with 0% nonzero mix.
   - **Not output.** Underrun is 0 in those windows.
   - **Now in each window:** peaks per stage (decoded source, after gain, after panning/routing, mix before reverb, final), non-finite sample count, the quietest voice gain, headroom bins and whether reverb is active. These show which stage turns the sound to zero.
+
+## RP6 report 7ba9444: audio silenced by an unexecuted DSP send; "Damaged save game" rows
+
+- **Audio, root cause found.** The new per-stage peaks show the voice playing after the cutscene at full level in (`source`/`gain` about 32768) and at 0 right after routing (`panned=0`). The session summary has `HULK DSP SEND UNPROCESSED bin=10 peak=21475`.
+  - **The cause.** `Route` folded a voice with no speaker bin into front L/R through its strongest send when no DSP image was loaded, and dropped it when an image was loaded. This mixer never executes the image's effects, so a send-only voice went silent.
+  - **Fix.** Such voices now fold the same way in both cases. `HULK DSP SEND FOLDED` is logged once per routing mask while an image is loaded.
+  - **Test.** `test_hulk_sound` failed before the fix and passes after: it loads an image and checks that a bin-10-only voice is heard.
+- **Saves.** The save menu (screenshot) lists the save "Move Tutorial" and four "Damaged save game" rows.
+  - **Ruled out: the listing.** `U:\` lists the save folder and the three root metadata files. The title's own find-data converter (0x00355A49) reads the same FILE_DIRECTORY_INFORMATION offsets we write, and its save validator (0x00355FB0) rejects entries without the DIRECTORY bit, so the root files are not counted.
+  - **Still to explain.** The rows and the unwritten overwrite point at save content verification.
+  - **Next evidence.** XAPI signs saves through the kernel SHA-1/HMAC exports, which now trace context, sizes and the first four digest bytes (no inputs, 800-line budget) into the retained save events. The save-trace budget, exhausted by menu polling, is raised; the report still keeps the newest 1500 lines.

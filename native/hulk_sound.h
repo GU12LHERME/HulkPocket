@@ -5,6 +5,7 @@
 #include "hulk_sound_spatial.h"
 #include "hulk_sound_reverb.h"
 #include <memory>
+#include <set>
 #include <deque>
 #include "xbe_graphics_boundary.h"
 #include "../third_party/xboxxberecomp/audio/adpcm.h"
@@ -57,6 +58,7 @@ private:
     };
     std::array<uint8_t,32> bin_headroom_{};
     std::array<float,32> send_peak_{};
+    std::set<uint32_t> folded_masks_;
     uint32_t routing_logs_=0,routing_rejections_=0;
     struct Voice {
         Format fmt{};
@@ -241,16 +243,22 @@ private:
     void Route(const Routing& r,uint32_t channels,const std::array<float,2>& value,float* out){
         if(!r.count){out[0]+=value[0];out[1]+=value[1];return;}
         constexpr float fold=0.70710678f;
-        // No DSP image: upstream fallback uses the strongest non-speaker
-        // send per source channel. Loaded image: retain sends as telemetry;
-        // never pretend an unknown DSP effect has actually been processed.
+        // A voice with no speaker bin is heard through its strongest send
+        // per source channel (the upstream fallback), with or without a DSP
+        // image: this mixer does not execute the image's effects either
+        // way, and dropping the voice silenced it. RP6 7ba9444: after a
+        // cutscene the only playing voice went to bin 10 alone, full level
+        // in, 0 after routing. Sends stay telemetry (send_peak_) and the
+        // fold is reported once per routing mask while an image is loaded.
         const bool speakers=(r.mask&0x3f7u)!=0;
+        if(!speakers&&!effect_states_.empty()&&folded_masks_.size()<32&&folded_masks_.insert(r.mask).second)
+            std::fprintf(stderr,"HULK DSP SEND FOLDED mask=%08X: DSP image loaded but not executed; strongest send folded to front L/R\n",r.mask);
         std::array<float,2> fallback{};
         for(unsigned i=0;i<r.count;++i){
             unsigned b=r.slots[i],ch=i%channels;
             float v=value[ch]*r.gains[b]*std::ldexp(1.0f,-int(bin_headroom_[b]));
             if(b>=10){send_peak_[b]=std::max(send_peak_[b],std::abs(v));}
-            if(!speakers&&effect_states_.empty()){
+            if(!speakers){
                 fallback[ch]=std::max(fallback[ch],r.gains[b]*std::ldexp(1.0f,-int(bin_headroom_[b])));
                 continue;
             }
@@ -263,7 +271,7 @@ private:
             default:break; // LFE and DSP sends require their own processing
             }
         }
-        if(!speakers&&effect_states_.empty()){
+        if(!speakers){
             const float v=value[0]*fallback[0]+(channels==2?value[1]*fallback[1]:0);
             out[0]+=v;out[1]+=v;
         }

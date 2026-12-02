@@ -259,6 +259,26 @@ int main(){
     assert(s.SetEffectData(ds,0,1,0x10018,4,0)==0x88780032u);
     assert(s.SetEffectData(ds,0,0,0x10018,4,0)==0);
     assert(s.GetEffectData(ds,0,0,0x10014,4)==0&&mem.Read32(0x10014)==0x11223344);
+    // With a DSP image loaded, a voice routed only to DSP send bins is still
+    // heard: the image's effects are not executed, so the strongest send
+    // folds to the front speakers exactly as without an image (RP6 7ba9444:
+    // after a cutscene such a voice played at full level into a silent mix).
+    {
+        const uint32_t plain_desc[]={20,0,8,0x10100,0};
+        mem.Write(0x10c40,plain_desc,sizeof(plain_desc));
+        assert(s.NewBuffer(0x10c40,0x10c20)==0);
+        auto send_only=mem.Read32(0x10c20);
+        const int16_t one[]={1000,1000,1000,1000};
+        mem.Write(0x10d00,one,sizeof(one));
+        assert(s.Buffer(send_only,kSoundBufferData,{send_only,0x10d00,8})==0);
+        uint32_t send_bins[]={1,0x10c10},send_pair[]={10,0};
+        mem.Write(0x10c00,send_bins,sizeof(send_bins));mem.Write(0x10c10,send_pair,sizeof(send_pair));
+        assert(s.Buffer(send_only,kSoundBufferMixBins,{send_only,0x10c00})==0);
+        assert(s.Buffer(send_only,kSoundBufferPlay,{send_only,0,0,2})==0);
+        auto heard=s.Render(1);assert(heard[0]==1000&&heard[1]==1000);
+        assert(s.Buffer(send_only,kSoundBufferStop,{send_only})==0);
+        assert(s.Buffer(send_only,kSoundBufferRelease,{send_only})==0);
+    }
     // Real I3DL2 impulse response; both direct and deferred listener updates.
     const uint32_t env[]={uint32_t(-1000),uint32_t(-100),bits(0),bits(1.49f),bits(0.83f),
         uint32_t(-2602),bits(0.007f),200,bits(0.011f),bits(100),bits(100),bits(5000)};

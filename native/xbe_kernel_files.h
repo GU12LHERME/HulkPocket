@@ -89,7 +89,7 @@ class XbeDiscFiles {
     // between reopening a save and closing it unwritten). The report keeps
     // the newest of these in their own section.
     unsigned save_lines_=0;
-    static constexpr unsigned kSaveLineBudget=6000;
+    static constexpr unsigned kSaveLineBudget=200000; // the report keeps the newest 1500
     void SaveLine(const std::string& text){
         if(save_lines_>=kSaveLineBudget)return;
         if(++save_lines_==kSaveLineBudget){std::fprintf(stderr,"XBOX SAVE TRACE budget reached\n");return;}
