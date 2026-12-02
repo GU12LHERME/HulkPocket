@@ -39,6 +39,12 @@ public final class PreviewLauncherActivity extends Activity {
         CheckBox vulkan=new CheckBox(this);vulkan.setText("Vulkan (experimental)");vulkan.setEnabled(BuildConfig.VULKAN_PREVIEW);panel.addView(vulkan);
         CheckBox collect=new CheckBox(this);collect.setText("Coletar erros (não para; a imagem pode sair errada)");
         collect.setEnabled(BuildConfig.VULKAN_PREVIEW);panel.addView(collect);
+        // Display options, kept between runs. The title supports 16:9 natively
+        // (console widescreen flag); 60 fps lifts its 30 fps gameplay pacing.
+        CheckBox widescreen=new CheckBox(this);widescreen.setText("Widescreen 16:9");
+        widescreen.setChecked(getPreferences(0).getBoolean("widescreen",false));panel.addView(widescreen);
+        CheckBox fps60=new CheckBox(this);fps60.setText("60 FPS (experimental; a jogabilidade pode mudar)");
+        fps60.setChecked(getPreferences(0).getBoolean("fps60",false));panel.addView(fps60);
         playButton=new Button(this);playButton.setText("Jogar");panel.addView(playButton);
         Button report=new Button(this);report.setText("Exportar último relatório");panel.addView(report);
         // RP6 9a978af: a save left by a crash during saving made the title's
@@ -66,7 +72,9 @@ public final class PreviewLauncherActivity extends Activity {
         playButton.setOnClickListener(v->{
             Intent i=new Intent(this,GameActivity.class);i.putExtra("disc",disc().getAbsolutePath());i.putExtra("module",module().getAbsolutePath());
             i.putExtra("fvf",getPreferences(0).getString("moduleFvf",""));i.putExtra("vulkan",vulkan.isChecked());
-            i.putExtra("collect",collect.isChecked()&&vulkan.isChecked());startActivity(i);
+            i.putExtra("collect",collect.isChecked()&&vulkan.isChecked());
+            getPreferences(0).edit().putBoolean("widescreen",widescreen.isChecked()).putBoolean("fps60",fps60.isChecked()).apply();
+            i.putExtra("widescreen",widescreen.isChecked());i.putExtra("fps60",fps60.isChecked());startActivity(i);
         });
         update();
         automate(getIntent());

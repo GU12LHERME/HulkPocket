@@ -14,6 +14,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     private static native void nativeStop();
     private static native void nativeConfigure(String inputScript,int frameLimit);
     private static native void nativeCollect(boolean on);
+    private static native void nativeDisplay(boolean widescreen,boolean fps60);
     private static native int nativeRun(String disc,String module,String partition,String log,String fvf,boolean vulkan);
     private boolean started=false,finished=false;
     private int device=-1,keys=0,hat=0,lx=0,ly=0,rx=0,ry=0;
@@ -34,7 +35,9 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         root.addView(view,new FrameLayout.LayoutParams(1,1,Gravity.CENTER));
         root.addOnLayoutChangeListener((v,l,t,r,bottom,ol,ot,or,ob)->{
             int w=r-l,h=bottom-t;if(w<=0||h<=0)return;
-            int sw=Math.min(w,h*4/3),sh=sw*3/4;
+            // 4:3, or 16:9 when the title runs its widescreen mode (anamorphic 640x480).
+            final boolean wide=getIntent().getBooleanExtra("widescreen",false);
+            int sw=wide?Math.min(w,h*16/9):Math.min(w,h*4/3),sh=wide?sw*9/16:sw*3/4;
             FrameLayout.LayoutParams lp=(FrameLayout.LayoutParams)view.getLayoutParams();
             if(lp.width!=sw||lp.height!=sh){lp.width=sw;lp.height=sh;view.setLayoutParams(lp);}
         });
@@ -52,6 +55,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         nativeConfigure(getIntent().getStringExtra("input_script"),getIntent().getIntExtra("frame_limit",0));
         // Collect mode: skip unsupported draws/methods and list every reason (diagnostic only).
         nativeCollect(getIntent().getBooleanExtra("collect",false));
+        nativeDisplay(getIntent().getBooleanExtra("widescreen",false),getIntent().getBooleanExtra("fps60",false));
         new Thread(()->{
             int code=nativeRun(disc,module,partition.getAbsolutePath(),new File(getFilesDir(),"preview-report.txt").getAbsolutePath(),getIntent().getStringExtra("fvf"),getIntent().getBooleanExtra("vulkan",false));
             publishRun(code);

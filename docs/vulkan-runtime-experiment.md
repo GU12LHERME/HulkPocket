@@ -700,3 +700,21 @@ Two sessions. The module was built on the PC (`pc_module.py`, 74 s) for the firs
 - **Where draw time goes now.** The core `Draw()` (`t_coredraw_ms`) costs 10.6 ms per frame and the pre-draw phases 6.8 ms, which leaves about 18 ms per frame outside both.
   - **New timer.** `replay_ms` times the bridge replay of each live draw (`ReplayCapturedShaderDiagnostic`, including the core draw), so `replay_ms - t_coredraw_ms` is the bridge-side validation and translation.
   - **Known per-draw cost there.** A full 46.8 KB state copy (`auto replay=state_`, then filtered) is made per draw; reducing it is the next candidate once measured.
+
+## RP6 report daf653d: bridge cost measured; widescreen and 60 fps options
+
+- **Bridge cost.** In heavy windows (≥450 draws, 17.7 fps) `replay_ms` is 26.2 ms per frame and `t_coredraw_ms` 10.1, so the bridge's own validation and translation cost **16.2 ms per frame (about 33 µs per draw)**. The pre-draw phases total 6.4 ms. The per-draw 46.8 KB `replay` state copy inside it is the next target.
+- **User request: widescreen, resolution scaling up to Full HD, and 60 fps.** Facts are from Thunderclap's notes (docs/subsystems.md, docs/wine-widescreen-60fps.md), checked against this XBE's recompiled code.
+  - **Widescreen (implemented).**
+    - The title's `XGetVideoFlags` (0x00356667) returns `(setting 8 >> 16) & 0x5F` and clears the HD bits unless the AV pack is HDTV.
+    - `d3dDisplay::IsModeAllowed` (0x0031ADF0) accepts the 16:9 640x480 modes when bit 0 (WIDESCREEN) is set. GetAspectRatio then returns 16/9, and the cameras widen horizontally (Hor+); the HUD corner frame stays 4:3.
+    - The launcher's "Widescreen 16:9" option makes setting 8 `0x00090000` (480p + widescreen) instead of `0x00080000`, and the game view is laid out at 16:9. The back buffer stays 640x480 (anamorphic), so the renderer path is unchanged.
+  - **60 fps (implemented, experimental).**
+    - `d3dDisplay::SwapBuffers` (0x0031B190) reads the byte at 0x005554A0: set, it waits one vblank per frame; clear (gameplay), it waits until two vblanks have passed (30 fps). Menus and movies already run at 60.
+    - The time step is variable, measured and clamped at 66.7 ms. Thunderclap's 60 fps replay matched game time within 0.2%, but a few gameplay actions use 1/30 constants.
+    - The launcher's "60 FPS" option sets the byte at every swap, and only when the instruction at 0x0031B198 is exactly `mov cl,[0x005554A0]` (`8A 0D A0 54 55 00`). `HULK FPS60` reports applied, not resident, or code mismatch.
+    - Reaching 60 still needs the renderer to finish a frame in 16.7 ms. Light scenes do about 28.6 fps with 7.9 ms of vblank wait, and heavy scenes about 18 fps.
+  - **Resolution scaling (not implemented).**
+    - The title's highest mode is 1280x720, and it forces a 16-bit back buffer above 720 pixels wide. 1080i is never chosen, because the title requests 1280x720.
+    - Full HD needs the renderer to draw internally above the guest surface size. The game reads its targets back (copies, effects), and every frame is mirrored through CPU readbacks, so higher internal resolution needs scaled targets with guest-sized copies, which is its own milestone after the bridge cost is down.
+- **Tests.** `test_xbe_kernel_session` checks setting 8 with and without widescreen, and the 60 fps guard: not resident, code mismatch, applied, and mismatch after a change.

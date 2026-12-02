@@ -192,6 +192,14 @@ int entry(X86Context* c,uint8_t* base,uint32_t addr,XbeKernelSession::Callback c
     call(*c,base,cb,24,{0x104,0x10e20,0x10e24,4,0x10e28});
     assert(c->eax==0 && memory->Read32(0x10e20)==4 && memory->Read32(0x10e24)==1 && memory->Read32(0x10e28)==4);
     call(*c,base,cb,24,{7,0,0,0,0x10e28});assert(c->eax==0xc0000023u);
+    // Video flags (setting 8): 480p, plus WIDESCREEN when the launcher's
+    // 16:9 option is on; XGetVideoFlags reads (v >> 16) & 0x5F.
+    unsetenv("HULK_WIDESCREEN");
+    call(*c,base,cb,24,{8,0x10e20,0x10e24,4,0x10e28});assert(c->eax==0&&memory->Read32(0x10e24)==0x00080000u);
+    setenv("HULK_WIDESCREEN","1",1);
+    call(*c,base,cb,24,{8,0x10e20,0x10e24,4,0x10e28});
+    assert(c->eax==0&&memory->Read32(0x10e24)==0x00090000u&&((memory->Read32(0x10e24)>>16)&0x5F)==0x9);
+    unsetenv("HULK_WIDESCREEN");
     call(*c,base,cb,301,{0xc0000034u});assert(c->eax==2);
     // The file layer's statuses map to their Win32 errors; the end of a
     // directory listing must read as ERROR_NO_MORE_FILES (18) for the
@@ -834,7 +842,24 @@ int entry(X86Context* c,uint8_t* base,uint32_t addr,XbeKernelSession::Callback c
     return 0;
 }
 }
+// 60 fps option: the pacing byte is set only when the instruction that
+// reads it is exactly mov cl,[0x005554A0] at 0x0031B198.
+static void TestFramePace(){
+    using namespace hulkpocket;
+    XboxGuestAddressSpace mem;
+    auto flag=[&]{uint8_t v=0xff;mem.Read(kFramePaceFlag,&v,1);return v;};
+    auto set_flag=[&](uint8_t v){mem.Write(kFramePaceFlag,&v,1);};
+    assert(ForceSixtyFps(mem)==FramePaceResult::NotResident);
+    mem.Commit(0x0031B000,0x1000);mem.Commit(0x00555000,0x1000);
+    assert(ForceSixtyFps(mem)==FramePaceResult::CodeMismatch&&flag()==0);
+    mem.Write(kFramePaceRead,kFramePaceReadBytes.data(),kFramePaceReadBytes.size());
+    assert(ForceSixtyFps(mem)==FramePaceResult::Applied&&flag()==1);
+    const uint8_t other=0x8B;mem.Write(kFramePaceRead,&other,1);set_flag(0);
+    assert(ForceSixtyFps(mem)==FramePaceResult::CodeMismatch&&flag()==0);
+    std::puts("Title display options (widescreen flag, 60 fps pacing guard) passed");
+}
 int main() {
+    TestFramePace();
     XboxGuestAddressSpace mem;
     InitializeXboxKernelPhysicalRegion(mem);
     {

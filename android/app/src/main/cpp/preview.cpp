@@ -106,7 +106,7 @@ public:
                         }
                         if(line.starts_with("HULK RENDERER ")||line.starts_with("HULK OBSERVERS ")||line.starts_with("HULK AUTOMATION ")||line.starts_with("HULK VBLANK ")||line.starts_with("D3D TEXTURE DECODE ")||line.starts_with("Guest stopped:")||
                            line.starts_with("D3D VULKAN DRAW FAILURE")||line.starts_with("D3D LIVE PUSH FAILURE")||
-                           line.starts_with("D3D DECLARATION ")||line.starts_with("D3D TWO-SIDED PROGRAM ")||line.starts_with("D3D COPYRECTS ")||line.starts_with("D3D PIXEL SHADER ")||line.starts_with("D3D SAMPLER ")||line.starts_with("D3D FIXED STAGE ")||
+                           line.starts_with("D3D DECLARATION ")||line.starts_with("D3D TWO-SIDED PROGRAM ")||line.starts_with("D3D COPYRECTS ")||line.starts_with("D3D PIXEL SHADER ")||line.starts_with("D3D SAMPLER ")||line.starts_with("D3D FIXED STAGE ")||line.starts_with("HULK DISPLAY ")||line.starts_with("HULK FPS60 ")||
                            line.starts_with("HULK AAUDIO SUMMARY")||line.starts_with("HULK AUDIO SUMMARY")||
                            (line.starts_with("D3D LIGHT ")&&(!line.starts_with("D3D LIGHT OBSERVE")||line.ends_with("accepted=0")))||
                            line.starts_with("HULK CRT MATH ")||
@@ -157,6 +157,12 @@ static bool collect_failures=false;
 extern "C" JNIEXPORT void JNICALL Java_com_hulkpocket_diagnostic_GameActivity_nativeCollect(JNIEnv*,jclass,jboolean on){
     collect_failures=on;
 }
+// Display options (launcher checkboxes): the title's native 16:9 mode and
+// 60 fps gameplay pacing (hulk_title_display.h).
+static bool display_widescreen=false,display_fps60=false;
+extern "C" JNIEXPORT void JNICALL Java_com_hulkpocket_diagnostic_GameActivity_nativeDisplay(JNIEnv*,jclass,jboolean widescreen,jboolean fps60){
+    display_widescreen=widescreen;display_fps60=fps60;
+}
 extern "C" JNIEXPORT void JNICALL Java_com_hulkpocket_diagnostic_GameActivity_nativeConfigure(JNIEnv* e,jclass,jstring script,jint frames){
     automation_script=script?Str(e,script):std::string();
     automation_frames=frames>0&&frames<=10800?frames:0;
@@ -182,6 +188,9 @@ extern "C" JNIEXPORT jint JNICALL Java_com_hulkpocket_diagnostic_GameActivity_na
         setenv("HULK_FRAME_LIMIT","10800",1);setenv("HULK_WATCHDOG_SECONDS","600",1);setenv("HULK_DRAW_LIMIT",vulkan?"8192":"128",1);
         setenv("HULK_COMPACT_AUDIO_TRACE","1",1);setenv("HULK_COMPACT_REPORT","1",1);setenv("HULK_AUDIO_OUTPUT","1",1);
         unsetenv("HULK_INPUT_SCRIPT");unsetenv("HULK_AUDIO_PCM");unsetenv("HULK_REPLAY_BITMAP");
+        if(display_widescreen)setenv("HULK_WIDESCREEN","1",1);else unsetenv("HULK_WIDESCREEN");
+        if(display_fps60)setenv("HULK_FPS60","1",1);else unsetenv("HULK_FPS60");
+        std::fprintf(stderr,"HULK DISPLAY widescreen=%u fps60=%u\n",unsigned(display_widescreen),unsigned(display_fps60));
         if(!automation_script.empty())setenv("HULK_INPUT_SCRIPT",automation_script.c_str(),1);
         if(automation_frames)setenv("HULK_FRAME_LIMIT",std::to_string(automation_frames).c_str(),1);
         hulkpocket::collect_log.Enable(collect_failures&&vulkan);

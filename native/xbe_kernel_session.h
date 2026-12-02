@@ -17,6 +17,7 @@
 #include "hulk_preview_host.h"
 #include "hulk_frame_present.h"
 #include "hulk_collect.h"
+#include "hulk_title_display.h"
 #include "xbe_resident_sections.h"
 #ifdef HULK_ENABLE_GLES_DEVICE_PROBE
 #include "xbe_d3d8_create_probe.h"
@@ -70,6 +71,7 @@ private:
     std::map<uint32_t,ThreadSettings> thread_settings_;
     std::map<uint32_t,uint32_t> object_references_;
     uint32_t gamepad_type_=0,memory_unit_type_=0;
+    bool fps60_reported_=false;FramePaceResult fps60_last_=FramePaceResult::Applied;
     struct InputHandle {uint32_t port=0,packet=0;HulkPadScript::State last{};bool polled=false;};
     std::map<uint32_t,InputHandle> input_handles_;
     HulkPadScript pad_script_;
@@ -1720,6 +1722,15 @@ private:
             }
             case kGraphicsSwap: {
                 Check(cpu,1);
+                if(DisplayOptionOn("HULK_FPS60")){
+                    // Re-set every frame: the title clears it when gameplay starts.
+                    const auto result=ForceSixtyFps(mem_);
+                    if(!fps60_reported_||result!=fps60_last_){
+                        fps60_reported_=true;fps60_last_=result;
+                        std::fprintf(stderr,"HULK FPS60 %s\n",result==FramePaceResult::Applied?"applied (gameplay paced at one vblank per frame)":
+                            result==FramePaceResult::NotResident?"unavailable: pacing flag or code not resident":"unavailable: SwapBuffers code differs (other build)");
+                    }
+                }
                 std::fprintf(stderr,"D3D ORIGINAL SWAP caller=%08X flags=%08X\n",mem_.Read32(cpu.esp),Arg(cpu,0));
 #ifdef HULK_ENABLE_GLES_DEVICE_PROBE
                 if(default_trace_||!live_d3d_||live_d3d_->owner!=cpu.thread_handle)
@@ -1893,7 +1904,7 @@ private:
                 Check(cpu,5);uint32_t v=0;
                 switch(Arg(cpu,0)) {
                     case 7: v=1;break; // English
-                    case 8: v=0x00080000;break; // 480p, 4:3
+                    case 8: v=TitleVideoFlagsSetting(DisplayOptionOn("HULK_WIDESCREEN"));break; // 480p, 4:3 or 16:9
                     case 9: v=0;break; // stereo
                     case 0x12: v=1;break; // DVD region
                     case 0x103: v=0x00400100;break; // NTSC-M
