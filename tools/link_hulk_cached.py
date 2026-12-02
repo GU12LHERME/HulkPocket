@@ -13,6 +13,7 @@ from discover_hulk_viewport_writer import generate_writer
 from discover_hulk_block_on_time import generate_block_on_time
 from discover_hulk_startup_text import generate_startup_text
 from discover_hulk_fibers import generate_fibers
+from discover_hulk_lua import generate_lua
 from supplemental_d3d_symbols import generate as generate_d3d_symbols
 
 def main():
@@ -54,9 +55,13 @@ def main():
         print(f"Verified local startup text observer: {startup_text}",flush=True)
         fibers=generate_fibers(prepared,work/"hulk_verified_fibers.h")
         print(f"Verified local XDK fiber replacement: {fibers}",flush=True)
+        lua_protect=generate_lua(prepared,work/"hulk_verified_lua.h")
+        print(f"Verified Lua protected-call replacement: {lua_protect}",flush=True)
         d3d_symbols=generate_d3d_symbols(prepared,work/"hulk_verified_d3d_symbols.h")
         print("Verified supplemental D3D symbols: "+(", ".join(d3d_symbols) or "none"),flush=True)
         native_names=["portable_xbe_dispatch","xbe_diagnostic_runtime","xbe_first_entry_probe","xbe_d3d8_entry_guard"]
+        if lua_protect:
+            native_names+=["hulk_lua_protect_hooks"]
         if fibers:
             native_names+=["hulk_live_fiber_hooks","xbox_fiber_scheduler","native_fiber"]
             obj=work/"aarch64_context.o"
@@ -94,6 +99,11 @@ def main():
                     if not any(len(fields:=line.split())>=3 and fields[-2:]==["T",name] for line in symbols.splitlines()):
                         raise RuntimeError("Verified fiber override not linked: "+name)
                     print("Verified guest fiber override:",name,flush=True)
+            if lua_protect:
+                for name in ("sub_002152F0","sub_002152B0"):
+                    if not any(len(fields:=line.split())>=3 and fields[-2:]==["T",name] for line in symbols.splitlines()):
+                        raise RuntimeError("Verified Lua protected-call override not linked: "+name)
+                    print("Verified Lua protected-call override:",name,flush=True)
             # Verify strong override, not just a symbol name that could be weak.
             import re
             header_text = (prepared / "image_symbols.h").read_text() + (work / "hulk_verified_d3d_symbols.h").read_text()

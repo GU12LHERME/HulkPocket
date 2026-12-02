@@ -736,3 +736,26 @@ Two sessions. The module was built on the PC (`pc_module.py`, 74 s) for the firs
 - **Change.** Draws now verify a mirrored backing at most once per frame (`VerifyDepthMirrorOnce`). Every present verifies all mirrors (`VerifyAllDepthMirrors`), and every readback verifies its slot as before.
   - A CPU depth write still stops the session, at the end of that frame instead of at the next draw. It has never fired in a device report.
   - `test_offscreen` adds the case: after a depth readback, a CPU write to depth is rejected at the present. The existing case, rejection at the next readback, is unchanged.
+
+## RP6 report 4ecdcf0: crash in the title's Lua error throw (setjmp/longjmp)
+
+- **The stop.** A native SIGSEGV on the main guest thread (0x100) at guest address 0x11, with the last kernel call DirectSound GetCurrentPosition. The tombstone shows the same chain at 15:05 the same day, on a build without the 60 fps option, so that option is not the cause. Backtrace, innermost first:
+  - `0x002152B0` luaD_throw;
+  - `0x002149B0` / `0x00214A90`;
+  - `0x00219EF0` luaH_set and `0x00217980` luaV_settable;
+  - `0x00218350`, then `0x00215A60` / `0x00215318`, the protected-call continuation;
+  - `0x00215D10`, then `0x001D29B0` (a Lua call);
+  - `0x00231F20`, the fight action runner;
+  - the game loop: `0x00087630` Tick, `0x00087940` MainLoop, `0x0008EE30` main.
+
+  Names are from Thunderclap's notes, facts only.
+- **Cause.** A Lua script error under protection. `luaD_throw` stores the status in `L->errorJmp` (+0x50, status at +0x44) and calls `longjmp` (0x003471D4) back to `_setjmp3` (0x00347250) in luaD_rawrunprotected (0x002152F0). A static recompilation cannot jump back into the middle of another recompiled function, so the longjmp returned and luaD_throw read `[1+0x10]`, which is guest 0x11. On the console the error is caught and the script continues. The only other longjmp user is the PNG error handler (0x002E694A), which is left as is.
+- **Fix.**
+  - **Protected call.** `hulk_lua_protect.h` and `hulk_lua_protect_hooks.cpp` replace luaD_rawrunprotected with a host version. It builds the guest's lua_longjmp record at the original stack position (frame 0x48 below the saved EBP), calls `f(L, ud)`, and catches a C++ exception thrown by the replaced luaD_throw. Like a real longjmp, the catch restores ESP, EBP, EBX, ESI, EDI and the SEH head (fs:[0]).
+  - **Nesting and the unprotected case.** An error for an outer record propagates to that frame. Without a protected call, luaD_throw keeps the original panic/exit path.
+  - **Logging.** Caught errors print `HULK LUA ERROR caught by protected call status=N count=M`, sampled.
+- **Enabling and tests.**
+  - `tools/discover_hulk_lua.py` enables the replacement only if the three original bodies (0x002152F0, its continuation 0x00215318, and 0x002152B0) have the expected instruction sequences. `--self-test` covers missing, matching and differing bodies, and this recompilation matches.
+  - `link_hulk_cached.py` builds the override when enabled and checks that both strong symbols are linked.
+  - `test_hulk_lua_protect` covers a normal return, an error with register, SEH and stack restoration, nested protected calls, and the unprotected throw. Both tests run in xbe-startup-layout.
+- **Performance (8 heavy windows before the crash).** 14.5 fps (14.1 before); light scenes 37.9 fps. The backend spends about 11 ms per frame outside the main core draw. The likely place is the effect targets: about 1.8 entries per frame, each with a main-frame readback, drawn on auxiliary cores that `t_coredraw_ms` does not count. `t_auxdraw_ms` and `t_auxsubmit_ms` now report them.
