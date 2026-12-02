@@ -952,21 +952,29 @@ public:
     }
     static void ValidateFixedStages(const gpu::State& s){
         using namespace gpu;
-        auto check_op=[](uint32_t op,uint32_t a0,uint32_t a1,uint32_t a2,bool bound,bool alpha){
+        // The resource reasons name stage, channel, op and argument so one
+        // collect run pins the state down (RP6 acaf843: 116 skipped draws).
+        unsigned stage=0;
+        auto lacks=[&](const char* what,bool alpha,uint32_t op,uint32_t v){
+            throw std::logic_error(std::string("Fixed texture ")+what+" lacks resource stage="+std::to_string(stage)+
+                (alpha?" alpha":" color")+" op="+std::to_string(op)+" arg="+std::to_string(v));
+        };
+        auto check_op=[&](uint32_t op,uint32_t a0,uint32_t a1,uint32_t a2,bool bound,bool alpha){
             if(op<=1)return;
             // Shared HLSL handles these operations without silent fallbacks.
             if(op>24||op==17||(alpha&&op>=18&&op<=22))
                 throw std::logic_error("Unsupported fixed texture operation");
             auto arg=[&](uint32_t v){
                 if((v&~0x3fu)||(v&15)>5)throw std::logic_error("Invalid fixed texture argument");
-                if((v&15)==2&&!bound)throw std::logic_error("Fixed texture argument lacks resource");
+                if((v&15)==2&&!bound)lacks("argument",alpha,op,v);
             };
             if(op!=3)arg(a1);
             if(op!=2)arg(a2);
             if(op==23||op==24)arg(a0);
-            if((op==14||op==16)&&!bound)throw std::logic_error("Fixed texture operation lacks resource");
+            if((op==14||op==16)&&!bound)lacks("operation",alpha,op,op);
         };
         for(unsigned i=0;i<4;++i){
+            stage=i;
             const auto& t=s.tss[i];const bool bound=s.textures[i]!=0;
             const auto color=t[kTssColorOp],alpha=t[kTssAlphaOp];
             // D3DTOP_DISABLE terminates the fixed-function cascade.
