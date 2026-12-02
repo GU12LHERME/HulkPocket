@@ -677,3 +677,15 @@ Two sessions. The module was built on the PC (`pc_module.py`, 74 s) for the firs
 - **Memory.** The PERF line now reports `rss_mb` (process resident set, `/proc/self/statm`) and the main Vulkan core's live `vk_buffer_mb` and `vk_image_mb`. The process reached 1.4 GB PSS and Android killed it in the background.
   - **Suspect.** Each of the 63 extra batch slots keeps vertex and index buffers grown to its largest draw (up to 2 MiB each) and never shrinks them.
 - **One safe win.** The per-draw snapshot used only for detailed captures and the declaration-failure dump is now taken only on those paths. This is part of the 685086f copy reduction, which was reverted while the boot crash was blamed on it; the crash was later traced to XboxSignatureKey. The second per-draw snapshot (`synced`) stays, because it is used after the draw runs.
+
+## RP6 report 79fa55d: where draw time and memory go; larger batches
+
+- **Background.** The user confirmed the game keeps running in the background, audio included; Android did not kill it.
+- **Memory.** RSS climbs from about 250 MB to 1.4 GB over the session. The main Vulkan core holds up to 528 MB of images, mostly the texture cache (decoded RGBA, capped at 512 MiB, plus a host copy of each texture's guest bytes for exact matching), but only 7 MB of buffers. The batch slot buffers are not the problem.
+  - **Next lever.** If Android starts killing the app, the cap is the knob to lower; each reduction trades for re-decode time, which is 1.2–2 ms per frame today.
+- **Draw time (slowest windows, about 13–14 fps, about 510 draws per frame).**
+  - **Before the core draw, about 10 ms per frame:** `tables_ms` 2.9, `push_ms` 2.6, `decl_ms` 3.4, `snap_ms` 0.6 (the remaining copy) and `targets_ms` 0.6.
+  - **Inside the core:** submits about 10 ms, plus about 8 ms across pipelines, texture checks, readbacks, decodes and shaders.
+  - **Untimed:** about 17 ms. `t_coredraw_ms` (the whole core `Draw()` call) now measures it, to separate core recording from bridge-side work.
+  - **Guest code:** 23–30 ms per frame.
+- **Batches.** `BatchLimit` goes from 64 to 256. About 13 submits per frame cost about 10 ms, roughly 0.77 ms each, mostly fixed submit and wait latency, and 7 of them were forced by a full batch. The previous increase (16 to 64, d70d99d) halved submits. The extra cost is about 1.8 MB of uniform buffers and 192 more descriptor sets; slot vertex and index buffers still grow lazily.

@@ -73,7 +73,12 @@ struct VulkanCore{
     // ~490 draws/frame waited ~30 times per frame (draw 52.8 ms, 12.9 fps).
     // Per-slot storage (extra vertex/index buffers, grown on demand up to
     // ExtraSlotLimit) and descriptor sets scale with it.
-    static constexpr unsigned BatchLimit=64;
+    // Draws per synchronous submission. RP6 e72ceb9..79fa55d: ~13 submits
+    // per frame cost ~10 ms (about 0.77 ms each, mostly fixed submit/wait
+    // latency), 7 of them forced by a full 64-draw batch. Slot resources
+    // scale with this (uniform/constant buffers, descriptor sets; extra
+    // vertex/index buffers grow lazily).
+    static constexpr unsigned BatchLimit=256;
     static constexpr VkDeviceSize ExtraSlotLimit=2*1024*1024;
     Buffer verts,indices,uniform,vertex_constants,readback,staging,depth_readback,stencil_readback;
     std::array<Buffer,BatchLimit-1> extra_verts{},extra_indices{};
@@ -138,6 +143,7 @@ struct VulkanCore{
     std::array<VkDescriptorSet,BatchLimit> slot_sets{};
     // Cumulative host time per draw sub-phase (microseconds) for PERF lines.
     uint64_t us_submit=0,us_decode=0,us_shader=0,us_pipeline=0;
+    uint64_t us_draw=0; // whole Draw() call, including the sub-phases above
     unsigned slow_decode_logs=0;
     struct ScopedUs {
         uint64_t& sink;std::chrono::steady_clock::time_point begin=std::chrono::steady_clock::now();
@@ -1017,6 +1023,7 @@ struct VulkanCore{
         std::memcpy(readback.data,staging.data,size_t(W)*H*4);readback_valid=true;
     }
     void Draw(const std::filesystem::path& root,bool packed,bool textured,bool blend,bool multi=false,const gpu::State* state=nullptr,bool second=false,const gpu::Assembled* guest=nullptr,bool dynamic=false,bool preserve=false,bool guest_viewport=false){
+        ScopedUs draw_timing{us_draw};
         if(preserve&&!frame_valid)throw std::logic_error("Cannot preserve an uninitialized framebuffer");
         hulkpocket::vkexp::VertexPlan plan;
         if(guest){
