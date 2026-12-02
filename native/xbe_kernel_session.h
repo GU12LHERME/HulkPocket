@@ -184,14 +184,18 @@ private:
                 long rss_pages=0;
                 if(FILE* f=std::fopen("/proc/self/statm","r")){long size=0;if(std::fscanf(f,"%ld %ld",&size,&rss_pages)!=2)rss_pages=0;std::fclose(f);}
                 const double rss_mb=double(rss_pages)*double(sysconf(_SC_PAGESIZE))/1048576.0;
+                // Cumulative bridge replay sub-phases (validate, copy, prep, backend).
+                const auto replay_perf=bridge.ReplayPerf();
                 std::fprintf(stderr,"D3D PERF frames=%u elapsed_ms=%.3f fps=%.2f frame_ms=%.3f readback_ms=%.3f window_ms=%.3f post_ms=%.3f"
                     " draw_ms=%.3f draws=%.1f geom_ms=%.3f gpu_wait_ms=%.3f vblank_sleep_ms=%.3f guest_ms=%.3f copies=%u"
-                    " tables_ms=%.3f push_ms=%.3f targets_ms=%.3f decl_ms=%.3f snap_ms=%.3f replay_ms=%.3f rss_mb=%.0f%s\n",
+                    " tables_ms=%.3f push_ms=%.3f targets_ms=%.3f decl_ms=%.3f snap_ms=%.3f replay_ms=%.3f rss_mb=%.0f"
+                    " t_rv_ms=%.1f t_rc_ms=%.1f t_rp_ms=%.1f t_rb_ms=%.1f%s\n",
                     perf_frames,elapsed/1000.0,elapsed?n*1000000.0/elapsed:0.0,elapsed/1000.0/n,
                     perf_readback_us/1000.0/n,perf_window_us/1000.0/n,perf_diag_us/1000.0/n,
                     perf_draw_us/1000.0/n,perf_draws/n,perf_geom_us/1000.0/n,perf_wait_us/1000.0/n,perf_vblank_us/1000.0/n,
                     elapsed>hooks?(elapsed-hooks)/1000.0/n:0.0,copy_calls,
                     perf_tables_us/1000.0/n,perf_push_us/1000.0/n,perf_targets_us/1000.0/n,perf_decl_us/1000.0/n,perf_snap_us/1000.0/n,perf_replay_us/1000.0/n,rss_mb,
+                    replay_perf[0]/1000.0,replay_perf[1]/1000.0,replay_perf[2]/1000.0,replay_perf[3]/1000.0,
                     PreviewPerfCounters(backend).c_str());
                 perf_start=end;perf_frames=0;perf_readback_us=perf_window_us=perf_diag_us=0;
                 perf_draw_us=perf_wait_us=perf_vblank_us=perf_geom_us=0;perf_draws=0;

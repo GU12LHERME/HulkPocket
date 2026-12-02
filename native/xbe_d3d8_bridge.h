@@ -18,6 +18,8 @@
 #include <initializer_list>
 #include <mutex>
 #include <set>
+#include <chrono>
+#include <array>
 #include <span>
 #include <stdexcept>
 #include <string_view>
@@ -44,6 +46,12 @@ class XbeD3d8Bridge {
     gpu::State state_{};
     Nv2aConstantCursor push_constants_{};
     std::mutex lock_;
+    // Cumulative microseconds inside ReplayCapturedShaderDiagnostic, for the
+    // PERF line: validation, the draw-local state copy, preparation (texture
+    // coordinate checks, render-state and combiner forwarding) and the
+    // backend draw (texture lookups plus the core draw). RP6 daf653d: about
+    // 16 ms per frame of bridge time outside the core draw in heavy scenes.
+    uint64_t us_replay_validate_=0,us_replay_copy_=0,us_replay_prep_=0,us_replay_backend_=0;
     bool initialized_=false;
     bool material_captured_=false;
     std::set<std::vector<uint32_t>> two_sided_front_programs_;
@@ -1002,6 +1010,12 @@ public:
     // serialized live draw immediately after VerifyGuestGeometry.
     void ReplayCapturedShaderDiagnostic(uint32_t prim,uint32_t start,uint32_t count,uint32_t indices=0,bool allow_fixed=false,const gpu::Assembled* prepared=nullptr){
         std::lock_guard guard(lock_);gpu::ScopedGuestMemory scope(mem_);
+        using ReplayClock=std::chrono::steady_clock;
+        auto replay_mark=ReplayClock::now();
+        auto replay_lap=[&](uint64_t& sink){
+            const auto now=ReplayClock::now();
+            sink+=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(now-replay_mark).count());replay_mark=now;
+        };
         const bool program=state_.vs&&!state_.vs->program.empty();
         const auto fvf=state_.vs_handle;
         const auto base_fvf=fvf&0xffffu;
@@ -1058,7 +1072,9 @@ public:
         // drop stages past D3DTOP_DISABLE in both cases.
         const bool fixed_pixel=allow_fixed&&!state_.ps;
         if(fixed_pixel)ValidateFixedStages(state_);
+        replay_lap(us_replay_validate_);
         auto replay=state_;replay.rs.fill(0);replay.simple.fill(0);
+        replay_lap(us_replay_copy_);
         if(fixed_pixel){
             // Normalize only the draw-local copy. Do not erase latent
             // guest stage state, which can become active on a later draw.
@@ -1166,8 +1182,10 @@ public:
                     gpu::kMStencilMask,gpu::kMStencilZFail,gpu::kMStencilPass,
                     gpu::kMSolidOffsetEnable,gpu::kMSlopeScale,gpu::kMDepthOffset,gpu::kMCountEnable})
             replay.simple[m/4]=state_.simple[m/4];
-        for(uint32_t m=0;m<0x2000;m+=4)if(IsCombinerMethod(m))replay.simple[m/4]=state_.simple[m/4];
+        for(auto m:CombinerMethods())replay.simple[m/4]=state_.simple[m/4];
         auto* ip=indices?gpu::CheckedGuestRange(indices,uint64_t(count)*2):nullptr;
+        replay_lap(us_replay_prep_);
+        struct BackendLap{decltype(replay_lap)& lap;uint64_t& sink;~BackendLap(){lap(sink);}} backend_lap{replay_lap,us_replay_backend_};
         if(current_inputs){
             gpu::Assembled local;
             const auto* source=prepared;
@@ -1305,5 +1323,9 @@ public:
         backend_.Present(Surface(surface));return ++presents_;
     }
     gpu::State Snapshot(){std::lock_guard guard(lock_);return state_;}
+    std::array<uint64_t,4> ReplayPerf(){
+        std::lock_guard guard(lock_);
+        return {us_replay_validate_,us_replay_copy_,us_replay_prep_,us_replay_backend_};
+    }
 };
 }

@@ -25,6 +25,12 @@ public:
 };
 int main(){
     {
+        // The precomputed combiner list is exactly the full method scan.
+        std::vector<uint32_t> scan;
+        for(uint32_t m=0;m<0x2000;m+=4)if(hulkpocket::IsCombinerMethod(m))scan.push_back(m);
+        assert(hulkpocket::CombinerMethods()==scan&&scan.size()==57);
+    }
+    {
         XboxGuestAddressSpace guest;guest.Commit(0x20000,0x10000);
         const uint32_t packets[]={0x400|(2u<<18),7,8,0x40000420|(2u<<18),9,10};
         guest.Write(0x24000,packets,sizeof(packets));

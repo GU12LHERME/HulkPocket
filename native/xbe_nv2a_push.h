@@ -114,6 +114,18 @@ inline bool IsCombinerMethod(uint32_t m){
            m==kMPsFinalConstant0||m==kMPsFinalConstant1||m==kMPsCombinerCount||
            m==0x1e70||m==kMPsDotMapping||m==kMPsInputTexture;
 }
+// The combiner methods in ascending order (computed once). Replays copy
+// these registers per draw; scanning all 2048 method slots through
+// IsCombinerMethod cost ~30k comparisons per draw (RP6 daf653d: the bridge
+// spent ~16 ms per frame in heavy scenes).
+inline const std::vector<uint32_t>& CombinerMethods(){
+    static const std::vector<uint32_t> list=[]{
+        std::vector<uint32_t> v;
+        for(uint32_t m=0;m<0x2000;m+=4)if(IsCombinerMethod(m))v.push_back(m);
+        return v;
+    }();
+    return list;
+}
 // D3DPIXELSHADERDEF index of an NV097 combiner register (XDK layout,
 // Cxbx-Reloaded X_D3DPIXELSHADERDEF): 0-7 alpha inputs, 8/9 final, 10-17 and
 // 18-25 stage constants, 26-33 alpha outputs, 34-41 rgb inputs, 42 compare,

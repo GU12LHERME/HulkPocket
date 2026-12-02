@@ -718,3 +718,12 @@ Two sessions. The module was built on the PC (`pc_module.py`, 74 s) for the firs
     - The title's highest mode is 1280x720, and it forces a 16-bit back buffer above 720 pixels wide. 1080i is never chosen, because the title requests 1280x720.
     - Full HD needs the renderer to draw internally above the guest surface size. The game reads its targets back (copies, effects), and every frame is mirrored through CPU readbacks, so higher internal resolution needs scaled targets with guest-sized copies, which is its own milestone after the bridge cost is down.
 - **Tests.** `test_xbe_kernel_session` checks setting 8 with and without widescreen, and the 60 fps guard: not resident, code mismatch, applied, and mismatch after a change.
+
+## Bridge replay: combiner scan removed; sub-phase timers
+
+- **Combiner forwarding.** `ReplayCapturedShaderDiagnostic` forwarded the combiner registers by scanning all 2048 NV2A method slots through `IsCombinerMethod` (about 15 range comparisons each), about 30,000 comparisons per draw and about 15 million per frame in heavy scenes. `CombinerMethods()` now computes the 57 combiner methods once, and the replay copies only those. The result is identical: `test_xbe_d3d8_bridge` checks the list against the full scan.
+- **Sub-phase timers.** The PERF line adds cumulative bridge replay totals, so the next report locates the 16.2 ms per frame of bridge-side time:
+  - `t_rv_ms`: validation, including the fixed-stage checks;
+  - `t_rc_ms`: the draw-local 46.8 KB state copy and its rs/simple reset;
+  - `t_rp_ms`: preparation (texture coordinate checks, render-state and combiner forwarding);
+  - `t_rb_ms`: the backend draw, meaning texture lookups and uploads plus the core draw.
