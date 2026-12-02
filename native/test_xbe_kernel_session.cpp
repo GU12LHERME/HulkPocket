@@ -994,6 +994,30 @@ int main() {
         assert(files.WriteMetadata(file,0x11128,0x11300,6,0x11310)==0&&mem.Read32(0x1112c)==6);
         assert(files.Read(file,0x11128,0x11320,6,0x11310)==0&&std::memcmp(mem.Base()+0x11320,"SECOND",6)==0);
         assert(stat((save_dir+"/SaveMeta.xbx").c_str(),&st)==0&&st.st_size==6);
+        // Host check of the title's save format: a 3072-byte save.dat with
+        // its size in the first 4 bytes and an HMAC-SHA1 trailer under the
+        // signature key passes; a damaged trailer or header is reported.
+        {
+            const uint8_t sig_key[16]={1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
+            mem.Write(0x11600,sig_key,16);files.SetSignatureKey(0x11600);
+            std::vector<uint8_t> blob(3072,0x5a);
+            blob[0]=0x00;blob[1]=0x0c;blob[2]=0;blob[3]=0; // 3072 little-endian
+            crypto::Hmac(sig_key,16,blob.data(),3052,nullptr,0,blob.data()+3052);
+            auto put=[&](const std::vector<uint8_t>& b){
+                int fd=open((save_dir+"/save.dat").c_str(),O_WRONLY|O_CREAT|O_TRUNC,0600);
+                assert(fd>=0&&write(fd,b.data(),b.size())==ssize_t(b.size()));close(fd);
+            };
+            put(blob);
+            assert(guest_open("U:\\5A0F0001\\save.dat",0xc0100080,1,0x60)==0&&files.Close(handle()));
+            assert(files.LastSaveCheck().find("header_ok=1 blocks=1 sig_ok=1/1")!=std::string::npos);
+            blob[3071]^=1;put(blob);
+            assert(guest_open("U:\\5A0F0001\\save.dat",0xc0100080,1,0x60)==0&&files.Close(handle()));
+            assert(files.LastSaveCheck().find("header_ok=1 blocks=1 sig_ok=0/1")!=std::string::npos);
+            blob[3071]^=1;blob[0]=0;blob[1]=0;put(blob);
+            assert(guest_open("U:\\5A0F0001\\save.dat",0xc0100080,1,0x60)==0&&files.Close(handle()));
+            assert(files.LastSaveCheck().find("header=0 header_ok=0")!=std::string::npos);
+            assert(unlink((save_dir+"/save.dat").c_str())==0);
+        }
         // A non-empty directory cannot be deleted; the file can.
         uint8_t yes=1;mem.Write(0x11340,&yes,1);
         assert(files.Set(dir_handle,0x11128,0x11340,1,13)==0xc0000101u);

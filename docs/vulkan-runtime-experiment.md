@@ -606,3 +606,17 @@ Two sessions. The module was built on the PC (`pc_module.py`, 74 s) for the firs
   - **Ruled out: the listing.** `U:\` lists the save folder and the three root metadata files. The title's own find-data converter (0x00355A49) reads the same FILE_DIRECTORY_INFORMATION offsets we write, and its save validator (0x00355FB0) rejects entries without the DIRECTORY bit, so the root files are not counted.
   - **Still to explain.** The rows and the unwritten overwrite point at save content verification.
   - **Next evidence.** XAPI signs saves through the kernel SHA-1/HMAC exports, which now trace context, sizes and the first four digest bytes (no inputs, 800-line budget) into the retained save events. The save-trace budget, exhausted by menu polling, is raised; the report still keeps the newest 1500 lines.
+
+## RP6 report 3a44e14: the save format, and why the save is "Damaged"
+
+- **Audio.** The mix stays non-zero through the whole 300 s session. After routing the level is never 0 (it was 0 after the cutscene at 7ba9444), so the send fold fixed the silent mix.
+- **Saves: how this title stores them.** These are facts from Thunderclap's notes on `core::XboxSaveDrive`, used as facts only.
+  - **Blocks.** `save.dat` is a sequence of 8 KiB blocks. Each block ends with a 20-byte XCalculateSignature digest of the bytes before it (`0x002781c0`). File positions map through 0x1FEC payload bytes per block plus a 4-byte header (`0x00278150`).
+  - **Opening a save (`0x00279630`).** The game opens `save.dat` read/write and closes it at once (our traces show exactly this). It then reopens it and reads block 0 (`0x00279490`). It requires the trailer to match and the 4-byte header to equal the file size. Otherwise it sets error 12, which shows as "Damaged save game".
+  - **Writes and commits.** Every write into a save (`0x00279c50`) verifies its block first. A commit (`0x00279af0`) re-verifies block 0, sets the header to the file size, then re-signs and writes. So a damaged save is never rewritten, which matches the overwrite that never writes.
+  - **The verify path is consistent.** The crypto trace shows it hashing 64 + 3052 bytes and then 84 bytes, a standard HMAC with a 64-byte padded key over `size - 20` bytes, and it gives the same digest every time. The save's creation was not in the report: menu polling pushed it out of the newest-1500 window.
+- **New evidence path.**
+  - **Host save check.** Every open of `save.dat` and every close after writes runs a host check of that format, `XBOX SAVE CHECK`. It reports header vs size, the trailer of each block against HMAC-SHA1 under XboxSignatureKey (`sig_ok`), and the first four bytes of the host HMAC and of the stored trailer. Comparing `host_hmac` with the guest's own `CRYPTO ... digest` confirms or refutes the key model.
+  - **Write lines.** Save writes now log `head` (the header), `tail` (the trailer prefix) and the size after writing. No other save bytes are logged.
+  - **Report sections.** Writes, creations, deletions, sets of class 13 and checks go to "Retained save writes and checks", which keeps the first 2000 lines and is never evicted. The first 300 signature computations are kept as well.
+  - **Test.** `test_xbe_kernel_session` checks the format check against a valid file, a corrupted trailer and a wrong header.

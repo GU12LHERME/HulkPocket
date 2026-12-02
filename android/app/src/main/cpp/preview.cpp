@@ -35,7 +35,7 @@ public:
         }
         close(p[1]);
         drain_=std::thread([fd=p[0],path]{
-            std::deque<std::string> tail,events,input_events,collect_events,perf_events,audio_events,save_events;
+            std::deque<std::string> tail,events,input_events,collect_events,perf_events,audio_events,save_events,save_key_events,crypto_first;
             std::string last_swap,last_checksum,last_perf;
             std::string line;char buffer[8192];uint64_t n=0;
             auto last=std::chrono::steady_clock::now();
@@ -53,6 +53,16 @@ public:
                     // Ten-second mixer windows: shows when and how sound stopped.
                     out<<"Retained audio windows:\n";
                     for(const auto& l:audio_events)out<<l<<'\n';
+                }
+                if(!save_key_events.empty()||!crypto_first.empty()){
+                    // Writes, creations, deletions and format checks from the
+                    // start of the session, never evicted by menu polling,
+                    // then the first signature computations (RP6 3a44e14: the
+                    // save's creation fell out of the newest-1500 window).
+                    out<<"Retained save writes and checks:\n";
+                    for(const auto& l:save_key_events)out<<l<<'\n';
+                    out<<"First save signature computations:\n";
+                    for(const auto& l:crypto_first)out<<l<<'\n';
                 }
                 if(!save_events.empty()){
                     // Every title save tree operation, newest kept.
@@ -83,6 +93,12 @@ public:
                         }
                         if(line.starts_with("XBOX SAVE ")||line.starts_with("XBOX WRITE ")){
                             save_events.push_back(line);if(save_events.size()>1500)save_events.pop_front();
+                            const bool key=line.starts_with("XBOX WRITE ")||line.find(" WRITE PASS ")!=std::string::npos||
+                                line.starts_with("XBOX SAVE CHECK ")||line.find(" info=2 ")!=std::string::npos||
+                                line.find(" info=3 ")!=std::string::npos||line.find(" delete=1")!=std::string::npos||
+                                line.find(" class=13 ")!=std::string::npos||line.starts_with("XBOX SAVE TRACE ");
+                            if(key&&save_key_events.size()<2000)save_key_events.push_back(line);
+                            if(line.starts_with("XBOX SAVE CRYPTO ")&&crypto_first.size()<300)crypto_first.push_back(line);
                         }
                         if(line.starts_with("HULK INPUT ")){
                             input_events.push_back(line);if(input_events.size()>256)input_events.pop_front();

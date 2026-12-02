@@ -2,6 +2,7 @@
 #include "xbe_kernel_io_completion.h"
 #include "xbox_guest_address_space.h"
 #include "hulk_trace_sample.h"
+#include "../third_party/xboxxberecomp/kernel/crypto.h"
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -95,6 +96,46 @@ class XbeDiscFiles {
         if(++save_lines_==kSaveLineBudget){std::fprintf(stderr,"XBOX SAVE TRACE budget reached\n");return;}
         std::fprintf(stderr,"XBOX SAVE %s\n",text.c_str());
     }
+    // Host check of the title's save format, on every open and written close
+    // of a file named save.dat (facts from Thunderclap's notes on
+    // core::XboxSaveDrive 0x00279490/0x00279630/0x00279af0): 8 KiB blocks,
+    // each ending in a 20-byte XCalculateSignature digest of the bytes before
+    // it, and a 4-byte header equal to the file size. The game reports error
+    // 12 ("Damaged save game") and never writes over a save whose block 0
+    // fails either check. host_hmac assumes the digest is HMAC-SHA1 keyed by
+    // XboxSignatureKey; compare it with the guest's CRYPTO digests to
+    // confirm that model before trusting sig_ok.
+    uint32_t signature_key_=0;
+    static uint32_t Le32(const uint8_t* p){return uint32_t(p[0])|uint32_t(p[1])<<8|uint32_t(p[2])<<16|uint32_t(p[3])<<24;}
+    static uint32_t Be32(const uint8_t* p){return uint32_t(p[0])<<24|uint32_t(p[1])<<16|uint32_t(p[2])<<8|p[3];}
+    void CheckSave(int fd,const std::string& leaf,const char* when){
+        if(fd<0||Upper(leaf)!="SAVE.DAT")return;
+        struct stat st{};if(fstat(fd,&st)||!S_ISREG(st.st_mode))return;
+        if(st.st_size<24||st.st_size>(1<<20)){SaveNote(std::string("CHECK when=")+when+" leaf="+leaf+" size="+std::to_string(st.st_size)+" (outside 24..1MiB, not checked)");return;}
+        std::vector<uint8_t> data(size_t(st.st_size));
+        size_t got=0;
+        while(got<data.size()){auto n=pread(fd,data.data()+got,data.size()-got,off_t(got));if(n<0&&errno==EINTR)continue;if(n<=0)break;got+=size_t(n);}
+        if(got!=data.size())return;
+        std::array<uint8_t,16> key{};
+        const bool keyed=signature_key_&&mem_.IsCommitted(signature_key_,16);
+        if(keyed)mem_.Read(signature_key_,key.data(),key.size());
+        unsigned blocks=0,ok=0;uint32_t first_host=0,first_stored=0;
+        for(size_t off=0;off<data.size();off+=8192){
+            const size_t end=std::min(off+8192,data.size());
+            if(end-off<20)break;
+            ++blocks;
+            std::array<uint8_t,20> mac{};
+            if(keyed)crypto::Hmac(key.data(),key.size(),data.data()+off,end-off-20,nullptr,0,mac.data());
+            if(off==0){first_host=Be32(mac.data());first_stored=Be32(data.data()+end-20);}
+            if(keyed&&std::memcmp(mac.data(),data.data()+end-20,20)==0)++ok;
+        }
+        const uint32_t header=Le32(data.data());
+        char line[320];
+        std::snprintf(line,sizeof line,"CHECK when=%s leaf=%s size=%zu header=%u header_ok=%u blocks=%u sig_ok=%u/%u host_hmac=%08X stored=%08X%s",
+            when,leaf.c_str(),data.size(),header,unsigned(header==data.size()),blocks,ok,blocks,first_host,first_stored,keyed?"":" (no signature key)");
+        last_save_check_=line;SaveNote(line);
+    }
+    std::string last_save_check_;
     void SaveNote(const std::string& text){
         if(save_notes_.size()>=256||!save_notes_.insert(text).second)return;
         std::fprintf(stderr,"XBOX SAVE %s\n",text.c_str());
@@ -420,6 +461,7 @@ class XbeDiscFiles {
         std::shared_ptr<File> file;
         try{file=std::make_shared<File>(fd,is_dir,true);}catch(...){close(fd);close(dir);throw;}
         file->save=true;file->parent=dir;file->leaf=leaf;file->delete_on_close=(options&0x1000u)!=0;
+        if(!is_dir&&info!=2)CheckSave(file->fd,leaf,info==1?"open-rw":"overwrite");
         const auto h=next_;next_+=4;
         files_.emplace(h,std::move(file));mem_.Write32(out,h);
         SaveLine(std::string("OPEN PASS h=")+Hex(h)+" type="+(is_dir?"directory":"file")+" info="+std::to_string(info)+
@@ -524,11 +566,14 @@ public:
     bool Close(uint32_t h) {
         if(link_handles_.erase(h))return true;
         auto it=files_.find(h);if(it==files_.end())return false;
+        if(it->second->partition1&&it->second->written)CheckSave(it->second->fd,it->second->leaf,"written");
         if(it->second->partition1)
             SaveLine("CLOSE h="+Hex(h)+" leaf="+it->second->leaf+" written="+std::to_string(it->second->written)+
                      (it->second->delete_on_close?" delete=1":""));
         files_.erase(it);return true;
     }
+    void SetSignatureKey(uint32_t address){signature_key_=address;}
+    const std::string& LastSaveCheck()const{return last_save_check_;}
     // Whether the last Open printed its request (the caller's DISC OPEN CALL
     // line follows the same decision; failures always print).
     bool TracedOpen()const{return trace_open_;}
@@ -598,6 +643,7 @@ public:
         auto h=next_;next_+=4;
         if(hdd){
             file->leaf=name.substr(name.find_last_of("\\/")+1);
+            if(!directory)CheckSave(file->fd,file->leaf,"open");
             SaveLine(std::string("OPEN READ h=")+Hex(h)+" type="+(directory?"directory":"file")+" access="+Hex(access)+
                      " disposition="+std::to_string(disposition)+" name="+LogName(name));
         }
@@ -687,8 +733,13 @@ public:
             done+=uint32_t(n);
         }
         f.pos=uint64_t(pos)+done;f.written+=done;
-        std::fprintf(stderr,"XBOX %s WRITE PASS bytes=%u offset=%llu\n",f.save?"SAVE":"TITLE METADATA",done,
-            static_cast<unsigned long long>(pos));
+        // head: first 4 bytes (the title's size header at offset 0); tail:
+        // first 4 bytes of the last 20 (a block trailer when the write ends
+        // a block). No other save bytes are logged.
+        const uint8_t* written=mem_.Base()+buf;
+        std::fprintf(stderr,"XBOX %s WRITE PASS bytes=%u offset=%llu head=%08X tail=%08X size_after=%lld\n",f.save?"SAVE":"TITLE METADATA",done,
+            static_cast<unsigned long long>(pos),done>=4?Le32(written):0u,done>=20?Be32(written+done-20):0u,
+            fstat(f.fd,&st)?-1LL:static_cast<long long>(st.st_size));
         return Finish(iosb,0,done);
     }
     // Xbox FILE_DIRECTORY_INFORMATION (ANSI/OCHAR name, offset 0x40).

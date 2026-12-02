@@ -2512,7 +2512,10 @@ private:
 public:
     XbeKernelSession(XboxGuestAddressSpace& mem,uint32_t base,uint32_t size,
                      XbeTlsTemplate tls={},const HulkKernelClock* clock=nullptr,const std::string& disc_root={},const HulkKernelDataRegistry* registry=nullptr,uint32_t image_pages=0,const std::string& partition1={},XbeResidentSections* sections=nullptr)
-        :mem_(mem),pool_(mem,base,size),sound_(mem,pool_),virtual_(mem),physical_(mem),stacks_(mem),files_(mem,disc_root,partition1),tls_(tls),clock_(clock),registry_(registry),sections_(sections),image_pages_(image_pages) {}
+        :mem_(mem),pool_(mem,base,size),sound_(mem,pool_),virtual_(mem),physical_(mem),stacks_(mem),files_(mem,disc_root,partition1),tls_(tls),clock_(clock),registry_(registry),sections_(sections),image_pages_(image_pages) {
+        // XboxSignatureKey, for the host check of the title's save format.
+        if(registry_){const auto key=registry_->Resolve(325);if(key.guest_data)files_.SetSignatureKey(key.guest_data);}
+    }
     XbeKernelSession(const XbeKernelSession&)=delete;
     XbeKernelSession& operator=(const XbeKernelSession&)=delete;
     ~XbeKernelSession() { Stop(); }
