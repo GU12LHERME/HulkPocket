@@ -578,3 +578,20 @@ Audio:
 Report flood and its cost:
 - **The flood.** The session wrote 1.53 million lines to the report pipe, each one a write(2) from the guest thread. Most were steady-state repetition: DirectSound SetFrequency/SetMixBinVolumes for every voice every frame, the save-list file calls, guest callback entry/exit, vblank and wait passes, and accepted light observations. The 283 identical `XBOX SAVE OPEN PASS` lines had also pushed every other retained event out of the report.
 - **Sampling (compact report mode only, `HULK_COMPACT_REPORT=1`, `hulk_trace_sample.h`).** Those lines now print the first 16 times and then every 1024th. The first open of each distinct request (access, disposition, options, name) always prints. Free-space lines print only when the values change. Failures always print. Host and CI runs without compact mode keep every line.
+
+## RP6 reports 2cdfbb6 (strict and collect): first save writes, overwrite does not; a strict stop; silent mix after a cutscene
+
+Two sessions. The module was built on the PC (`pc_module.py`, 74 s) for the first time in place of Termux.
+
+- **The strict session stopped the game.** At frame 5729, 43 s after the first save, the guest stopped on `Fixed texture argument lacks resource stage=1 color op=3 arg=2`. That is SELECTARG2(TEXTURE) on stage 1 with no texture bound. The collect session skipped the same draw 36 times.
+  - **Defined behavior, not a gap.** The vendored XboxXBERecomp shader code (`PassMissingTexture`, applied by `MakePixelKey` to stages whose texture kind is None) states that the XDK's combiner builder turns a stage op reading a missing texture into a pass of the current colour. On the hardware path the stage has no texture program, and xemu gives such a stage opaque black (facts only), but the XDK rewrite means it is never read.
+  - **Fix.** `ValidateFixedStages` no longer rejects the draw. It logs `D3D FIXED STAGE MISSING TEXTURE` once per stage/op and leaves the rewrite to `MakePixelKey`. Argument-range and unsupported-op checks stay strict.
+  - **Test.** `test_offscreen` (lavapipe) draws SELECTARG2(TEXTURE) on an unbound stage 1 and requires the stage 0 colour.
+- **Saves.**
+  - **First save works.** It created `AAC893EC297A`, wrote SaveMeta.xbx (42 bytes), created save.dat and wrote 3072 bytes, then reopened save.dat and wrote it twice more. Every file is stamped 12:54:08Z.
+  - **Overwrite does not write.** Later save attempts opened SaveMeta.xbx and save.dat with write intent (`info=1`) and closed both with `written=0`.
+  - **Why the cause is not visible.** The once-per-line deduplication from dde7e78 hid every call between those opens and closes that matched a call already seen.
+  - **Diagnostics now.** Every partition1 operation prints with its handle: opens (save and read-only), reads (offset/requested/got), directory entries, queries, sets, writes and closes. The budget is 6000 lines, and the report keeps the newest 1500 in "Retained save events".
+- **Audio.** Session two's windows show sound until about 80 s. Then voices drop to 0 (a cutscene; the tail has a second `DirectSoundCreate` and a new streaming thread), and from 130 s on 14 voices play with 0% nonzero mix.
+  - **Not output.** Underrun is 0 in those windows.
+  - **Now in each window:** peaks per stage (decoded source, after gain, after panning/routing, mix before reverb, final), non-finite sample count, the quietest voice gain, headroom bins and whether reverb is active. These show which stage turns the sound to zero.

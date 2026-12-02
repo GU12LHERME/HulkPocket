@@ -35,7 +35,7 @@ public:
         }
         close(p[1]);
         drain_=std::thread([fd=p[0],path]{
-            std::deque<std::string> tail,events,input_events,collect_events,perf_events,audio_events;
+            std::deque<std::string> tail,events,input_events,collect_events,perf_events,audio_events,save_events;
             std::string last_swap,last_checksum,last_perf;
             std::string line;char buffer[8192];uint64_t n=0;
             auto last=std::chrono::steady_clock::now();
@@ -53,6 +53,11 @@ public:
                     // Ten-second mixer windows: shows when and how sound stopped.
                     out<<"Retained audio windows:\n";
                     for(const auto& l:audio_events)out<<l<<'\n';
+                }
+                if(!save_events.empty()){
+                    // Every title save tree operation, newest kept.
+                    out<<"Retained save events:\n";
+                    for(const auto& l:save_events)out<<l<<'\n';
                 }
                 if(!collect_events.empty()){
                     out<<"Retained collect-mode events:\n";
@@ -76,12 +81,15 @@ public:
                         if(line.starts_with("HULK AUDIO WINDOW ")){
                             audio_events.push_back(line);if(audio_events.size()>360)audio_events.pop_front();
                         }
+                        if(line.starts_with("XBOX SAVE ")||line.starts_with("XBOX WRITE ")){
+                            save_events.push_back(line);if(save_events.size()>1500)save_events.pop_front();
+                        }
                         if(line.starts_with("HULK INPUT ")){
                             input_events.push_back(line);if(input_events.size()>256)input_events.pop_front();
                         }
                         if(line.starts_with("HULK RENDERER ")||line.starts_with("HULK OBSERVERS ")||line.starts_with("HULK AUTOMATION ")||line.starts_with("HULK VBLANK ")||line.starts_with("D3D TEXTURE DECODE ")||line.starts_with("Guest stopped:")||
                            line.starts_with("D3D VULKAN DRAW FAILURE")||line.starts_with("D3D LIVE PUSH FAILURE")||
-                           line.starts_with("D3D DECLARATION ")||line.starts_with("D3D TWO-SIDED PROGRAM ")||line.starts_with("D3D COPYRECTS ")||line.starts_with("D3D PIXEL SHADER ")||line.starts_with("D3D SAMPLER ")||line.starts_with("XBOX SAVE ")||line.starts_with("XBOX WRITE ")||
+                           line.starts_with("D3D DECLARATION ")||line.starts_with("D3D TWO-SIDED PROGRAM ")||line.starts_with("D3D COPYRECTS ")||line.starts_with("D3D PIXEL SHADER ")||line.starts_with("D3D SAMPLER ")||line.starts_with("D3D FIXED STAGE ")||
                            line.starts_with("HULK AAUDIO SUMMARY")||line.starts_with("HULK AUDIO SUMMARY")||
                            (line.starts_with("D3D LIGHT ")&&(!line.starts_with("D3D LIGHT OBSERVE")||line.ends_with("accepted=0")))||
                            line.starts_with("HULK CRT MATH ")||

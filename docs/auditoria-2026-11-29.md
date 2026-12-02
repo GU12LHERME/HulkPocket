@@ -223,3 +223,17 @@ Não era save corrompido: o `XCalculateSignatureBegin` do XAPI lia a exportaçã
   - É um ganho pequeno e seguro. Os ganhos grandes seguem no plano: cópias por draw, submissão assíncrona e verificação de texturas.
 - **Memória:** PSS de cerca de 1,37 GB, e o Android mata o app em segundo plano. A investigar: buffers do lote Vulkan, cores auxiliares e cópias de textura.
 - **Collect:** apareceu uma lacuna nova, "Fixed texture argument lacks resource" (frame 1615, 116 draws).
+
+## Atualização — testes da 2cdfbb6
+
+- **Parada do jogo (modo normal):**
+  - O estágio de textura 1 lia uma textura não definida, e o jogo parava no frame 5729.
+  - O XDK trata isso passando a cor atual adiante, e a mesma regra já existe no código de shader vendorizado. Corrigido, com teste de pixel.
+- **Save:**
+  - O primeiro save grava; a sobrescrita abre os arquivos e fecha sem escrever.
+  - O motivo ficou escondido pela deduplicação de logs da versão anterior.
+  - Agora toda operação no save sai com o handle, numa seção própria do relatório.
+- **Áudio:**
+  - Depois de uma cutscene, 14 vozes tocam mas o mix sai zerado.
+  - A janela de áudio agora mostra o pico em cada estágio do mixer, para achar onde o som zera.
+- **Módulo:** passa a ser gerado no PC (74 s), sem Termux.

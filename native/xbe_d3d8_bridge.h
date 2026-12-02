@@ -952,12 +952,19 @@ public:
     }
     static void ValidateFixedStages(const gpu::State& s){
         using namespace gpu;
-        // The resource reasons name stage, channel, op and argument so one
-        // collect run pins the state down (RP6 acaf843: 116 skipped draws).
+        // A stage that reads a texture it lacks (argument TEXTURE, or the
+        // BLENDTEXTUREALPHA ops) is not an error: the XDK's combiner builder
+        // turns it into a pass of the current colour, and MakePixelKey
+        // applies that same rule to stages without a texture (shared
+        // PassMissingTexture). RP6 2cdfbb6: stage 1 SELECTARG2(TEXTURE)
+        // stopped a strict session at frame 5729. Logged once per stage/op.
         unsigned stage=0;
-        auto lacks=[&](const char* what,bool alpha,uint32_t op,uint32_t v){
-            throw std::logic_error(std::string("Fixed texture ")+what+" lacks resource stage="+std::to_string(stage)+
-                (alpha?" alpha":" color")+" op="+std::to_string(op)+" arg="+std::to_string(v));
+        auto lacks=[&](bool alpha,uint32_t op,uint32_t v){
+            static std::set<uint64_t> seen;
+            const uint64_t key=(uint64_t(stage)<<40)|(uint64_t(alpha)<<32)|(uint64_t(op)<<8)|v;
+            if(seen.size()<64&&seen.insert(key).second)
+                std::fprintf(stderr,"D3D FIXED STAGE MISSING TEXTURE stage=%u %s op=%u arg=%u: passes the current colour (XDK combiner rule)\n",
+                    stage,alpha?"alpha":"color",op,v);
         };
         auto check_op=[&](uint32_t op,uint32_t a0,uint32_t a1,uint32_t a2,bool bound,bool alpha){
             if(op<=1)return;
@@ -966,12 +973,12 @@ public:
                 throw std::logic_error("Unsupported fixed texture operation");
             auto arg=[&](uint32_t v){
                 if((v&~0x3fu)||(v&15)>5)throw std::logic_error("Invalid fixed texture argument");
-                if((v&15)==2&&!bound)lacks("argument",alpha,op,v);
+                if((v&15)==2&&!bound)lacks(alpha,op,v);
             };
             if(op!=3)arg(a1);
             if(op!=2)arg(a2);
             if(op==23||op==24)arg(a0);
-            if((op==14||op==16)&&!bound)lacks("operation",alpha,op,op);
+            if((op==14||op==16)&&!bound)lacks(alpha,op,op);
         };
         for(unsigned i=0;i<4;++i){
             stage=i;

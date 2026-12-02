@@ -147,7 +147,20 @@ private:
     // whether voices stopped playing, streams starved of packets, or the
     // output underran (RP6 acaf843: audio went silent, cause unknown).
     uint64_t window_rendered_=0,window_nonzero_=0,window_completed_=0;
+    // Per-stage peaks (RP6 2cdfbb6: after a cutscene 14 voices played and
+    // the mix was 0% nonzero). source: decoded samples; gain: after
+    // volume and headroom; panned: after 3D gains or mix-bin routing;
+    // mix: before reverb; out: final PCM. min_gain: quietest voice gain.
+    std::array<float,5> window_peak_{};
+    uint64_t window_nonfinite_=0;
+    float window_min_gain_=-1;
+    void Peak(unsigned i,float v){
+        if(!std::isfinite(v)){++window_nonfinite_;return;}
+        window_peak_[i]=std::max(window_peak_[i],std::abs(v));
+    }
+    void Gain(float g){if(window_min_gain_<0||g<window_min_gain_)window_min_gain_=g;}
     uint32_t window_underrun_=0;
+    unsigned HeadroomBins()const{unsigned n=0;for(auto h:bin_headroom_)n+=h!=0;return n;}
     void AudioWindow(){
         unsigned playing=0,active=0;size_t packets=0;
         for(const auto& item:voices_){const auto& v=item.second;if(v.playing&&!v.paused&&!v.sync&&!v.locked)++playing;}
@@ -159,11 +172,15 @@ private:
 #ifdef HULK_HAS_AAUDIO_OUTPUT
         if(android_audio_){const auto total=android_audio_->queue.Underrun();underrun=total-window_underrun_;window_underrun_=total;}
 #endif
-        std::fprintf(stderr,"HULK AUDIO WINDOW t=%llus voices=%zu playing=%u streams=%zu streaming=%u packets=%zu completed=%llu nonzero=%llu%% underrun=%u output=%u\n",
+        std::fprintf(stderr,"HULK AUDIO WINDOW t=%llus voices=%zu playing=%u streams=%zu streaming=%u packets=%zu completed=%llu nonzero=%llu%% underrun=%u output=%u"
+            " peaks source=%.0f gain=%.0f panned=%.0f mix=%.0f out=%.0f nonfinite=%llu min_gain=%.4f bins=%u reverb=%u\n",
             static_cast<unsigned long long>(rendered_/kRate),voices_.size(),playing,streams_.size(),active,packets,
             static_cast<unsigned long long>(window_completed_),
-            static_cast<unsigned long long>(window_rendered_?window_nonzero_*100/window_rendered_:0),underrun,unsigned(output_!=nullptr));
+            static_cast<unsigned long long>(window_rendered_?window_nonzero_*100/window_rendered_:0),underrun,unsigned(output_!=nullptr),
+            double(window_peak_[0]),double(window_peak_[1]),double(window_peak_[2]),double(window_peak_[3]),double(window_peak_[4]),
+            static_cast<unsigned long long>(window_nonfinite_),double(window_min_gain_),HeadroomBins(),unsigned(reverb_!=nullptr));
         window_rendered_=window_nonzero_=window_completed_=0;
+        window_peak_={};window_nonfinite_=0;window_min_gain_=-1;
     }
     std::chrono::steady_clock::time_point last_{};
     HulkAudioClock mixer_clock_{};
@@ -761,6 +778,7 @@ public:
             std::array<int16_t,128> decoded{};
             uint32_t cached=UINT32_MAX;
             auto spatial_gains=v.is3d?spatial::Calculate(v.space.live,listener_.live):spatial::Gains{};
+            Gain(v.gain*v.headroom);
             auto step=uint32_t(std::max(1.0f,float(v.frequency?v.frequency:v.fmt.rate)*spatial_gains.pitch));
             const auto& pos=v.space.live.position;const auto& lp=listener_.live.position;
             auto distance=spatial::Length(v.space.live.mode==1?pos:spatial::Vec{pos[0]-lp[0],pos[1]-lp[1],pos[2]-lp[2]});
@@ -783,15 +801,22 @@ public:
                     if(v.fmt.tag==0x69)value=decoded[(frame%64)*v.fmt.channels+c];
                     else if(v.fmt.bits==8)value=int16_t((int(data[frame*v.fmt.align+c])-128)*256);
                     else std::memcpy(&value,data+frame*v.fmt.align+2*c,2);
+                    Peak(0,float(value));
                     sample[ch]=float(value)*v.gain*v.headroom;
                 }
+                Peak(1,sample[0]);Peak(1,sample[1]);
                 sample[0]*=spatial_gains.left;sample[1]*=spatial_gains.right;
                 if(v.is3d&&v.space.live.mode!=2){
                     auto send=v.environmental_filter.Apply(env_gains,sample);
                     mix[2*i]+=sample[0];mix[2*i+1]+=sample[1];
                     if(reverb_)environmental_send[i]+=send;
                 }
-                else Route(v.routing,v.fmt.channels,sample,mix.data()+2*i);
+                else{
+                    const float before0=mix[2*i],before1=mix[2*i+1];
+                    Route(v.routing,v.fmt.channels,sample,mix.data()+2*i);
+                    sample={mix[2*i]-before0,mix[2*i+1]-before1};
+                }
+                Peak(2,sample[0]);Peak(2,sample[1]);
                 v.phase+=step;
             }
             if(!v.loop&&v.phase>=uint64_t(total)*kRate){v.phase=uint64_t(total)*kRate;v.playing=false;}
@@ -801,6 +826,7 @@ public:
             if(v.paused||v.sync)continue;
             uint32_t cached_data=0,cached_block=UINT32_MAX;
             auto spatial_gains=v.is3d?spatial::Calculate(v.space.live,listener_.live):spatial::Gains{};
+            Gain(v.gain*v.headroom);
             auto step=uint32_t(std::max(1.0f,float(v.frequency?v.frequency:v.fmt.rate)*spatial_gains.pitch));
             const auto& pos=v.space.live.position;const auto& lp=listener_.live.position;
             auto distance=spatial::Length(v.space.live.mode==1?pos:spatial::Vec{pos[0]-lp[0],pos[1]-lp[1],pos[2]-lp[2]});
@@ -833,22 +859,31 @@ public:
                     if(v.fmt.tag==0x69)value=decoded[(frame%64)*v.fmt.channels+c];
                     else if(v.fmt.bits==8)value=int16_t((int(data[frame*v.fmt.align+c])-128)*256);
                     else std::memcpy(&value,data+frame*v.fmt.align+2*c,2);
+                    Peak(0,float(value));
                     sample[ch]=float(value)*v.gain*v.headroom;
                 }
+                Peak(1,sample[0]);Peak(1,sample[1]);
                 sample[0]*=spatial_gains.left;sample[1]*=spatial_gains.right;
                 if(v.is3d&&v.space.live.mode!=2){
                     auto send=v.environmental_filter.Apply(env_gains,sample);
                     mix[2*i]+=sample[0];mix[2*i+1]+=sample[1];
                     if(reverb_)environmental_send[i]+=send;
                 }
-                else Route(v.routing,v.fmt.channels,sample,mix.data()+2*i);
+                else{
+                    const float before0=mix[2*i],before1=mix[2*i+1];
+                    Route(v.routing,v.fmt.channels,sample,mix.data()+2*i);
+                    sample={mix[2*i]-before0,mix[2*i+1]-before1};
+                }
+                Peak(2,sample[0]);Peak(2,sample[1]);
                 v.phase+=step;
             }
             advance();
         }
+        for(float x:mix)Peak(3,x);
         if(reverb_)environment::Mix(*reverb_,environmental_send,mix);
         std::vector<int16_t> pcm(mix.size());
         for(size_t i=0;i<mix.size();++i)pcm[i]=int16_t(std::clamp(mix[i],-32768.0f,32767.0f));
+        for(float x:mix)Peak(4,x);
         uint64_t nonzero=0;
         for(unsigned i=0;i<frames;++i)if(pcm[2*i]||pcm[2*i+1])++nonzero;
         nonzero_+=nonzero;rendered_+=frames;window_nonzero_+=nonzero;window_rendered_+=frames;

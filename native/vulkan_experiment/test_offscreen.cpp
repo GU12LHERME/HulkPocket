@@ -1840,6 +1840,17 @@ int main(int argc,char** argv){
                 bridge.AdoptLiveSetters(lit);
                 bridge.ReplayCapturedShaderDiagnostic(5,0,3,0,true);
                 Expect("vertex program with fixed stage 0",backend.ReadPixel(32,32),{0,128,0,255});
+                // A stage that reads a texture it lacks passes the current
+                // colour, as the XDK's combiner builder does (shared
+                // MakePixelKey rule; RP6 2cdfbb6 stage=1 op=3 arg=2 stopped
+                // the game). SELECTARG2(TEXTURE) on an unbound stage 1.
+                if(lit.textures[1])throw std::runtime_error("Test expects stage 1 unbound");
+                lit.tss[1][kTssColorOp]=lit.tss[1][kTssAlphaOp]=3;
+                lit.tss[1][kTssColorArg2]=lit.tss[1][kTssAlphaArg2]=2;lit.tss[1][kTssResultArg]=1;
+                bridge.AdoptLiveSetters(lit);
+                bridge.ReplayCapturedShaderDiagnostic(5,0,3,0,true);
+                Expect("unbound stage texture passes current",backend.ReadPixel(32,32),{0,128,0,255});
+                lit.tss[1][kTssColorOp]=lit.tss[1][kTssAlphaOp]=1;lit.tss[1][kTssColorArg2]=lit.tss[1][kTssAlphaArg2]=0;
                 lit.tss[0][kTssColorOp]=17;bridge.AdoptLiveSetters(lit);
                 bool program_stage_rejected=false;
                 try{bridge.ReplayCapturedShaderDiagnostic(5,0,3,0,true);}
