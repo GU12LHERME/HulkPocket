@@ -40,6 +40,7 @@ class XbeDiscFiles {
         uint64_t written=0; // save handles: bytes written through this handle
         int parent=-1;
         std::string leaf;
+        std::vector<std::string> save_parts; // save handles: path components below the title save root
         std::shared_ptr<XbeIoCompletion> completion;
         uint32_t completion_key=0;
         bool listed=false;
@@ -367,7 +368,29 @@ class XbeDiscFiles {
         return true;
     }
     bool SavePath(std::string path,uint32_t root,std::vector<std::string>& parts){
-        if(root!=0&&root!=kDosDevicesDirectory)return false;
+        if(root!=0&&root!=kDosDevicesDirectory){
+            // Relative to an open save-tree directory: XDeleteSaveGame opens
+            // each entry with the save folder as RootDirectory (XAPI
+            // 0x00212188), then clears its attributes and deletes it. These
+            // were denied, so deleting (and overwriting) a save always failed
+            // (RP6 29dfd83: A on an existing save went straight back to the
+            // pause menu). Same name rules and depth limit as absolute paths.
+            auto it=files_.find(root);
+            if(it==files_.end()||!it->second->save||!it->second->directory||it->second->save_parts.empty())return false;
+            std::replace(path.begin(),path.end(),'/','\\');
+            while(!path.empty()&&path.back()=='\\')path.pop_back();
+            if(path.empty()||path[0]=='\\')return false;
+            parts=it->second->save_parts;
+            for(size_t s=0;;){
+                const auto e=path.find('\\',s);
+                auto part=path.substr(s,e==std::string::npos?std::string::npos:e-s);
+                if(!SaveName(part))return false;
+                parts.push_back(std::move(part));
+                if(e==std::string::npos)break;
+                s=e+1;
+            }
+            return parts.size()<=2;
+        }
         std::replace(path.begin(),path.end(),'/','\\');
         std::string dos=path;
         if(root!=kDosDevicesDirectory&&Upper(dos).rfind("\\??\\",0)==0)dos.erase(0,4);
@@ -461,6 +484,7 @@ class XbeDiscFiles {
         std::shared_ptr<File> file;
         try{file=std::make_shared<File>(fd,is_dir,true);}catch(...){close(fd);close(dir);throw;}
         file->save=true;file->parent=dir;file->leaf=leaf;file->delete_on_close=(options&0x1000u)!=0;
+        file->save_parts=parts;file->save_parts.back()=leaf;
         if(!is_dir&&info!=2)CheckSave(file->fd,leaf,info==1?"open-rw":"overwrite");
         const auto h=next_;next_+=4;
         files_.emplace(h,std::move(file));mem_.Write32(out,h);
@@ -577,7 +601,25 @@ public:
     // Whether the last Open printed its request (the caller's DISC OPEN CALL
     // line follows the same decision; failures always print).
     bool TracedOpen()const{return trace_open_;}
-    uint32_t Open(uint32_t out,uint32_t access,uint32_t attrs,uint32_t iosb,uint32_t disposition,uint32_t options) {
+    // Failed opens in the save tree (or relative to one of its handles) are
+    // logged with their status: they never reached the report before, so a
+    // denied delete was invisible.
+    uint32_t Open(uint32_t out,uint32_t access,uint32_t attrs,uint32_t iosb,uint32_t disposition,uint32_t options){
+        const auto status=OpenFile(out,access,attrs,iosb,disposition,options);
+        if(status){
+            std::string name;uint32_t root=0;
+            if(Name(attrs,name,root)){
+                const auto up=Upper(name);
+                auto it=root?files_.find(root):files_.end();
+                const bool save_tree=up.find("U:")!=std::string::npos||up.find("PARTITION1")!=std::string::npos||
+                    (it!=files_.end()&&it->second->partition1);
+                if(save_tree)SaveLine("OPEN FAIL status="+Hex(status)+" root="+Hex(root)+" access="+Hex(access)+
+                    " disposition="+std::to_string(disposition)+" options="+Hex(options)+" name="+LogName(name));
+            }
+        }
+        return status;
+    }
+    uint32_t OpenFile(uint32_t out,uint32_t access,uint32_t attrs,uint32_t iosb,uint32_t disposition,uint32_t options) {
         if(!mem_.IsCommitted(out,4)||!mem_.IsCommitted(iosb,8))return invalid;
         // Decode first for diagnostics even when policy denies the request.
         std::string name;uint32_t root=0;

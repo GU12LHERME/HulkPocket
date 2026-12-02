@@ -245,3 +245,9 @@ Não era save corrompido: o `XCalculateSignatureBegin` do XAPI lia a exportaçã
   - O kernel convertia "fim da listagem" (STATUS_NO_MORE_FILES) no erro 317 em vez de 18.
   - Com isso, o jogo via o fim da lista de saves como erro do disco. O resultado eram as linhas "Damaged save game" e o save que nunca sobrescrevia.
 - **Correção:** todos os status que o sistema de arquivos devolve agora têm o erro Win32 correto, com teste. Status sem tradução passam a aparecer no relatório.
+
+## Atualização — sobrescrever save (29dfd83, vídeo)
+
+- **No vídeo:** apertar A sobre um save existente voltava direto para o menu de pausa.
+- **Causa:** para sobrescrever, o jogo primeiro apaga o save antigo. O Xbox apaga cada arquivo abrindo-o "dentro" da pasta já aberta, e o nosso kernel negava esse tipo de abertura.
+- **Correção:** essas aberturas agora são aceitas, restritas à mesma pasta e com as mesmas regras de nome. Há teste da sequência de exclusão do Xbox, e falhas de abertura no save passam a aparecer no relatório.

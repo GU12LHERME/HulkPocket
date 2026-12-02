@@ -96,7 +96,8 @@ public:
                             const bool key=line.starts_with("XBOX WRITE ")||line.find(" WRITE PASS ")!=std::string::npos||
                                 line.starts_with("XBOX SAVE CHECK ")||line.find(" info=2 ")!=std::string::npos||
                                 line.find(" info=3 ")!=std::string::npos||line.find(" delete=1")!=std::string::npos||
-                                line.find(" class=13 ")!=std::string::npos||line.starts_with("XBOX SAVE TRACE ");
+                                line.find(" class=13 ")!=std::string::npos||line.starts_with("XBOX SAVE TRACE ")||
+                                line.starts_with("XBOX SAVE OPEN FAIL ");
                             if(key&&save_key_events.size()<2000)save_key_events.push_back(line);
                             if(line.starts_with("XBOX SAVE CRYPTO ")&&crypto_first.size()<300)crypto_first.push_back(line);
                         }

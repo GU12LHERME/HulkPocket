@@ -646,3 +646,15 @@ Two sessions. The module was built on the PC (`pc_module.py`, 74 s) for the firs
 - **Audio.** Until about 80 s the mix is continuous (`nonzero=100%`). After the save attempt it drops to 10–28%: short sounds still play, but the continuous background stops, while cutscenes keep their sound. Since this title streams background sound into a looping buffer from the disc, the likely cause is a streaming thread that stopped refilling.
   - **Audio windows now report** `loops` and `silent_loops` (playing looping voices that rendered only zero samples all window), `disc_kb` (disc bytes read in the window) and `wall`, a process clock in seconds.
   - **Save lines** carry `t=` on the same clock, so a save attempt can be lined up with the window where the background stopped and with disc reads stopping.
+
+## RP6 29dfd83 (video + report): overwrite fails because deleting a save was denied
+
+- **What the video shows.** The save menu lists "The Enemy Within", "Move Tutorial" and "Empty" (no "Damaged" rows since 48a20ad). Pressing A on "Move Tutorial" fades straight back to the pause menu, with no confirmation, no saving message and no error. The report has no create, write or delete for that press.
+- **Cause.** In the facts for `0x00279630`, overwriting is mode 3: XDeleteSaveGame (`0x003563F0`) first, then a fresh save. XDeleteSaveGame opens the save folder for delete (`NtOpenFile` DELETE|SYNCHRONIZE|READ_ATTRIBUTES|LIST, options 0x4021). `0x00212188` then lists it and, for each entry, opens the entry **with the folder handle as RootDirectory**, sets FileBasicInformation, sets FileDispositionInformation and closes it, before deleting the folder the same way.
+  - `SavePath` accepted only absolute paths (`root` 0 or `\??`), so every relative open fell through to the read-only path and was denied (0xC0000022).
+  - The delete failed and the title abandoned the overwrite.
+  - Failed save-tree opens were not in the retained report sections, so this was invisible.
+- **Fix.** Save-tree handles record their path components. An open relative to an open save-tree folder is resolved inside that folder, with the same name rules (no `.`, `..`, separators or control characters) and the same depth limit as absolute paths.
+- **Diagnostics.** Failed opens in the save tree, or relative to one of its handles, print `XBOX SAVE OPEN FAIL` with status, root, access, disposition, options and name. They are kept in "Retained save writes and checks".
+- **Test.** `test_xbe_kernel_session` reproduces XDeleteSaveGame's sequence (folder open for delete, relative entry open, basic-info set, disposition set, close, folder delete) and checks that relative escapes stay rejected.
+- **Audio.** This session ended about 30 s after start, so the new `disc_kb` and `silent_loops` fields did not reach the save attempt. To be re-checked once overwriting completes.

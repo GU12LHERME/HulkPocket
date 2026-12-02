@@ -1045,6 +1045,35 @@ int main() {
         int check=open(path.c_str(),O_RDONLY);char head[4]={};assert(check>=0&&read(check,head,4)==4&&std::memcmp(head,"Hulk",4)==0);close(check);
         assert(guest_open("U:\\5A0F0002\\Missing",0xc0100000,1,0x60)==0xc0000034u);
         assert(unlink((fake_title+"/5A0F0002/evil").c_str())==0&&rmdir((fake_title+"/5A0F0002").c_str())==0);
+        // XDeleteSaveGame (XAPI 0x003563F0/0x00212188): open the save folder
+        // for delete, then open each entry relative to that handle, clear its
+        // attributes, mark it deleted and close it; then delete the folder.
+        // Relative opens were denied (RP6 29dfd83: overwriting never worked).
+        {
+            assert(guest_open("U:\\5A0F0003",0x00100001,2,0x21)==0);assert(files.Close(handle()));
+            assert(guest_open("U:\\5A0F0003\\save.dat",0xc0100000,2,0x60)==0);assert(files.Close(handle()));
+            assert(guest_open("U:\\5A0F0003\\",0x00110101,1,0x4021)==0);
+            const auto folder=handle();
+            auto open_in=[&](uint32_t root,const std::string& n,uint32_t access,uint32_t options){
+                mem.Write(0x11000,n.data(),n.size());
+                mem.Write32(0x11100,(uint32_t(n.size()+1)<<16)|uint32_t(n.size()));mem.Write32(0x11104,0x11000);
+                mem.Write32(0x11110,root);mem.Write32(0x11114,0x11100);
+                return files.Open(0x11120,access,0x11110,0x11128,1,options);
+            };
+            assert(open_in(folder,"save.dat",0x00110100,0x4060)==0&&info()==1);
+            const auto entry=handle();
+            std::array<uint8_t,40> basic{};mem.Write(0x11350,basic.data(),basic.size());
+            assert(files.Set(entry,0x11128,0x11350,40,4)==0);
+            uint8_t del=1;mem.Write(0x11340,&del,1);
+            assert(files.Set(entry,0x11128,0x11340,1,13)==0&&files.Close(entry));
+            assert(stat((fake_title+"/5A0F0003/save.dat").c_str(),&st)!=0);
+            // Escapes stay rejected relative to the folder too.
+            assert(open_in(folder,"..",0x00110100,0x4060)!=0);
+            assert(open_in(folder,"a\\b",0x00110100,0x4060)!=0);
+            assert(files.Set(folder,0x11128,0x11350,40,4)==0);
+            assert(files.Set(folder,0x11128,0x11340,1,13)==0&&files.Close(folder));
+            assert(stat((fake_title+"/5A0F0003").c_str(),&st)!=0);
+        }
         assert(files.DeleteLink(0x11280)==0);
     }
     assert(rmdir(fake_title.c_str())==0&&symlink(dir,fake_title.c_str())==0);
