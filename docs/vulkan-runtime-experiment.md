@@ -727,3 +727,12 @@ Two sessions. The module was built on the PC (`pc_module.py`, 74 s) for the firs
   - `t_rc_ms`: the draw-local 46.8 KB state copy and its rs/simple reset;
   - `t_rp_ms`: preparation (texture coordinate checks, render-state and combiner forwarding);
   - `t_rb_ms`: the backend draw, meaning texture lookups and uploads plus the core draw.
+
+## RP6 report 8dd8d21: the bridge time is per-draw depth verification
+
+- **Session options.** Widescreen and 60 fps were on (`HULK DISPLAY widescreen=1 fps60=1`, `HULK FPS60 applied`). Light scenes ran at 36.9 fps, above the old 30 fps gameplay cap. Heavy scenes ran at 14.1 fps with about 520 draws per frame; widescreen shows more of the scene, so this is not directly comparable with 8f91fa0.
+- **Bridge sub-phases (heavy, per frame).** Validation, the state copy and preparation together now cost about 0.4 ms, so the combiner scan is gone. The backend call costs 24.9 ms, of which the core draw is 10.9 ms, leaving about 14 ms before the core draw.
+- **Cause.** After a depth readback (`Sync` over a depth backing), `VerifyDepthMirror` compared the whole guest depth buffer (640x480x4 = 1.2 MB) with its mirror on every depth draw and every depth-texture draw. At about 500 draws per frame that is up to about 600 MB of comparisons per frame.
+- **Change.** Draws now verify a mirrored backing at most once per frame (`VerifyDepthMirrorOnce`). Every present verifies all mirrors (`VerifyAllDepthMirrors`), and every readback verifies its slot as before.
+  - A CPU depth write still stops the session, at the end of that frame instead of at the next draw. It has never fired in a device report.
+  - `test_offscreen` adds the case: after a depth readback, a CPU write to depth is rejected at the present. The existing case, rejection at the next readback, is unchanged.

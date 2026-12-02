@@ -1181,6 +1181,18 @@ int main(int argc,char** argv){
                 const auto middle=bridge_mem.Read32(0x8011c000+(32*64+32)*4);
                 if((middle>>8)<0x7fffffu||(middle>>8)>0x800000u||(middle&255)!=1)
                     throw std::runtime_error("Depth conversion or stencil preservation mismatch");
+                {
+                    // After a depth readback, a CPU depth write is still
+                    // caught: draws verify the mirror once per frame and the
+                    // present verifies every mirror (RP6 8dd8d21: per-draw
+                    // verification of the full depth cost up to ~14 ms/frame).
+                    const uint32_t addr=0x8011c000u+(8*64+8)*4;const auto old=bridge_mem.Read32(addr);
+                    bridge_mem.Write32(addr,old^0x100u);
+                    bool caught=false;
+                    try{backend.Present(bridge.Snapshot().rt);}catch(const std::logic_error&){caught=true;}
+                    if(!caught)throw std::runtime_error("CPU depth write after readback not caught at present");
+                    bridge_mem.Write32(addr,old);
+                }
                 call("D3DDevice_Clear",{0,0,1,0,std::bit_cast<uint32_t>(1.f),0});
                 // Preserve the shared stencil on a color-only clear after
                 // rotation, and restore old color on the next depth-only clear.

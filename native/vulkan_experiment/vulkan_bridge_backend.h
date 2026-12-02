@@ -25,6 +25,8 @@ class VulkanBridgeBackend final:public gpu::Backend {
         // Populated only after an explicit CPU synchronization. Until
         // depth uploads exist, reject writes rather than lose CPU changes.
         std::vector<uint32_t> guest_mirror;
+        // The guest copy matched the mirror since the last present or readback.
+        bool verified=false;
     };
     std::array<DepthBacking,VulkanCore::DepthSlots> depth_backings_{};
     unsigned depth_slot_=0;
@@ -154,6 +156,21 @@ class VulkanBridgeBackend final:public gpu::Backend {
             if(std::memcmp(guest+size_t(y)*e.pitch,e.guest_mirror.data()+size_t(y)*core_.W,size_t(core_.W)*4))
                 throw std::logic_error("Vulkan CPU depth writes not integrated");
     }
+    // Draws verify a mirrored depth backing at most once per frame; every
+    // present verifies all of them and every readback verifies its slot, so
+    // a CPU depth write still stops the session (by the end of the frame
+    // instead of at the next draw). Verifying the full 1.2 MB guest depth on
+    // every depth draw cost up to ~14 ms per frame in heavy scenes (RP6 8dd8d21).
+    void VerifyDepthMirrorOnce(unsigned slot){
+        auto& e=depth_backings_[slot];
+        if(e.verified||e.guest_mirror.empty())return;
+        VerifyDepthMirror(slot);e.verified=true;
+    }
+    void VerifyAllDepthMirrors(){
+        for(unsigned slot=0;slot<depth_backings_.size();++slot){
+            VerifyDepthMirror(slot);depth_backings_[slot].verified=false;
+        }
+    }
     void ReadbackDepth(unsigned slot){
         auto& e=depth_backings_[slot];
         if(!(slot==depth_slot_?depth_valid_&&stencil_valid_:e.depth_valid&&e.stencil_valid))
@@ -163,7 +180,7 @@ class VulkanBridgeBackend final:public gpu::Backend {
         auto pixels=core_.ReadDepthStencil(slot);
         for(unsigned y=0;y<core_.H;++y)
             std::memcpy(guest+size_t(y)*e.pitch,pixels.data()+size_t(y)*core_.W,size_t(core_.W)*4);
-        e.guest_mirror=std::move(pixels);
+        e.guest_mirror=std::move(pixels);e.verified=true;
     }
     void Depth(const gpu::Surface& s){
         gpu::TextureDesc d{};
@@ -186,7 +203,7 @@ class VulkanBridgeBackend final:public gpu::Backend {
             if(unused==VulkanCore::DepthSlots)throw std::logic_error("Vulkan depth attachment pool exhausted");
             slot=unused;
         }
-        VerifyDepthMirror(slot);
+        VerifyDepthMirrorOnce(slot);
         if(slot!=depth_slot_){
             core_.SelectDepthAttachment(slot);
             auto& previous=depth_backings_[depth_slot_];
@@ -324,7 +341,7 @@ public:
                 // while depth/stencil tests use it in the same draw.
                 if(slot==depth_slot_&&(s.rs[gpu::kRsZEnable]||s.rs[gpu::kRsStencilEnable]))
                     throw std::logic_error("Vulkan simultaneous depth test and sampling unsupported");
-                VerifyDepthMirror(slot);
+                VerifyDepthMirrorOnce(slot);
                 core_.SnapshotDepthTexture(i,slot);
                 core_.SetSampler(i,s);
                 continue;
@@ -441,7 +458,7 @@ public:
     void RestoreRotatedColor(const gpu::Surface& s){
         Target(s);EnsureColor();
     }
-    void Present(const gpu::Surface& front)override{ReadbackColor(front);++presented_frames_;}
+    void Present(const gpu::Surface& front)override{VerifyAllDepthMirrors();ReadbackColor(front);++presented_frames_;}
     void Sync(uint32_t data,uint32_t size)override{
         if(!size)return;
         if(active_aux_&&Overlap(data,size,active_aux_->address,uint64_t(active_aux_->pitch)*active_aux_->core->H))SettleAux();
