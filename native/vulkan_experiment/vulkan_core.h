@@ -29,8 +29,8 @@ constexpr VkFormat Format=VK_FORMAT_R8G8B8A8_UNORM;
 inline void Check(VkResult r,const char* what){
     if(r!=VK_SUCCESS)throw std::runtime_error(std::string(what)+": "+std::to_string(r));
 }
-struct Buffer{VkBuffer b{};VkDeviceMemory m{};void* data{};VkDeviceSize capacity{};};
-struct Image{VkImage image{};VkImageView view{};gpu::ImageMemory::Allocation alloc{};};
+struct Buffer{VkBuffer b{};VkDeviceMemory m{};void* data{};VkDeviceSize capacity{};VkDeviceSize bytes{};};
+struct Image{VkImage image{};VkImageView view{};gpu::ImageMemory::Allocation alloc{};VkDeviceSize bytes{};};
 struct Vertex{float x,y,z;uint32_t color_or_normal;float u,v;};
 static_assert(sizeof(Vertex)==24);
 // Shared checked viewport/scissor translation. Fixed XYZ emits clip
@@ -155,6 +155,9 @@ struct VulkanCore{
     // Where draw time goes (PERF line): batches closed because full, per-draw
     // flushes for visibility queries, texture content checks, readback waits.
     uint64_t batch_full=0,query_flushes=0,us_texture_check=0,us_readback=0;
+    // Live device memory held by this core (memory report: the process
+    // reached 1.4 GB PSS and was killed in the background).
+    uint64_t buffer_bytes=0,image_bytes=0;
     VkDescriptorSetLayout set_layout{};VkPipelineLayout pipeline_layout{};
     VkDescriptorPool descriptors{};VkDescriptorSet set{};
     VkPipeline pipeline{};
@@ -208,8 +211,10 @@ struct VulkanCore{
         Check(vkAllocateMemory(dev,&ai,nullptr,&b.m),"buffer memory");
         Check(vkBindBufferMemory(dev,b.b,b.m,0),"bind buffer");
         Check(vkMapMemory(dev,b.m,0,size,0,&b.data),"map buffer");b.capacity=size;
+        b.bytes=req.size;buffer_bytes+=req.size;
     }
     void Destroy(Buffer& b){
+        buffer_bytes-=std::min<uint64_t>(buffer_bytes,b.bytes);
         if(b.data)vkUnmapMemory(dev,b.m);
         if(b.b)vkDestroyBuffer(dev,b.b,nullptr);
         if(b.m)vkFreeMemory(dev,b.m,nullptr);
@@ -233,11 +238,13 @@ struct VulkanCore{
                             dr.requiresDedicatedAllocation||dr.prefersDedicatedAllocation,out.image,out.alloc))
             throw std::runtime_error("SCDA image pool allocation failed");
         Check(vkBindImageMemory(dev,out.image,out.alloc.memory,out.alloc.offset),"bind image");
+        out.bytes=req.memoryRequirements.size;image_bytes+=out.bytes;
         VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};vi.image=out.image;
         vi.viewType=cube?VK_IMAGE_VIEW_TYPE_CUBE:slices>1?VK_IMAGE_VIEW_TYPE_3D:VK_IMAGE_VIEW_TYPE_2D;vi.format=format;vi.subresourceRange={aspect,0,levels,0,cube?6u:1u};
         Check(vkCreateImageView(dev,&vi,nullptr,&out.view),"image view");
     }
     void Destroy(Image& x){
+        image_bytes-=std::min<uint64_t>(image_bytes,x.bytes);
         if(x.view)vkDestroyImageView(dev,x.view,nullptr);
         if(x.image)vkDestroyImage(dev,x.image,nullptr);
         images.Free(dev,x.alloc);x={};

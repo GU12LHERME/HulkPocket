@@ -26,6 +26,7 @@
 #endif
 #include "xbe_kernel_calendar.h"
 #include <map>
+#include <optional>
 #include <set>
 #include <deque>
 #include <cstring>
@@ -148,6 +149,10 @@ private:
         // sleeps. The remainder of a frame is recompiled guest code and
         // other kernel services.
         uint64_t perf_draw_us=0,perf_wait_us=0,perf_vblank_us=0,perf_geom_us=0;  // geom is part of draw
+        // Phases inside draw_ms (RP6 e72ceb9: heavy scenes spent ~30 ms per
+        // frame of draw time no counter explained). The rest of draw_ms is
+        // the Vulkan draw itself (its t_* counters) and diagnostics.
+        uint64_t perf_tables_us=0,perf_push_us=0,perf_targets_us=0,perf_decl_us=0,perf_snap_us=0;
         unsigned perf_frames=0,perf_draws=0;
         struct PerfScope {
             uint64_t& sink;PerfClock::time_point begin=PerfClock::now();
@@ -169,14 +174,22 @@ private:
                 const auto elapsed=us(perf_start,end);
                 const double n=perf_frames;
                 const auto hooks=perf_readback_us+perf_window_us+perf_diag_us+perf_draw_us+perf_wait_us+perf_vblank_us;
+                // Resident set of the whole process, from /proc/self/statm.
+                long rss_pages=0;
+                if(FILE* f=std::fopen("/proc/self/statm","r")){long size=0;if(std::fscanf(f,"%ld %ld",&size,&rss_pages)!=2)rss_pages=0;std::fclose(f);}
+                const double rss_mb=double(rss_pages)*double(sysconf(_SC_PAGESIZE))/1048576.0;
                 std::fprintf(stderr,"D3D PERF frames=%u elapsed_ms=%.3f fps=%.2f frame_ms=%.3f readback_ms=%.3f window_ms=%.3f post_ms=%.3f"
-                    " draw_ms=%.3f draws=%.1f geom_ms=%.3f gpu_wait_ms=%.3f vblank_sleep_ms=%.3f guest_ms=%.3f copies=%u%s\n",
+                    " draw_ms=%.3f draws=%.1f geom_ms=%.3f gpu_wait_ms=%.3f vblank_sleep_ms=%.3f guest_ms=%.3f copies=%u"
+                    " tables_ms=%.3f push_ms=%.3f targets_ms=%.3f decl_ms=%.3f snap_ms=%.3f rss_mb=%.0f%s\n",
                     perf_frames,elapsed/1000.0,elapsed?n*1000000.0/elapsed:0.0,elapsed/1000.0/n,
                     perf_readback_us/1000.0/n,perf_window_us/1000.0/n,perf_diag_us/1000.0/n,
                     perf_draw_us/1000.0/n,perf_draws/n,perf_geom_us/1000.0/n,perf_wait_us/1000.0/n,perf_vblank_us/1000.0/n,
-                    elapsed>hooks?(elapsed-hooks)/1000.0/n:0.0,copy_calls,PreviewPerfCounters(backend).c_str());
+                    elapsed>hooks?(elapsed-hooks)/1000.0/n:0.0,copy_calls,
+                    perf_tables_us/1000.0/n,perf_push_us/1000.0/n,perf_targets_us/1000.0/n,perf_decl_us/1000.0/n,perf_snap_us/1000.0/n,rss_mb,
+                    PreviewPerfCounters(backend).c_str());
                 perf_start=end;perf_frames=0;perf_readback_us=perf_window_us=perf_diag_us=0;
                 perf_draw_us=perf_wait_us=perf_vblank_us=perf_geom_us=0;perf_draws=0;
+                perf_tables_us=perf_push_us=perf_targets_us=perf_decl_us=perf_snap_us=0;
             }
         }
         const bool compact_capture=std::getenv("HULK_COMPACT_REPORT")&&
@@ -1401,21 +1414,25 @@ private:
                     if(p&&mem_.IsCommitted(p,20))
                         for(unsigned i=0;i<5;++i)std::fprintf(stderr,"D3D TEXTURE %u +%02X=%08X\n",st,4*i,mem_.Read32(p+4*i));
                 }
-                live.bridge.SyncGuestDrawTables(cpu.eax,cpu.ecx,cpu.edx);
-                auto state=live.bridge.Snapshot();
+                {LiveD3dDevice::PerfScope p{live.perf_tables_us};live.bridge.SyncGuestDrawTables(cpu.eax,cpu.ecx,cpu.edx);}
+                // A full 46.8 KB state copy only for detailed captures; the
+                // failure dump below takes its own (part of 685086f, reverted
+                // with the crash that was later traced to XboxSignatureKey).
+                std::optional<gpu::State> captured;
+                if(full_capture)captured=live.bridge.Snapshot();
                 if(full_capture)for(unsigned i=0;i<16;++i){
-                    auto st=state.streams[i];
+                    auto st=captured->streams[i];
                     std::fprintf(stderr,"D3D STREAM %u vb=%08X stride=%u\n",i,st.vb,st.stride);
                     if(st.vb)for(unsigned j=0;j<3;++j)std::fprintf(stderr,"D3D VB %u +%02X=%08X\n",i,j*4,mem_.Read32(st.vb+j*4));
                 }
                 if(full_capture)for(unsigned i=gpu::kRsDeferredFirst;i<gpu::kRsMax;++i)
-                    std::fprintf(stderr,"D3D DRAW RS %u=%08X\n",i,state.rs[i]);
+                    std::fprintf(stderr,"D3D DRAW RS %u=%08X\n",i,captured->rs[i]);
                 if(full_capture)for(unsigned st=0;st<4;++st)for(unsigned i=0;i<gpu::kTssCount;++i)
-                    std::fprintf(stderr,"D3D DRAW TSS %u %u=%08X\n",st,i,state.tss[st][i]);
-                DrainLivePush(live);
-                SyncLiveTargets(live);
+                    std::fprintf(stderr,"D3D DRAW TSS %u %u=%08X\n",st,i,captured->tss[st][i]);
+                {LiveD3dDevice::PerfScope p{live.perf_push_us};DrainLivePush(live);}
+                {LiveD3dDevice::PerfScope p{live.perf_targets_us};SyncLiveTargets(live);}
                 uint32_t fvf=0;
-                try{fvf=live.bridge.SyncFixedDiffuseShader(dev,VulkanPreviewSelected());}
+                try{LiveD3dDevice::PerfScope p{live.perf_decl_us};fvf=live.bridge.SyncFixedDiffuseShader(dev,VulkanPreviewSelected());}
                 catch(const std::exception& ex){
                     // Collect mode: the bridge commits nothing on failure, so
                     // the draw can be skipped; the dump is printed once per reason.
@@ -1429,6 +1446,7 @@ private:
                         std::fprintf(stderr,"D3D DECLARATION FAILURE frame=%u draw=%u caller=%08X prim=%u args=%08X,%08X shader=%08X reason=%s\n",
                             live.diagnostic_swap_returns+1,live.diagnostic_draw_returns-live.draws_at_swap+1,
                             mem_.Read32(cpu.esp),Arg(cpu,0),Arg(cpu,1),Arg(cpu,2),ptr,ex.what());
+                        const auto fail_state=live.bridge.Snapshot(); // failure path only
                         if(ptr&&mem_.IsCommitted(ptr,0x114)){
                             std::fprintf(stderr,"D3D DECLARATION HEADER %08X %08X %08X %08X %08X\n",
                                 mem_.Read32(ptr),mem_.Read32(ptr+4),mem_.Read32(ptr+8),mem_.Read32(ptr+12),mem_.Read32(ptr+16));
@@ -1436,7 +1454,7 @@ private:
                                 auto a=ptr+0x14+16*i;
                                 std::fprintf(stderr,"D3D DECLARATION SLOT %u stream=%08X offset=%08X type=%08X extra=%08X vb=%08X stride=%u\n",
                                     i,mem_.Read32(a),mem_.Read32(a+4),mem_.Read32(a+8),mem_.Read32(a+12),
-                                    state.streams[i].vb,state.streams[i].stride);
+                                    fail_state.streams[i].vb,fail_state.streams[i].stride);
                             }
                         }
                     }
@@ -1455,7 +1473,9 @@ private:
                         indexed?Arg(cpu,1):Arg(cpu,2),indexed?Arg(cpu,2):0,VulkanPreviewSelected()?&prepared:nullptr);
                 }
                 if(live.TraceGraphics())std::fprintf(stderr,"D3D ORIGINAL GEOMETRY ASSEMBLED: fvf=%08X vertices=%u (not rendered)\n",fvf,vertices);
+                const auto snap_begin=LiveD3dDevice::PerfClock::now();
                 auto synced=live.bridge.Snapshot();
+                live.perf_snap_us+=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(LiveD3dDevice::PerfClock::now()-snap_begin).count());
                 if(full_capture)for(auto slot:{2,3,256}){
                     std::fprintf(stderr,"D3D DRAW MATRIX %u",slot);
                     for(auto v:synced.transforms[slot])std::fprintf(stderr," %08X",std::bit_cast<uint32_t>(v));

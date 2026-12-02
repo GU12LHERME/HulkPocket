@@ -667,3 +667,13 @@ Two sessions. The module was built on the PC (`pc_module.py`, 74 s) for the firs
   - an `OPEN FAIL C000003A` followed, the title confirming that the old save is gone;
   - the new save was created and written, and checked valid (`header_ok=1 sig_ok=1/1`).
 - **Audio.** The windows stay continuous for 240 s, including after both saves: `nonzero` about 100%, `silent_loops=0`, and disc reads continue. The earlier in-game silence after a save attempt is not reproduced; it coincided with the save flow failing.
+
+## Performance and memory: measuring the unexplained draw time (report e72ceb9)
+
+- **Heavy scenes.** The 10 slowest windows run at about 14 fps with about 550 draws per frame: draw_ms 45–48 and guest_ms 21–25 per frame.
+  - **Per frame inside draw_ms:** synchronous submits about 10 ms (12–15 submits, 7 forced by a full 64-draw batch); pipelines 2.6 ms; texture checks 1.8 ms; readbacks 1.3 ms; decodes 1.2 ms; shaders 0.6 ms.
+  - **Unattributed:** about 30 ms per frame, roughly 55 µs of CPU per draw.
+- **Phase timers.** The PERF line now splits draw_ms into `tables_ms` (SyncGuestDrawTables), `push_ms` (DrainLivePush), `targets_ms` (SyncLiveTargets), `decl_ms` (SyncFixedDiffuseShader) and `snap_ms` (the per-draw state snapshot). The rest is the Vulkan draw, covered by the core's `t_*` counters.
+- **Memory.** The PERF line now reports `rss_mb` (process resident set, `/proc/self/statm`) and the main Vulkan core's live `vk_buffer_mb` and `vk_image_mb`. The process reached 1.4 GB PSS and Android killed it in the background.
+  - **Suspect.** Each of the 63 extra batch slots keeps vertex and index buffers grown to its largest draw (up to 2 MiB each) and never shrinks them.
+- **One safe win.** The per-draw snapshot used only for detailed captures and the declaration-failure dump is now taken only on those paths. This is part of the 685086f copy reduction, which was reverted while the boot crash was blamed on it; the crash was later traced to XboxSignatureKey. The second per-draw snapshot (`synced`) stays, because it is used after the draw runs.
