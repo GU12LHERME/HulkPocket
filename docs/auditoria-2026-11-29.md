@@ -237,3 +237,11 @@ Não era save corrompido: o `XCalculateSignatureBegin` do XAPI lia a exportaçã
   - Depois de uma cutscene, 14 vozes tocam mas o mix sai zerado.
   - A janela de áudio agora mostra o pico em cada estágio do mixer, para achar onde o som zera.
 - **Módulo:** passa a ser gerado no PC (74 s), sem Termux.
+
+## Atualização — causa do "Damaged save game" (b8a3123)
+
+- **O save gravado é válido:** o tamanho no cabeçalho e a assinatura conferem, e a chave e a criptografia do kernel estão corretas.
+- **A causa:**
+  - O kernel convertia "fim da listagem" (STATUS_NO_MORE_FILES) no erro 317 em vez de 18.
+  - Com isso, o jogo via o fim da lista de saves como erro do disco. O resultado eram as linhas "Damaged save game" e o save que nunca sobrescrevia.
+- **Correção:** todos os status que o sistema de arquivos devolve agora têm o erro Win32 correto, com teste. Status sem tradução passam a aparecer no relatório.

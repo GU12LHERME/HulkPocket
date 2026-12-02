@@ -26,6 +26,7 @@
 #endif
 #include "xbe_kernel_calendar.h"
 #include <map>
+#include <set>
 #include <deque>
 #include <cstring>
 #include <cstdlib>
@@ -1884,10 +1885,26 @@ private:
                 Output(type,4);Output(out,v);Ret(cpu,5,0);return;
             }
             case 301: {
+                // Every status the file layer returns has its Win32 error
+                // (standard mapping). RP6 b8a3123: STATUS_NO_MORE_FILES fell
+                // to 317, so the title's save enumeration (0x002793b0) saw
+                // the end of the list as a drive error, not ERROR_NO_MORE_FILES
+                // (18): "Damaged save game" rows, and no overwrite.
                 Check(cpu,1);uint32_t result;
                 switch(Arg(cpu,0)) {
                     case 0: result=0;break;
                     case 0x102: result=1460;break;
+                    case 0x80000005u: result=234;break; // BUFFER_OVERFLOW -> MORE_DATA
+                    case 0x80000006u: result=18;break;  // NO_MORE_FILES
+                    case 0xc0000003u: result=87;break;  // INVALID_INFO_CLASS -> INVALID_PARAMETER
+                    case 0xc000000fu: result=2;break;   // NO_SUCH_FILE -> FILE_NOT_FOUND
+                    case 0xc0000033u: result=123;break; // OBJECT_NAME_INVALID -> INVALID_NAME
+                    case 0xc0000035u: result=183;break; // OBJECT_NAME_COLLISION -> ALREADY_EXISTS
+                    case 0xc000007fu: result=112;break; // DISK_FULL
+                    case 0xc00000bau: result=5;break;   // FILE_IS_A_DIRECTORY -> ACCESS_DENIED
+                    case 0xc0000101u: result=145;break; // DIRECTORY_NOT_EMPTY -> DIR_NOT_EMPTY
+                    case 0xc0000103u: result=267;break; // NOT_A_DIRECTORY -> DIRECTORY
+                    case 0xc000011fu: result=4;break;   // TOO_MANY_OPENED_FILES
                     case 0xc0000008u: result=6;break;
                     case 0xc000000du: result=87;break;
                     case 0xc0000011u: result=38;break;
@@ -1898,7 +1915,13 @@ private:
                     case 0xc000003au: result=3;break;
                     case 0xc0000043u: result=32;break;
                     case 0xc0000185u: result=1117;break;
-                    default: result=317;break;
+                    default:{
+                        result=317;
+                        static std::set<uint32_t> unmapped;
+                        if(unmapped.size()<64&&unmapped.insert(Arg(cpu,0)).second)
+                            std::fprintf(stderr,"KERNEL STATUS UNMAPPED status=%08X caller=%08X (RtlNtStatusToDosError -> 317)\n",Arg(cpu,0),mem_.Read32(cpu.esp));
+                        break;
+                    }
                 }
                 Ret(cpu,1,result);return;
             }

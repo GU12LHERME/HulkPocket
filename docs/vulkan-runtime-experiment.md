@@ -620,3 +620,15 @@ Two sessions. The module was built on the PC (`pc_module.py`, 74 s) for the firs
   - **Write lines.** Save writes now log `head` (the header), `tail` (the trailer prefix) and the size after writing. No other save bytes are logged.
   - **Report sections.** Writes, creations, deletions, sets of class 13 and checks go to "Retained save writes and checks", which keeps the first 2000 lines and is never evicted. The first 300 signature computations are kept as well.
   - **Test.** `test_xbe_kernel_session` checks the format check against a valid file, a corrupted trailer and a wrong header.
+
+## RP6 report b8a3123: root cause of "Damaged save game": STATUS_NO_MORE_FILES mapped to 317
+
+- **The save itself is valid.** The new host check shows the save created in this session at header 3072 = size (`header_ok=1`) with a valid block signature (`sig_ok=1/1`). The host HMAC equals the stored trailer and the guest's own digest (`DAB94833`), so XboxSignatureKey, the kernel SHA-1/HMAC exports and the file layer are correct.
+- **The cause.** The title's save enumeration "find next" (`0x002793b0`, which calls XFindNextSaveGame at 0x003565CA) treats a failed find as the normal end of the list only when GetLastError is 18 (ERROR_NO_MORE_FILES). Any other code becomes a drive error (facts from Thunderclap's notes).
+  - Our `NtQueryDirectoryFile` correctly ends a listing with STATUS_NO_MORE_FILES (0x80000006).
+  - `RtlNtStatusToDosError` (ordinal 301) had no entry for it and returned the default 317.
+  - So every listing ended in a drive error: the "Damaged save game" rows and a save flow that never reached a write.
+- **Fix.** Ordinal 301 now maps every status the file layer returns to its standard Win32 error: NO_MORE_FILES → 18, NO_SUCH_FILE → 2, OBJECT_NAME_COLLISION → 183, DIRECTORY_NOT_EMPTY → 145, FILE_IS_A_DIRECTORY → 5, NOT_A_DIRECTORY → 267, INVALID_INFO_CLASS → 87, TOO_MANY_OPENED_FILES → 4, BUFFER_OVERFLOW → 234, OBJECT_NAME_INVALID → 123, DISK_FULL → 112.
+  - **Unmapped statuses.** Any status still unmapped prints `KERNEL STATUS UNMAPPED` once, with its caller.
+  - **Test.** `test_xbe_kernel_session` checks the mappings.
+- **Audio.** The user hears in-game sound stop after a second save attempt, while cutscenes still have sound. The mixer windows stay non-zero throughout, so the mixer and output are producing audio. The silence matches the game's own state while its save flow sat in the drive error above. It is to be re-checked once the save flow completes.

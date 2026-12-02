@@ -193,6 +193,14 @@ int entry(X86Context* c,uint8_t* base,uint32_t addr,XbeKernelSession::Callback c
     assert(c->eax==0 && memory->Read32(0x10e20)==4 && memory->Read32(0x10e24)==1 && memory->Read32(0x10e28)==4);
     call(*c,base,cb,24,{7,0,0,0,0x10e28});assert(c->eax==0xc0000023u);
     call(*c,base,cb,301,{0xc0000034u});assert(c->eax==2);
+    // The file layer's statuses map to their Win32 errors; the end of a
+    // directory listing must read as ERROR_NO_MORE_FILES (18) for the
+    // title's save enumeration (RP6 b8a3123: it read 317).
+    for(auto [status,error]:std::initializer_list<std::pair<uint32_t,uint32_t>>{
+            {0x80000006u,18},{0xc000000fu,2},{0xc0000035u,183},{0xc0000101u,145},
+            {0xc00000bau,5},{0xc0000103u,267},{0xc0000003u,87},{0xc000011fu,4}}){
+        call(*c,base,cb,301,{status});assert(c->eax==error);
+    }
     call(*c,base,cb,127,{});assert(c->eax==3375000&&c->edx==0);
     call(*c,base,cb,125,{});uint64_t before=(uint64_t(c->edx)<<32)|c->eax;
     call(*c,base,cb,151,{100});
