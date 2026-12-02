@@ -251,3 +251,8 @@ Não era save corrompido: o `XCalculateSignatureBegin` do XAPI lia a exportaçã
 - **No vídeo:** apertar A sobre um save existente voltava direto para o menu de pausa.
 - **Causa:** para sobrescrever, o jogo primeiro apaga o save antigo. O Xbox apaga cada arquivo abrindo-o "dentro" da pasta já aberta, e o nosso kernel negava esse tipo de abertura.
 - **Correção:** essas aberturas agora são aceitas, restritas à mesma pasta e com as mesmas regras de nome. Há teste da sequência de exclusão do Xbox, e falhas de abertura no save passam a aparecer no relatório.
+
+## Atualização — save funcionando (e72ceb9)
+
+- Salvar, sobrescrever e carregar funcionam no RP6, confirmado pelo usuário e pelo relatório.
+- Nesta sessão o áudio ficou contínuo por 240 s, inclusive depois dos saves.

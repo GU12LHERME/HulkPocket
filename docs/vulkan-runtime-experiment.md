@@ -658,3 +658,12 @@ Two sessions. The module was built on the PC (`pc_module.py`, 74 s) for the firs
 - **Diagnostics.** Failed opens in the save tree, or relative to one of its handles, print `XBOX SAVE OPEN FAIL` with status, root, access, disposition, options and name. They are kept in "Retained save writes and checks".
 - **Test.** `test_xbe_kernel_session` reproduces XDeleteSaveGame's sequence (folder open for delete, relative entry open, basic-info set, disposition set, close, folder delete) and checks that relative escapes stay rejected.
 - **Audio.** This session ended about 30 s after start, so the new `disc_kb` and `silent_loops` fields did not reach the save attempt. To be re-checked once overwriting completes.
+
+## RP6 report e72ceb9: saving and overwriting work
+
+- **User report.** "O save está funcionando".
+- **Overwrite works as mode 3.** At 21.7 s and 29.5 s the title overwrote a save each time:
+  - the entries and the folder were deleted relative to the folder handle (`class=13`, `delete=1`);
+  - an `OPEN FAIL C000003A` followed, the title confirming that the old save is gone;
+  - the new save was created and written, and checked valid (`header_ok=1 sig_ok=1/1`).
+- **Audio.** The windows stay continuous for 240 s, including after both saves: `nonzero` about 100%, `silent_loops=0`, and disc reads continue. The earlier in-game silence after a save attempt is not reproduced; it coincided with the save flow failing.
