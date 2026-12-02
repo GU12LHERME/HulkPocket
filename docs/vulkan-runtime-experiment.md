@@ -632,3 +632,17 @@ Two sessions. The module was built on the PC (`pc_module.py`, 74 s) for the firs
   - **Unmapped statuses.** Any status still unmapped prints `KERNEL STATUS UNMAPPED` once, with its caller.
   - **Test.** `test_xbe_kernel_session` checks the mappings.
 - **Audio.** The user hears in-game sound stop after a second save attempt, while cutscenes still have sound. The mixer windows stay non-zero throughout, so the mixer and output are producing audio. The silence matches the game's own state while its save flow sat in the drive error above. It is to be re-checked once the save flow completes.
+
+## RP6 report 48a20ad: new saves work; overwrite chooses not to write; background audio stops
+
+- **New saves work.** The fix to RtlNtStatusToDosError removed the error path. The title created a second save, `9AF0D8325B4E` (SaveMeta 48 bytes, save.dat 3072), and the host check confirms its header and signature.
+- **Overwrite.** Selecting the existing "Move Tutorial" save runs, in order:
+  - read its SaveMeta;
+  - open `save.dat` read/write, then close it;
+  - reopen it read-only and verify block 0 (valid, `DAB94833`);
+  - close it and return to the list.
+
+  There is no write-mode open and no delete. In the facts for `0x00279630` this is the read-only (`writable=false`) path, so the title decides not to write before any file call. The file layer reports nothing wrong. What the title shows on screen at that point is the missing piece.
+- **Audio.** Until about 80 s the mix is continuous (`nonzero=100%`). After the save attempt it drops to 10–28%: short sounds still play, but the continuous background stops, while cutscenes keep their sound. Since this title streams background sound into a looping buffer from the disc, the likely cause is a streaming thread that stopped refilling.
+  - **Audio windows now report** `loops` and `silent_loops` (playing looping voices that rendered only zero samples all window), `disc_kb` (disc bytes read in the window) and `wall`, a process clock in seconds.
+  - **Save lines** carry `t=` on the same clock, so a save attempt can be lined up with the window where the background stopped and with disc reads stopping.

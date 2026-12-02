@@ -94,7 +94,7 @@ class XbeDiscFiles {
     void SaveLine(const std::string& text){
         if(save_lines_>=kSaveLineBudget)return;
         if(++save_lines_==kSaveLineBudget){std::fprintf(stderr,"XBOX SAVE TRACE budget reached\n");return;}
-        std::fprintf(stderr,"XBOX SAVE %s\n",text.c_str());
+        std::fprintf(stderr,"XBOX SAVE %s t=%.1f\n",text.c_str(),ReportSeconds());
     }
     // Host check of the title's save format, on every open and written close
     // of a file named save.dat (facts from Thunderclap's notes on
@@ -706,6 +706,7 @@ public:
         do{n=pread(f.fd,mem_.Base()+buf,len,static_cast<off_t>(pos));}while(n<0&&errno==EINTR);
         if(n<0)return Finish(iosb,0xc0000185u);
         f.pos=uint64_t(pos)+uint64_t(n);
+        if(!f.partition1)disc_read_bytes.fetch_add(uint64_t(n),std::memory_order_relaxed);
         if(f.partition1)SaveLine("READ h="+Hex(h)+" leaf="+f.leaf+" offset="+std::to_string(pos)+" requested="+std::to_string(len)+
                                  " got="+std::to_string(n));
         return Finish(iosb,n?0:0xc0000011u,static_cast<uint32_t>(n));

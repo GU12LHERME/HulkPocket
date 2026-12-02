@@ -2,6 +2,7 @@
 #include "xbe_kernel_pool.h"
 #include "hulk_audio_queue.h"
 #include "hulk_android_audio.h"
+#include "hulk_trace_sample.h"
 #include "hulk_sound_spatial.h"
 #include "hulk_sound_reverb.h"
 #include <memory>
@@ -74,6 +75,7 @@ private:
         bool locked=false;
         uint32_t lock_ptr=0,lock_bytes=0,lock_ptr2=0,lock_bytes2=0;
         uint64_t phase=0;
+        uint64_t window_frames=0,window_nonzero=0; // decoded frames this audio window
     };
     std::map<uint32_t,Voice> voices_;
     struct Packet {uint32_t data,bytes,completed,status,context;};
@@ -148,7 +150,7 @@ private:
     // Ten-second audio windows for the report: when sound stops, they show
     // whether voices stopped playing, streams starved of packets, or the
     // output underran (RP6 acaf843: audio went silent, cause unknown).
-    uint64_t window_rendered_=0,window_nonzero_=0,window_completed_=0;
+    uint64_t window_rendered_=0,window_nonzero_=0,window_completed_=0,window_disc_=0;
     // Per-stage peaks (RP6 2cdfbb6: after a cutscene 14 voices played and
     // the mix was 0% nonzero). source: decoded samples; gain: after
     // volume and headroom; panned: after 3D gains or mix-bin routing;
@@ -164,8 +166,19 @@ private:
     uint32_t window_underrun_=0;
     unsigned HeadroomBins()const{unsigned n=0;for(auto h:bin_headroom_)n+=h!=0;return n;}
     void AudioWindow(){
-        unsigned playing=0,active=0;size_t packets=0;
-        for(const auto& item:voices_){const auto& v=item.second;if(v.playing&&!v.paused&&!v.sync&&!v.locked)++playing;}
+        unsigned playing=0,active=0,loops=0,silent_loops=0;size_t packets=0;
+        for(auto& item:voices_){
+            auto& v=item.second;
+            if(v.playing&&!v.paused&&!v.sync&&!v.locked){
+                ++playing;
+                // A looping voice that rendered only zero samples all window:
+                // its buffer is not being refilled (a stalled streamer).
+                if(v.loop){++loops;if(v.window_frames&&!v.window_nonzero)++silent_loops;}
+            }
+            v.window_frames=v.window_nonzero=0;
+        }
+        const uint64_t disc=disc_read_bytes.load(std::memory_order_relaxed);
+        const uint64_t disc_kb=(disc-window_disc_)/1024;window_disc_=disc;
         for(const auto& item:streams_){
             const auto& v=item.second;packets+=v.packets.size();
             if(!v.paused&&!v.sync&&!v.packets.empty())++active;
@@ -175,12 +188,14 @@ private:
         if(android_audio_){const auto total=android_audio_->queue.Underrun();underrun=total-window_underrun_;window_underrun_=total;}
 #endif
         std::fprintf(stderr,"HULK AUDIO WINDOW t=%llus voices=%zu playing=%u streams=%zu streaming=%u packets=%zu completed=%llu nonzero=%llu%% underrun=%u output=%u"
-            " peaks source=%.0f gain=%.0f panned=%.0f mix=%.0f out=%.0f nonfinite=%llu min_gain=%.4f bins=%u reverb=%u\n",
+            " peaks source=%.0f gain=%.0f panned=%.0f mix=%.0f out=%.0f nonfinite=%llu min_gain=%.4f bins=%u reverb=%u"
+            " loops=%u silent_loops=%u disc_kb=%llu wall=%.1f\n",
             static_cast<unsigned long long>(rendered_/kRate),voices_.size(),playing,streams_.size(),active,packets,
             static_cast<unsigned long long>(window_completed_),
             static_cast<unsigned long long>(window_rendered_?window_nonzero_*100/window_rendered_:0),underrun,unsigned(output_!=nullptr),
             double(window_peak_[0]),double(window_peak_[1]),double(window_peak_[2]),double(window_peak_[3]),double(window_peak_[4]),
-            static_cast<unsigned long long>(window_nonfinite_),double(window_min_gain_),HeadroomBins(),unsigned(reverb_!=nullptr));
+            static_cast<unsigned long long>(window_nonfinite_),double(window_min_gain_),HeadroomBins(),unsigned(reverb_!=nullptr),
+            loops,silent_loops,static_cast<unsigned long long>(disc_kb),ReportSeconds());
         window_rendered_=window_nonzero_=window_completed_=0;
         window_peak_={};window_nonfinite_=0;window_min_gain_=-1;
     }
@@ -803,15 +818,16 @@ public:
                     audio::DecodeXboxAdpcm(data+cached*v.fmt.align,v.fmt.align,v.fmt.channels,
                         decoded.data(),size_t(64)*v.fmt.channels);
                 }
-                std::array<float,2> sample{};
+                std::array<float,2> sample{};bool nonzero_frame=false;
                 for(unsigned ch=0;ch<2;++ch){
                     unsigned c=std::min(ch,v.fmt.channels-1);int16_t value=0;
                     if(v.fmt.tag==0x69)value=decoded[(frame%64)*v.fmt.channels+c];
                     else if(v.fmt.bits==8)value=int16_t((int(data[frame*v.fmt.align+c])-128)*256);
                     else std::memcpy(&value,data+frame*v.fmt.align+2*c,2);
-                    Peak(0,float(value));
+                    Peak(0,float(value));if(value)nonzero_frame=true;
                     sample[ch]=float(value)*v.gain*v.headroom;
                 }
+                ++v.window_frames;if(nonzero_frame)++v.window_nonzero;
                 Peak(1,sample[0]);Peak(1,sample[1]);
                 sample[0]*=spatial_gains.left;sample[1]*=spatial_gains.right;
                 if(v.is3d&&v.space.live.mode!=2){
