@@ -153,6 +153,10 @@ private:
         // frame of draw time no counter explained). The rest of draw_ms is
         // the Vulkan draw itself (its t_* counters) and diagnostics.
         uint64_t perf_tables_us=0,perf_push_us=0,perf_targets_us=0,perf_decl_us=0,perf_snap_us=0;
+        // The whole bridge replay of a live draw (bridge validation and
+        // translation plus the core draw, t_coredraw_ms). RP6 8f91fa0: about
+        // 18 ms per frame sat between the pre-draw phases and the core draw.
+        uint64_t perf_replay_us=0;
         unsigned perf_frames=0,perf_draws=0;
         struct PerfScope {
             uint64_t& sink;PerfClock::time_point begin=PerfClock::now();
@@ -180,16 +184,16 @@ private:
                 const double rss_mb=double(rss_pages)*double(sysconf(_SC_PAGESIZE))/1048576.0;
                 std::fprintf(stderr,"D3D PERF frames=%u elapsed_ms=%.3f fps=%.2f frame_ms=%.3f readback_ms=%.3f window_ms=%.3f post_ms=%.3f"
                     " draw_ms=%.3f draws=%.1f geom_ms=%.3f gpu_wait_ms=%.3f vblank_sleep_ms=%.3f guest_ms=%.3f copies=%u"
-                    " tables_ms=%.3f push_ms=%.3f targets_ms=%.3f decl_ms=%.3f snap_ms=%.3f rss_mb=%.0f%s\n",
+                    " tables_ms=%.3f push_ms=%.3f targets_ms=%.3f decl_ms=%.3f snap_ms=%.3f replay_ms=%.3f rss_mb=%.0f%s\n",
                     perf_frames,elapsed/1000.0,elapsed?n*1000000.0/elapsed:0.0,elapsed/1000.0/n,
                     perf_readback_us/1000.0/n,perf_window_us/1000.0/n,perf_diag_us/1000.0/n,
                     perf_draw_us/1000.0/n,perf_draws/n,perf_geom_us/1000.0/n,perf_wait_us/1000.0/n,perf_vblank_us/1000.0/n,
                     elapsed>hooks?(elapsed-hooks)/1000.0/n:0.0,copy_calls,
-                    perf_tables_us/1000.0/n,perf_push_us/1000.0/n,perf_targets_us/1000.0/n,perf_decl_us/1000.0/n,perf_snap_us/1000.0/n,rss_mb,
+                    perf_tables_us/1000.0/n,perf_push_us/1000.0/n,perf_targets_us/1000.0/n,perf_decl_us/1000.0/n,perf_snap_us/1000.0/n,perf_replay_us/1000.0/n,rss_mb,
                     PreviewPerfCounters(backend).c_str());
                 perf_start=end;perf_frames=0;perf_readback_us=perf_window_us=perf_diag_us=0;
                 perf_draw_us=perf_wait_us=perf_vblank_us=perf_geom_us=0;perf_draws=0;
-                perf_tables_us=perf_push_us=perf_targets_us=perf_decl_us=perf_snap_us=0;
+                perf_tables_us=perf_push_us=perf_targets_us=perf_decl_us=perf_snap_us=perf_replay_us=0;
             }
         }
         const bool compact_capture=std::getenv("HULK_COMPACT_REPORT")&&
@@ -1512,7 +1516,7 @@ private:
                     // nonzero-view Vulkan draws. The bridge validates the
                     // captured declaration, primitive, states and resources.
                     collect_log.SetFrame(live.diagnostic_swap_returns+1);
-                    try{live.bridge.ReplayCapturedShaderDiagnostic(Arg(cpu,0),start,count,indices,true,&prepared);}
+                    try{LiveD3dDevice::PerfScope p{live.perf_replay_us};live.bridge.ReplayCapturedShaderDiagnostic(Arg(cpu,0),start,count,indices,true,&prepared);}
                     catch(const std::exception& ex){
                         const auto collected=collect_log.Record("draw",ex.what());
                         if(collected==CollectLog::Result::Repeat){Ret(cpu,3,0);return;}

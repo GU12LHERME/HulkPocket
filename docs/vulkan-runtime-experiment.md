@@ -689,3 +689,14 @@ Two sessions. The module was built on the PC (`pc_module.py`, 74 s) for the firs
   - **Untimed:** about 17 ms. `t_coredraw_ms` (the whole core `Draw()` call) now measures it, to separate core recording from bridge-side work.
   - **Guest code:** 23–30 ms per frame.
 - **Batches.** `BatchLimit` goes from 64 to 256. About 13 submits per frame cost about 10 ms, roughly 0.77 ms each, mostly fixed submit and wait latency, and 7 of them were forced by a full batch. The previous increase (16 to 64, d70d99d) halved submits. The extra cost is about 1.8 MB of uniform buffers and 192 more descriptor sets; slot vertex and index buffers still grow lazily.
+
+## RP6 report 8f91fa0: 256-draw batches, +19% fps in heavy scenes
+
+- **Heavy windows (≥450 draws per frame), 79fa55d vs 8f91fa0:**
+  - fps 14.9 → 17.7; slowest-10% windows 14.3 → 17.2;
+  - draw_ms 43.2 → 35.3;
+  - submits per frame 11.1 → 6.6, of which forced by a full batch 6.0 → 1.0.
+  - Submit time fell only from 8.7 to 7.5 ms: each remaining submit now waits for more GPU work, and most remaining submits are readback and target flushes, not full batches.
+- **Where draw time goes now.** The core `Draw()` (`t_coredraw_ms`) costs 10.6 ms per frame and the pre-draw phases 6.8 ms, which leaves about 18 ms per frame outside both.
+  - **New timer.** `replay_ms` times the bridge replay of each live draw (`ReplayCapturedShaderDiagnostic`, including the core draw), so `replay_ms - t_coredraw_ms` is the bridge-side validation and translation.
+  - **Known per-draw cost there.** A full 46.8 KB state copy (`auto replay=state_`, then filtered) is made per draw; reducing it is the next candidate once measured.
