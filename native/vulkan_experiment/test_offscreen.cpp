@@ -744,6 +744,15 @@ int main(int argc,char** argv){
         if(f.pending_draws||f.queue_submissions!=submits+1)
             throw std::runtime_error("Vulkan batch limit failed");
         Expect("bounded batch final color",f.Pixel(32,32),{0,255,0,255});
+        // Every slot now contains the current base descriptors. Reusing
+        // them after the fence with identical bindings needs no copies.
+        const auto descriptor_copies=f.descriptor_copies,descriptor_calls=f.descriptor_copy_calls;
+        f.Draw(argv[1],false,false,false);
+        f.Draw(argv[1],false,false,false);
+        f.FlushBatch();
+        if(f.descriptor_copies!=descriptor_copies||f.descriptor_copy_calls!=descriptor_calls)
+            throw std::runtime_error("Unchanged idle descriptor slots recopied");
+        Expect("reused descriptor slots",f.Pixel(32,32),{0,255,0,255});
         // Clear-only readback, interleaved draw/clear ordering and bounded
         // clear count: do not conflate cleared attachments with empty work.
         submits=f.queue_submissions;

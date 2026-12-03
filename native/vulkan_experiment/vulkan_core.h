@@ -141,6 +141,22 @@ struct VulkanCore{
     // One descriptor set per batch slot; `set` holds the current bindings and
     // is copied into the slot's set when a draw is recorded.
     std::array<VkDescriptorSet,BatchLimit> slot_sets{};
+    // Slots are reused only after synchronous FlushBatch; revision equality
+    // means that this binding still denotes the same live descriptor. Every
+    // base-set write advances its binding, including replacement after eviction.
+    std::array<uint64_t,10> descriptor_revisions{};
+    std::array<std::array<uint64_t,10>,BatchLimit> slot_descriptor_revisions{};
+    uint64_t descriptor_copies=0,descriptor_copy_calls=0;
+    std::map<VkFormat,VkFormatProperties> format_properties;
+    const VkFormatProperties& FormatProperties(VkFormat format){
+        auto [it,inserted]=format_properties.try_emplace(format);
+        if(inserted)vkGetPhysicalDeviceFormatProperties(physical,format,&it->second);
+        return it->second;
+    }
+    void WriteDescriptor(const VkWriteDescriptorSet& wr){
+        vkUpdateDescriptorSets(dev,1,&wr,0,nullptr);
+        ++descriptor_revisions.at(wr.dstBinding);
+    }
     // Cumulative host time per draw sub-phase (microseconds) for PERF lines.
     uint64_t us_submit=0,us_decode=0,us_shader=0,us_pipeline=0;
     uint64_t us_draw=0; // whole Draw() call, including the sub-phases above
@@ -418,6 +434,7 @@ struct VulkanCore{
             if(i<2)x.pBufferInfo=&ub[i];else x.pImageInfo=i<6?&im[i-2]:&sm;
         }
         vkUpdateDescriptorSets(dev,writes.size(),writes.data(),0,nullptr);
+        descriptor_revisions.fill(1);
     }
     // Independent same-extent depth attachments, modeled after SCDA's
     // per-address targets. Keep parked images alive until destruction.
@@ -430,7 +447,7 @@ struct VulkanCore{
         if(!next.image){
             if(uint64_t(W)*H*8*DepthSlots>128ull*1024*1024)
                 throw std::invalid_argument("Vulkan depth attachment pool exceeds bound");
-            VkFormatProperties properties{};vkGetPhysicalDeviceFormatProperties(physical,depth_format,&properties);
+            const auto& properties=FormatProperties(depth_format);
             if(!(properties.optimalTilingFeatures&VK_FORMAT_FEATURE_TRANSFER_DST_BIT))
                 throw std::invalid_argument("Vulkan depth attachment initialization unavailable");
             const VkImageAspectFlags aspect=VK_IMAGE_ASPECT_DEPTH_BIT|VK_IMAGE_ASPECT_STENCIL_BIT;
@@ -512,7 +529,7 @@ struct VulkanCore{
         ci.mipLodBias=effective_bias;ci.minLod=float(lod);ci.maxLod=key[4]?float(key[5]-1):ci.minLod;
         ci.anisotropyEnable=aniso>1.f;ci.maxAnisotropy=aniso;
         if(shadow){
-            VkFormatProperties properties{};vkGetPhysicalDeviceFormatProperties(physical,tex_depth_snapshot[stage]?depth_format:VK_FORMAT_D32_SFLOAT,&properties);
+            const auto& properties=FormatProperties(tex_depth_snapshot[stage]?depth_format:VK_FORMAT_D32_SFLOAT);
             if(!(properties.optimalTilingFeatures&VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT))
                 ci.minFilter=ci.magFilter=VK_FILTER_NEAREST;
             ci.compareEnable=VK_TRUE;ci.compareOp=static_cast<VkCompareOp>(compare);
@@ -543,7 +560,7 @@ struct VulkanCore{
         VkDescriptorImageInfo im{next,VK_NULL_HANDLE,VK_IMAGE_LAYOUT_UNDEFINED};
         VkWriteDescriptorSet wr{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};wr.dstSet=set;wr.dstBinding=6+stage;
         wr.descriptorCount=1;wr.descriptorType=VK_DESCRIPTOR_TYPE_SAMPLER;wr.pImageInfo=&im;
-        vkUpdateDescriptorSets(dev,1,&wr,0,nullptr);
+        WriteDescriptor(wr);
         stage_samplers[stage]=next;stage_sampler_keys[stage]=key;
     }
     // Snapshot the finished color image into a separate sampled image.
@@ -574,7 +591,7 @@ struct VulkanCore{
         VkDescriptorImageInfo im{VK_NULL_HANDLE,texture.view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         VkWriteDescriptorSet wr{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};wr.dstSet=set;wr.dstBinding=2+stage;
         wr.descriptorCount=1;wr.descriptorType=VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;wr.pImageInfo=&im;
-        vkUpdateDescriptorSets(dev,1,&wr,0,nullptr);
+        WriteDescriptor(wr);
     }
     // Sample an already rendered D24S8 backing without guest readback.
     // Use a separate sampled image to preserve the source's attachment
@@ -615,7 +632,7 @@ struct VulkanCore{
         VkDescriptorImageInfo im{VK_NULL_HANDLE,texture.view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         VkWriteDescriptorSet wr{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};wr.dstSet=set;wr.dstBinding=2+stage;
         wr.descriptorCount=1;wr.descriptorType=VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;wr.pImageInfo=&im;
-        vkUpdateDescriptorSets(dev,1,&wr,0,nullptr);
+        WriteDescriptor(wr);
     }
     // Vulkan copies each aspect in its own buffer representation. Xbox
     // LIN_D24S8 instead stores depth in bits 31:8 and stencil in bits 7:0
@@ -666,10 +683,11 @@ struct VulkanCore{
         return packed;
     }
     void BindCachedTexture(unsigned stage,CachedTexture& e){
+        if(stage_cached[stage]==&e){e.used=++texture_cache_tick;return;}
         VkDescriptorImageInfo im{VK_NULL_HANDLE,e.image.view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         VkWriteDescriptorSet wr{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};wr.dstSet=set;wr.dstBinding=2+stage;
         wr.descriptorCount=1;wr.descriptorType=VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;wr.pImageInfo=&im;
-        vkUpdateDescriptorSets(dev,1,&wr,0,nullptr);
+        WriteDescriptor(wr);
         tex_width[stage]=e.width;tex_height[stage]=e.height;tex_levels[stage]=e.levels;tex_cube[stage]=e.cube;
         tex_depth[stage]=e.depth;tex_rect[stage]=e.rect;tex_shadow[stage]=0;tex_depth_snapshot[stage]=false;
         // The owned per-stage image is no longer bound; never short-circuit a
@@ -710,7 +728,7 @@ struct VulkanCore{
         if(shadow){
             if(desc.depth!=1||desc.cube||desc.levels!=1||palette)
                 throw std::invalid_argument("Unsupported Xbox depth texture shape");
-            VkFormatProperties properties{};vkGetPhysicalDeviceFormatProperties(physical,VK_FORMAT_D32_SFLOAT,&properties);
+            const auto& properties=FormatProperties(VK_FORMAT_D32_SFLOAT);
             if(!(properties.optimalTilingFeatures&VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)||
                !(properties.optimalTilingFeatures&VK_FORMAT_FEATURE_TRANSFER_DST_BIT))
                 throw std::invalid_argument("Vulkan D32 sampled depth upload unavailable");
@@ -832,7 +850,7 @@ struct VulkanCore{
         VkDescriptorImageInfo im{VK_NULL_HANDLE,texture.view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         VkWriteDescriptorSet wr{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};wr.dstSet=set;wr.dstBinding=2+stage;
         wr.descriptorCount=1;wr.descriptorType=VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;wr.pImageInfo=&im;
-        vkUpdateDescriptorSets(dev,1,&wr,0,nullptr);
+        WriteDescriptor(wr);
         stage_cached[stage]=nullptr;
         last_pixels[stage]=std::move(pixels);remember();++texture_uploads;
     }
@@ -1033,7 +1051,7 @@ struct VulkanCore{
                 throw std::invalid_argument("No matching probe shader for Xbox declaration");
             plan=hulkpocket::vkexp::PlanVertices(*guest,limits);
             for(const auto& a:plan.attributes){
-                VkFormatProperties fp{};vkGetPhysicalDeviceFormatProperties(physical,a.format,&fp);
+                const auto& fp=FormatProperties(a.format);
                 if(!(fp.bufferFeatures&VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT))throw std::invalid_argument("GPU vertex format unavailable");
                 const auto expected=a.location==0?VK_FORMAT_R32G32B32_SFLOAT:a.location==9?VK_FORMAT_R32G32_SFLOAT:packed?VK_FORMAT_R32_UINT:VK_FORMAT_B8G8R8A8_UNORM;
                 if(!dynamic&&a.format!=expected)throw std::invalid_argument("Probe shader input format mismatch");
@@ -1129,14 +1147,21 @@ struct VulkanCore{
         // and later rebinds of `set` never alter draws already recorded.
         {
             std::array<VkCopyDescriptorSet,10> copies{};
+            uint32_t count=0;
+            auto& revisions=slot_descriptor_revisions[slot];
             for(uint32_t i=0;i<10;++i){
-                auto& c=copies[i];c.sType=VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET;
+                if(revisions[i]==descriptor_revisions[i])continue;
+                auto& c=copies[count++];c.sType=VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET;
                 c.srcSet=set;c.srcBinding=i;c.dstSet=slot_sets[slot];c.dstBinding=i;c.descriptorCount=1;
             }
-            vkUpdateDescriptorSets(dev,0,nullptr,uint32_t(copies.size()),copies.data());
+            if(count){
+                vkUpdateDescriptorSets(dev,0,nullptr,count,copies.data());
+                revisions=descriptor_revisions;
+                descriptor_copies+=count;++descriptor_copy_calls;
+            }
         }
         vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,pipeline_layout,0,1,&slot_sets[slot],2,offsets);
-        VkDeviceSize offset=0;vkCmdBindVertexBuffers(cmd,0,1,&draw_verts.b,&offset);
+        if(!guest){VkDeviceSize offset=0;vkCmdBindVertexBuffers(cmd,0,1,&draw_verts.b,&offset);}
         if(guest){
             std::array<VkBuffer,16> buffers{};buffers.fill(draw_verts.b);
             vkCmdBindVertexBuffers(cmd,0,guest->buffer_count,buffers.data(),plan.offsets.data());
