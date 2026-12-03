@@ -46,6 +46,26 @@ class VulkanBridgeBackend final:public gpu::Backend {
     std::map<std::pair<uint32_t,uint32_t>,AuxTarget> aux_;
     AuxTarget* active_aux_=nullptr;
     uint64_t aux_entries_=0;
+    struct CopiedColor {uint32_t address=0,pitch=0,width=0,height=0;uint64_t serial=0;};
+    std::array<CopiedColor,16> copied_colors_{};unsigned copied_next_=0;
+    bool TryGpuColorTexture(VulkanCore& dst,const gpu::TextureDesc& d,unsigned stage,uint32_t palette){
+        if(!shared_device_||palette||!d.linear||d.format!=0x12||d.cube||d.depth!=1||d.levels!=1)return false;
+        auto use=[&](VulkanCore& source){
+            if(&source==&dst||!source.MatchesGuestColor(d))return false;
+            dst.SnapshotColorTextureFrom(source,stage);return true;
+        };
+        if(target_.header&&address_==d.data&&pitch_==d.pitch&&use(core_))return true;
+        for(auto& [extent,a]:aux_)if(a.core&&a.target.header&&a.address==d.data&&a.pitch==d.pitch&&use(*a.core))return true;
+        // Full exact CopyRects from the current main image. A new main
+        // generation, partial copy, CPU change or address reuse falls back
+        // to the ordinary checked decoder. No deferred guest writeback.
+        for(const auto& c:copied_colors_)if(c.serial&&c.serial==core_.color_serial&&c.address==d.data&&c.pitch==d.pitch&&
+            c.width==d.width&&c.height==d.height){
+            if(&core_==&dst){if(!core_.MatchesGuestColor(d))return false;dst.SnapshotColorTextureFrom(core_,stage);return true;}
+            return use(core_);
+        }
+        return false;
+    }
     bool AuxExtent(const gpu::Surface& s,gpu::TextureDesc& d)const{
         return s.header&&gpu::DescribeSurface(s,d)&&d.linear&&d.format==0x12&&d.depth==1&&d.levels==1&&
                d.width&&d.height&&(d.width!=core_.W||d.height!=core_.H)&&d.width<=core_.W&&d.height<=core_.H&&
@@ -132,7 +152,7 @@ class VulkanBridgeBackend final:public gpu::Backend {
                 throw std::logic_error("Vulkan auxiliary target sampled while rendering to it");
             if(DepthOverlap(t.data,bytes))throw std::logic_error("Vulkan depth texture on auxiliary target unsupported");
             uint32_t palette=s.palettes[i]?gpu::PhysicalResourceAddress(gpu::ReadGuest32(uint64_t(s.palettes[i])+4)):0;
-            c.UploadGuestTexture(s.textures[i],i,palette);
+            if(!TryGpuColorTexture(c,t,i,palette))c.UploadGuestTexture(s.textures[i],i,palette);
             c.SetSampler(i,s);
         }
         c.Draw({},false,false,false,false,&s,false,&as,true,true,true);
@@ -360,7 +380,7 @@ public:
                 core_.SnapshotColorTexture(i);
             }else{
                 uint32_t palette=s.palettes[i]?gpu::PhysicalResourceAddress(gpu::ReadGuest32(uint64_t(s.palettes[i])+4)):0;
-                core_.UploadGuestTexture(s.textures[i],i,palette);
+                if(!TryGpuColorTexture(core_,d,i,palette))core_.UploadGuestTexture(s.textures[i],i,palette);
             }
             core_.SetSampler(i,s);
         }
@@ -428,6 +448,11 @@ public:
             std::memcpy(dest+size_t(r.dy+y)*b.pitch+size_t(r.dx)*4,
                         source+size_t(r.y+y)*a.pitch+size_t(r.x)*4,size_t(r.w)*4);
         if(to_target)core_.ReplaceColor(dest,b.pitch);
+        if(shared_device_&&from_target&&!to_target&&regions.size()==1&&a.width==b.width&&a.height==b.height){
+            const auto& r=regions.front();
+            if(!r.x&&!r.y&&!r.dx&&!r.dy&&r.w==a.width&&r.h==a.height)
+                copied_colors_[copied_next_++%copied_colors_.size()]={b.data,b.pitch,b.width,b.height,core_.color_serial};
+        }
     }
     // Cumulative cache and submission counters for the compact PERF report.
     std::string PerfCounters()const{
@@ -437,6 +462,7 @@ public:
         // Keep legacy main-core fields for comparisons; total fields include every live auxiliary core.
         uint64_t submits=0,batches=0,reads=0,depth_reads=0,decodes=0,tex_hits=0,raw_hits=0,evictions=0;
         uint64_t buffer_bytes=0,image_bytes=0,reserved=0,blocks=0,host_tex=0,desc_copies=0,desc_calls=0,entries=0;
+        uint64_t gpu_copies=0,gpu_reuses=0,gpu_bytes=0,guest_mismatches=0,mirror_bytes=0;
         std::set<const VulkanDeviceContext*> devices;
         auto collect=[&](const VulkanCore& c){
             submits+=c.queue_submissions;batches+=c.draw_batches;reads+=c.readback_copies;depth_reads+=c.depth_readback_copies;
@@ -444,10 +470,12 @@ public:
             buffer_bytes+=c.buffer_bytes;image_bytes+=c.image_bytes;
             if(devices.insert(c.context.get()).second){reserved+=c.context->images.ReservedBytes();blocks+=c.context->images.BlockCount();}
             host_tex+=c.TextureHostCapacity();entries+=c.texture_cache.size();desc_copies+=c.descriptor_copies;desc_calls+=c.descriptor_copy_calls;
+            gpu_copies+=c.gpu_color_copies;gpu_reuses+=c.gpu_color_reuses;gpu_bytes+=c.gpu_color_bytes;
+            guest_mismatches+=c.gpu_color_guest_mismatches;mirror_bytes+=c.packed_guest_mirror.capacity();
         };
         collect(core_);
         for(const auto& [extent,a]:aux_)if(a.core)collect(*a.core);
-        char line[1800];
+        char line[2400];
         std::snprintf(line,sizeof(line),
             " vk_submits=%llu batches=%llu shaders=%zu/%zu/%zu pipelines=%llu/%llu tex_decodes=%llu tex_cache=%llu/%llu raw_hits=%llu samplers=%llu/%llu"
             " t_submit_ms=%.1f t_decode_ms=%.1f t_shader_ms=%.1f t_pipeline_ms=%.1f aux_targets=%zu aux_entries=%llu"
@@ -456,7 +484,7 @@ public:
             " vk_total_submits=%llu vk_total_batches=%llu vk_total_color_reads=%llu vk_total_depth_reads=%llu"
             " vk_total_tex_decodes=%llu vk_total_tex_hits=%llu vk_total_raw_hits=%llu vk_total_tex_evictions=%llu"
             " vk_total_buffer_mb=%.1f vk_total_image_req_mb=%.1f vk_total_image_reserved_mb=%.1f vk_total_image_blocks=%llu"
-            " vk_total_texture_host_mb=%.1f vk_total_texture_entries=%llu vk_total_descriptor_copies=%llu vk_total_descriptor_copy_calls=%llu vk_devices=%zu",
+            " vk_total_texture_host_mb=%.1f vk_total_texture_entries=%llu vk_total_descriptor_copies=%llu vk_total_descriptor_copy_calls=%llu vk_devices=%zu vk_gpu_color_copies=%llu vk_gpu_color_reuses=%llu vk_gpu_color_bytes=%llu vk_gpu_color_guest_mismatches=%llu vk_color_mirror_bytes=%llu",
             (unsigned long long)core_.queue_submissions,(unsigned long long)core_.draw_batches,
             core_.shaders.Compiled(),core_.shaders.Hits(),core_.shaders.Evicted(),
             (unsigned long long)core_.pipeline_creates,(unsigned long long)core_.pipeline_hits,
@@ -472,7 +500,8 @@ public:
             (unsigned long long)submits,(unsigned long long)batches,(unsigned long long)reads,(unsigned long long)depth_reads,
             (unsigned long long)decodes,(unsigned long long)tex_hits,(unsigned long long)raw_hits,(unsigned long long)evictions,
             buffer_bytes/1048576.0,image_bytes/1048576.0,reserved/1048576.0,(unsigned long long)blocks,
-            host_tex/1048576.0,(unsigned long long)entries,(unsigned long long)desc_copies,(unsigned long long)desc_calls,devices.size());
+            host_tex/1048576.0,(unsigned long long)entries,(unsigned long long)desc_copies,(unsigned long long)desc_calls,devices.size(),(unsigned long long)gpu_copies,(unsigned long long)gpu_reuses,
+             (unsigned long long)gpu_bytes,(unsigned long long)guest_mismatches,(unsigned long long)mirror_bytes);
         return line;
     }
     std::array<uint8_t,4> ReadPixel(uint32_t x,uint32_t y){if(!core_.frame_valid||x>=core_.W||y>=core_.H)throw std::out_of_range("Invalid Vulkan pixel read");return core_.Pixel(x,y);}

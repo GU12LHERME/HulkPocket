@@ -66,6 +66,7 @@ struct VulkanDeviceContext{
     VkPhysicalDeviceMemoryProperties mem{};
     VkPhysicalDeviceLimits limits{};
     VkPhysicalDeviceFeatures enabled{};
+    uint64_t color_serial_counter=0;
     gpu::ImageMemory images;
     VkPipelineCache pipeline_cache{};
     std::map<VkFormat,VkFormatProperties> format_properties;
@@ -212,6 +213,7 @@ struct VulkanCore{
     void WriteDescriptor(const VkWriteDescriptorSet& wr){
         vkUpdateDescriptorSets(dev,1,&wr,0,nullptr);
         ++descriptor_revisions.at(wr.dstBinding);
+        if(wr.dstBinding>=2&&wr.dstBinding<6)sampled_color_serial[wr.dstBinding-2]=0;
     }
     // Cumulative host time per draw sub-phase (microseconds) for PERF lines.
     uint64_t us_submit=0,us_decode=0,us_shader=0,us_pipeline=0;
@@ -229,6 +231,11 @@ struct VulkanCore{
     VkFormat depth_format=VK_FORMAT_UNDEFINED;
     VkRenderPass pass{},load_pass{};bool frame_valid=false;VkFramebuffer fb{};VkSampler sampler{};
     bool readback_valid=false;
+    uint64_t color_serial=0,mirror_serial=0;
+    std::vector<uint8_t> packed_guest_mirror;
+    std::array<uint64_t,4> sampled_color_serial{};
+    uint64_t gpu_color_copies=0,gpu_color_reuses=0,gpu_color_bytes=0,gpu_color_guest_mismatches=0;
+    void ColorChanged(){color_serial=++context->color_serial_counter;}
     uint64_t readback_copies=0,depth_readback_copies=0,readback_hits=0,draw_submissions=0;
     // Where draw time goes (PERF line): batches closed because full, per-draw
     // flushes for visibility queries, texture content checks, readback waits.
@@ -595,15 +602,21 @@ struct VulkanCore{
     }
     // Snapshot the finished color image into a separate sampled image.
     // The next draw never reads and writes the same Vulkan attachment.
-    void SnapshotColorTexture(unsigned stage){
-        if(stage>=textures.size()||!frame_valid)throw std::invalid_argument("Invalid framebuffer texture snapshot");
-        FlushBatch();
-        bool resize=stage_cached[stage]||tex_width[stage]!=W||tex_height[stage]!=H||tex_levels[stage]!=1||tex_cube[stage]||tex_depth[stage]!=1||tex_shadow[stage];
+    void SnapshotColorTexture(unsigned stage){SnapshotColorTextureFrom(*this,stage);}
+    // Exact RGBA snapshot, same device and owner thread. Never bind an image
+    // still used as an attachment: use an independent sampled image per stage.
+    void SnapshotColorTextureFrom(VulkanCore& source,unsigned stage){
+        if(stage>=textures.size()||!source.frame_valid||context!=source.context||!source.color_serial)
+            throw std::invalid_argument("Invalid shared framebuffer texture snapshot");
+        if(sampled_color_serial[stage]==source.color_serial){++gpu_color_reuses;return;}
+        source.FlushBatch();FlushBatch();
+        const auto width=source.W,height=source.H;
+        bool resize=stage_cached[stage]||tex_width[stage]!=width||tex_height[stage]!=height||tex_levels[stage]!=1||tex_cube[stage]||tex_depth[stage]!=1||tex_shadow[stage]||tex_depth_snapshot[stage];
         auto& texture=textures[stage];
         if(resize){
             Destroy(texture);
-            CreateImage(texture,W,H,VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT,Format,VK_IMAGE_ASPECT_COLOR_BIT,1);
-            tex_width[stage]=W;tex_height[stage]=H;tex_levels[stage]=1;tex_depth[stage]=1;
+            CreateImage(texture,width,height,VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT,Format,VK_IMAGE_ASPECT_COLOR_BIT,1);
+            tex_width[stage]=width;tex_height[stage]=height;tex_levels[stage]=1;tex_depth[stage]=1;
         }
         tex_rect[stage]=true;tex_cube[stage]=false;tex_shadow[stage]=0;tex_depth_snapshot[stage]=false;
         // GPU copies are not represented by the CPU decoded-pixel cache.
@@ -613,8 +626,9 @@ struct VulkanCore{
                    resize?0:VK_ACCESS_SHADER_READ_BIT,VK_ACCESS_TRANSFER_WRITE_BIT,
                    resize?VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT:VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT);
         VkImageCopy copy{};copy.srcSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};
-        copy.dstSubresource=copy.srcSubresource;copy.extent={W,H,1};
-        vkCmdCopyImage(cmd,target.image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,texture.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&copy);
+        copy.dstSubresource=copy.srcSubresource;copy.extent={width,height,1};
+        gpu::RenderPassBarrier(cmd);
+        vkCmdCopyImage(cmd,source.target.image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,texture.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&copy);
         Transition(texture.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                    VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
         Submit();
@@ -622,6 +636,29 @@ struct VulkanCore{
         VkWriteDescriptorSet wr{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};wr.dstSet=set;wr.dstBinding=2+stage;
         wr.descriptorCount=1;wr.descriptorType=VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;wr.pImageInfo=&im;
         WriteDescriptor(wr);
+        sampled_color_serial[stage]=source.color_serial;
+        ++gpu_color_copies;gpu_color_bytes+=uint64_t(width)*height*4;
+    }
+    // A readback remains mandatory for untracked raw guest reads. Only use
+    // its GPU source as a texture if the visible BGRA bytes still match RAM.
+    // Build the mirror from GPU bytes, never from possibly modified guest RAM.
+    bool MatchesGuestColor(const gpu::TextureDesc& d){
+        if(!frame_valid||!readback_valid||!color_serial||!d.linear||d.format!=0x12||d.cube||d.levels!=1||d.depth!=1||
+           d.width!=W||d.height!=H||d.pitch<uint64_t(W)*4)return false;
+        const auto* guest=gpu::CheckedGuestRange(d.data,uint64_t(d.pitch)*H);
+        if(mirror_serial!=color_serial){
+            const auto* rgba=static_cast<const uint8_t*>(readback.data);
+            packed_guest_mirror.resize(size_t(W)*H*4);
+            for(size_t i=0;i<packed_guest_mirror.size();i+=4){
+                packed_guest_mirror[i]=rgba[i+2];packed_guest_mirror[i+1]=rgba[i+1];
+                packed_guest_mirror[i+2]=rgba[i];packed_guest_mirror[i+3]=rgba[i+3];
+            }
+            mirror_serial=color_serial;
+        }
+        for(unsigned y=0;y<H;++y)if(std::memcmp(guest+size_t(y)*d.pitch,packed_guest_mirror.data()+size_t(y)*W*4,size_t(W)*4)){
+            ++gpu_color_guest_mismatches;return false;
+        }
+        return true;
     }
     // Sample an already rendered D24S8 backing without guest readback.
     // Use a separate sampled image to preserve the source's attachment
@@ -1049,7 +1086,7 @@ struct VulkanCore{
         }
         // Preserve attachment visibility even when there is no CPU read.
         vkCmdEndRenderPass(cmd);gpu::RenderPassBarrier(cmd);
-        if(!frame_valid||(flags&0xf0))readback_valid=false;
+        if(!frame_valid||(flags&0xf0)){readback_valid=false;ColorChanged();}
         frame_valid=true;
         // Keep command recording bounded even for clear-only guest frames.
         if(++pending_clears==BatchLimit)FlushBatch();
@@ -1076,7 +1113,7 @@ struct VulkanCore{
         Transition(target.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                    VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_TRANSFER_READ_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT);
         Submit();
-        std::memcpy(readback.data,staging.data,size_t(W)*H*4);readback_valid=true;
+        std::memcpy(readback.data,staging.data,size_t(W)*H*4);readback_valid=true;ColorChanged();
     }
     void Draw(const std::filesystem::path& root,bool packed,bool textured,bool blend,bool multi=false,const gpu::State* state=nullptr,bool second=false,const gpu::Assembled* guest=nullptr,bool dynamic=false,bool preserve=false,bool guest_viewport=false){
         ScopedUs draw_timing{us_draw};
@@ -1225,7 +1262,7 @@ struct VulkanCore{
             visible_pixels+=uint32_t(pixels);
         }
         // A preserving stencil/depth-only draw cannot change color.
-        if(!preserve||!state||state->simple[gpu::kMColorWriteEnable/4])readback_valid=false;
+        if(!preserve||!state||state->simple[gpu::kMColorWriteEnable/4]){readback_valid=false;ColorChanged();}
     }
 };
 }

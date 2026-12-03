@@ -22,6 +22,13 @@ int main(int argc,char** argv){
             aux.ClearFrame(0xf3,0xffabcdef,1,0);
             Expect("shared main independent color",main->Pixel(0,0),{18,52,86,255});
             Expect("shared aux independent color",aux.Pixel(0,0),{171,205,239,255});
+            main->SnapshotColorTextureFrom(aux,0);
+            auto submits=main->queue_submissions;
+            main->SnapshotColorTextureFrom(aux,0);
+            if(main->queue_submissions!=submits||main->gpu_color_reuses!=1)throw std::runtime_error("Unchanged GPU snapshot not reused");
+            aux.ClearFrame(0xf0,0xff123456,1,0);
+            main->SnapshotColorTextureFrom(aux,0);
+            if(main->gpu_color_copies!=2||main->queue_submissions<=submits)throw std::runtime_error("New source generation not copied");
             main.reset();
             aux.ClearFrame(0xf0,0xff654321,1,0);
             Expect("shared context survives main destruction",aux.Pixel(0,0),{101,67,33,255});
@@ -1301,6 +1308,21 @@ int main(int argc,char** argv){
                 const Vertex sample[]={{-.75f,-.75f,.5f,0xffffffff,32.5f,32.5f},
                     {.75f,-.75f,.5f,0xffffffff,32.5f,32.5f},{0,.75f,.5f,0xffffffff,32.5f,32.5f}};
                 bridge_mem.Write(0x80114000,sample,sizeof(sample));
+                // Exact full CopyRects can use GPU pixels while retaining the
+                // original guest writeback; CPU edits must select the decoder.
+                call("D3DDevice_Clear",{0,0,0xf0,0xff123456,std::bit_cast<uint32_t>(1.f),0});
+                call("D3DDevice_CopyRects",{surface,0,0,copy_surface,0});
+                feedback.textures[0]=copy_surface;
+                backend.Draw(feedback,5,0,3,nullptr);
+                Expect("shared CopyRects snapshot",backend.ReadPixel(32,32),{18,52,86,255});
+                // Re-establish a full copy for the current generation, then
+                // change the sampled pixel through the untracked CPU path.
+                call("D3DDevice_CopyRects",{surface,0,0,copy_surface,0});
+                bridge_mem.Write32(0x80116000+(32*64+32)*4,0xffa04020);
+                backend.Draw(feedback,5,0,3,nullptr);
+                Expect("CPU modification of copied surface",backend.ReadPixel(32,32),{160,64,32,255});
+                if(backend.PerfCounters().find("vk_gpu_color_guest_mismatches=1")==std::string::npos)throw std::runtime_error("CPU modification not detected");
+                feedback.textures[0]=surface;
                 call("D3DDevice_Clear",{0,0,0xf0,0xff123456,std::bit_cast<uint32_t>(1.f),0});
                 backend.Draw(feedback,5,0,3,nullptr);
                 Expect("render target GPU snapshot",backend.ReadPixel(32,32),{18,52,86,255});
