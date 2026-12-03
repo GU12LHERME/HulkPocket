@@ -7,6 +7,7 @@
 #include "xbe_nv2a_texture.h"
 #include "hulk_state_ext.h"
 #include "hulk_collect.h"
+#include "xbe_graphics_boundary.h"
 #include "gpu/guest_memory.h"
 #include "gpu/texture.h"
 #include "gpu/vertex.h"
@@ -274,7 +275,7 @@ public:
                uint64_t(z.data)<uint64_t(c.data)+uint64_t(c.pitch)*c.height)
                 throw std::logic_error("Live Vulkan color/depth overlap");
         }
-        if(color!=state_.rt.header||depth!=state_.zs.header)
+        if(!ContinuousGameplay()&&(color!=state_.rt.header||depth!=state_.zs.header))
             std::fprintf(stderr,"D3D VULKAN TARGET CHANGE color=%08X depth=%08X\n",color,depth);
         state_.rt=rt;state_.zs=zs;ViewportConstants(true);
     }

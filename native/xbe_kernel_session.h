@@ -16,6 +16,7 @@
 #include "hulk_pad_script.h"
 #include "hulk_preview_host.h"
 #include "hulk_frame_present.h"
+#include "hulk_frame_stats.h"
 #include "hulk_collect.h"
 #include "hulk_title_display.h"
 #include "xbe_resident_sections.h"
@@ -144,7 +145,11 @@ private:
         // Wall-clock samples from real Android presents, not guest vblank
         // frequency. Readback includes synchronous GPU completion.
         using PerfClock=std::chrono::steady_clock;
-        PerfClock::time_point perf_start{};
+        PerfClock::time_point perf_start{},perf_last_end{};
+        HulkFrameStats frame_stats;
+        uint64_t perf_windows=0;
+        double peak_rss_mb=0,pss_mb=-1,peak_pss_mb=-1;
+        uint64_t pss_sample_frame=0;
         uint64_t perf_readback_us=0,perf_window_us=0,perf_diag_us=0;
         // Host time inside guest-visible D3D hooks between presents: draw
         // translation/submission, GPU completion waits and 60 Hz vblank
@@ -171,8 +176,11 @@ private:
                 // Start the first window at this present; startup hook time
                 // before it is not part of any measured frame.
                 perf_start=begin;perf_draw_us=perf_wait_us=perf_vblank_us=perf_geom_us=0;perf_draws=0;
+                perf_tables_us=perf_push_us=perf_targets_us=perf_decl_us=perf_snap_us=perf_replay_us=0;
             }
             auto us=[](auto a,auto b){return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(b-a).count());};
+            if(perf_last_end!=PerfClock::time_point{})frame_stats.Add(us(perf_last_end,end));
+            perf_last_end=end;
             perf_readback_us+=us(begin,readback);
             perf_window_us+=us(readback,window);
             perf_diag_us+=us(window,end);
@@ -184,19 +192,35 @@ private:
                 long rss_pages=0;
                 if(FILE* f=std::fopen("/proc/self/statm","r")){long size=0;if(std::fscanf(f,"%ld %ld",&size,&rss_pages)!=2)rss_pages=0;std::fclose(f);}
                 const double rss_mb=double(rss_pages)*double(sysconf(_SC_PAGESIZE))/1048576.0;
+                peak_rss_mb=std::max(peak_rss_mb,rss_mb);
+                // smaps_rollup can be costly; sample PSS every five windows.
+                if(perf_windows++%5==0){
+                    pss_mb=-1;pss_sample_frame=frame_stats.frames+1;
+                    if(FILE* f=std::fopen("/proc/self/smaps_rollup","r")){
+                        char line[256];unsigned long kb=0;
+                        while(std::fgets(line,sizeof(line),f))if(std::sscanf(line,"Pss: %lu kB",&kb)==1){pss_mb=double(kb)/1024.0;break;}
+                        std::fclose(f);
+                    }
+                    peak_pss_mb=std::max(peak_pss_mb,pss_mb);
+                }
+                char session[400];
+                std::snprintf(session,sizeof(session),
+                    " session_intervals=%llu session_ms=%.3f session_fps=%.3f session_frame_ms=%.3f session_p95_upper_ms=%.3f session_p99_upper_ms=%.3f session_1pct_low_est_fps=%.3f rss_peak_mb=%.1f pss_mb=%.1f pss_peak_mb=%.1f pss_sample_frame=%llu",
+                    (unsigned long long)frame_stats.frames,frame_stats.total_us/1000.0,frame_stats.Fps(),frame_stats.MeanMs(),
+                    frame_stats.PercentileMs(95),frame_stats.PercentileMs(99),frame_stats.Low1Fps(),peak_rss_mb,pss_mb,peak_pss_mb,(unsigned long long)pss_sample_frame);
                 // Cumulative bridge replay sub-phases (validate, copy, prep, backend).
                 const auto replay_perf=bridge.ReplayPerf();
                 std::fprintf(stderr,"D3D PERF frames=%u elapsed_ms=%.3f fps=%.2f frame_ms=%.3f readback_ms=%.3f window_ms=%.3f post_ms=%.3f"
                     " draw_ms=%.3f draws=%.1f geom_ms=%.3f gpu_wait_ms=%.3f vblank_sleep_ms=%.3f guest_ms=%.3f copies=%u"
                     " tables_ms=%.3f push_ms=%.3f targets_ms=%.3f decl_ms=%.3f snap_ms=%.3f replay_ms=%.3f rss_mb=%.0f"
-                    " t_rv_ms=%.1f t_rc_ms=%.1f t_rp_ms=%.1f t_rb_ms=%.1f%s\n",
+                    " t_rv_ms=%.1f t_rc_ms=%.1f t_rp_ms=%.1f t_rb_ms=%.1f%s%s\n",
                     perf_frames,elapsed/1000.0,elapsed?n*1000000.0/elapsed:0.0,elapsed/1000.0/n,
                     perf_readback_us/1000.0/n,perf_window_us/1000.0/n,perf_diag_us/1000.0/n,
                     perf_draw_us/1000.0/n,perf_draws/n,perf_geom_us/1000.0/n,perf_wait_us/1000.0/n,perf_vblank_us/1000.0/n,
                     elapsed>hooks?(elapsed-hooks)/1000.0/n:0.0,copy_calls,
                     perf_tables_us/1000.0/n,perf_push_us/1000.0/n,perf_targets_us/1000.0/n,perf_decl_us/1000.0/n,perf_snap_us/1000.0/n,perf_replay_us/1000.0/n,rss_mb,
                     replay_perf[0]/1000.0,replay_perf[1]/1000.0,replay_perf[2]/1000.0,replay_perf[3]/1000.0,
-                    PreviewPerfCounters(backend).c_str());
+                    PreviewPerfCounters(backend).c_str(),session);
                 perf_start=end;perf_frames=0;perf_readback_us=perf_window_us=perf_diag_us=0;
                 perf_draw_us=perf_wait_us=perf_vblank_us=perf_geom_us=0;perf_draws=0;
                 perf_tables_us=perf_push_us=perf_targets_us=perf_decl_us=perf_snap_us=perf_replay_us=0;
@@ -242,6 +266,7 @@ private:
     };
     std::unique_ptr<LiveD3dDevice> live_d3d_;
     void TraceViewport(LiveD3dDevice& live,uint32_t ordinal,uint32_t caller){
+        if(ContinuousGameplay()&&!live.detailed_draws)return; // diagnostic observation only
         std::array<uint32_t,6> now{};
         for(unsigned i=0;i<now.size();++i)now[i]=mem_.Read32(live.buffers.DeviceAddress()+0xee0+4*i);
         if(now!=live.last_viewport){
@@ -1800,14 +1825,15 @@ private:
                 }
                 // Hash visible BGRA bytes, excluding pitch padding, so the
                 // report distinguishes repeated frames from actual changes.
-                const uint64_t hash=HashVisibleBgra(pixels,desc.width,desc.height,desc.pitch);
+                const bool checksum=!ContinuousGameplay()||live.detailed_draws;
+                const uint64_t hash=checksum?HashVisibleBgra(pixels,desc.width,desc.height,desc.pitch):0;
                 if(!vk)presented=live.bridge.Present(state.rt.header);
                 live.RecordPresentPerf(perf_begin,perf_readback,perf_window,LiveD3dDevice::PerfClock::now());
-                if(presented>1&&hash==live.last_frame_hash)++live.identical_frames;
+                if(checksum&&presented>1&&hash==live.last_frame_hash)++live.identical_frames;
                 live.last_frame_hash=hash;
                 std::fprintf(stderr,"D3D ORIGINAL SWAP OFFSCREEN PASS: presents=%u draws=%u vertices=%u waits=%u (reduced diagnostic)\n",
                     presented,live.diagnostic_draw_returns,live.diagnostic_vertices,live.diagnostic_gpu_waits);
-                std::fprintf(stderr,"D3D FRAME CHECKSUM frame=%u/%u hash=%016llX identical_to_previous_total=%u draws_in_frame=%u\n",
+                if(checksum)std::fprintf(stderr,"D3D FRAME CHECKSUM frame=%u/%u hash=%016llX identical_to_previous_total=%u draws_in_frame=%u\n",
                     presented,live.frame_limit,static_cast<unsigned long long>(hash),live.identical_frames,live.diagnostic_draw_returns-live.draws_at_swap);
                 const char* swap_opt=std::getenv("HULK_CONTINUE_SWAP");
                 if(!swap_opt||std::strcmp(swap_opt,"1")||
