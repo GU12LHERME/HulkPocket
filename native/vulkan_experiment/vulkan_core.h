@@ -59,12 +59,69 @@ inline ViewRegion GuestViewRegion(const gpu::State& s,uint32_t w,uint32_t h,bool
     out.scissor={{x0,y0},{uint32_t(x1-x0),uint32_t(y1-y0)}};
     return out;
 }
+// Device-wide ownership shared by independently sized framebuffer cores.
+// Queue, allocator and pipeline-cache access remain on the D3D owner thread.
+struct VulkanDeviceContext{
+    VkInstance instance{};VkPhysicalDevice physical{};VkDevice dev{};VkQueue queue{};uint32_t family{};
+    VkPhysicalDeviceMemoryProperties mem{};
+    VkPhysicalDeviceLimits limits{};
+    VkPhysicalDeviceFeatures enabled{};
+    gpu::ImageMemory images;
+    VkPipelineCache pipeline_cache{};
+    std::map<VkFormat,VkFormatProperties> format_properties;
+    VulkanDeviceContext()=default;
+    VulkanDeviceContext(const VulkanDeviceContext&)=delete;
+    VulkanDeviceContext& operator=(const VulkanDeviceContext&)=delete;
+    ~VulkanDeviceContext(){
+        if(dev){
+            vkDeviceWaitIdle(dev);
+            if(pipeline_cache)vkDestroyPipelineCache(dev,pipeline_cache,nullptr);
+            vkDestroyDevice(dev,nullptr);
+        }
+        if(instance)vkDestroyInstance(instance,nullptr);
+    }
+    void Init(){
+        VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};app.pApplicationName="HulkPocket offscreen regression";app.apiVersion=VK_API_VERSION_1_1;
+        VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};ici.pApplicationInfo=&app;
+        Check(vkCreateInstance(&ici,nullptr,&instance),"instance");
+        uint32_t n=0;Check(vkEnumeratePhysicalDevices(instance,&n,nullptr),"enumerate devices");
+        if(!n)throw std::runtime_error("No Vulkan device");
+        std::vector<VkPhysicalDevice> ps(n);Check(vkEnumeratePhysicalDevices(instance,&n,ps.data()),"physical devices");
+        for(auto p:ps){
+            VkPhysicalDeviceProperties props{};vkGetPhysicalDeviceProperties(p,&props);
+            if(props.apiVersion<VK_API_VERSION_1_1)continue;
+            uint32_t count=0;vkGetPhysicalDeviceQueueFamilyProperties(p,&count,nullptr);
+            std::vector<VkQueueFamilyProperties> q(count);vkGetPhysicalDeviceQueueFamilyProperties(p,&count,q.data());
+            for(uint32_t i=0;i<count;++i)if(q[i].queueCount&&(q[i].queueFlags&VK_QUEUE_GRAPHICS_BIT)){physical=p;family=i;break;}
+            if(physical)break;
+        }
+        if(!physical)throw std::runtime_error("No Vulkan 1.1 graphics queue");
+        VkPhysicalDeviceProperties props{};vkGetPhysicalDeviceProperties(physical,&props);
+        std::printf("Vulkan device: %s\n",props.deviceName);limits=props.limits;
+        vkGetPhysicalDeviceMemoryProperties(physical,&mem);
+        float priority=1;VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+        qi.queueFamilyIndex=family;qi.queueCount=1;qi.pQueuePriorities=&priority;
+        VkPhysicalDeviceFeatures supported{};
+        vkGetPhysicalDeviceFeatures(physical,&supported);
+        enabled.samplerAnisotropy=supported.samplerAnisotropy;
+        enabled.occlusionQueryPrecise=supported.occlusionQueryPrecise;
+        VkDeviceCreateInfo di{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};di.queueCreateInfoCount=1;di.pQueueCreateInfos=&qi;
+        di.pEnabledFeatures=&enabled;
+        Check(vkCreateDevice(physical,&di,nullptr,&dev),"device");vkGetDeviceQueue(dev,family,0,&queue);
+        VkPipelineCacheCreateInfo pci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+        Check(vkCreatePipelineCache(dev,&pci,nullptr,&pipeline_cache),"pipeline cache");
+    }
+};
 struct VulkanCore{
+    // Declared first so shared context outlives all per-target resources.
+    std::shared_ptr<VulkanDeviceContext> context;
+    VulkanCore()=default;
+    VulkanCore(const VulkanCore&)=delete;
+    VulkanCore& operator=(const VulkanCore&)=delete;
     uint32_t W=64,H=64;
     VkInstance instance{};VkPhysicalDevice physical{};VkDevice dev{};VkQueue queue{};uint32_t family{};
     VkPhysicalDeviceMemoryProperties mem{};
     VkCommandPool pool{};VkCommandBuffer cmd{};
-    gpu::ImageMemory images;
     std::unique_ptr<gpu::FrameFences<1>> fence;
     // Draws per synchronous submit. RP6 (6013d48): 2459 submits, each a GPU round
     // trip; 4 per batch made busy scenes pay one wait per four draws.
@@ -147,9 +204,8 @@ struct VulkanCore{
     std::array<uint64_t,10> descriptor_revisions{};
     std::array<std::array<uint64_t,10>,BatchLimit> slot_descriptor_revisions{};
     uint64_t descriptor_copies=0,descriptor_copy_calls=0;
-    std::map<VkFormat,VkFormatProperties> format_properties;
     const VkFormatProperties& FormatProperties(VkFormat format){
-        auto [it,inserted]=format_properties.try_emplace(format);
+        auto [it,inserted]=context->format_properties.try_emplace(format);
         if(inserted)vkGetPhysicalDeviceFormatProperties(physical,format,&it->second);
         return it->second;
     }
@@ -202,7 +258,6 @@ struct VulkanCore{
             for(const auto& entry:sampler_cache)vkDestroySampler(dev,entry.second,nullptr);
             if(sampler)vkDestroySampler(dev,sampler,nullptr);
             for(auto& entry:texture_cache)Destroy(entry->image);
-            if(pipeline_cache)vkDestroyPipelineCache(dev,pipeline_cache,nullptr);
             if(fb)vkDestroyFramebuffer(dev,fb,nullptr);
             if(load_pass)vkDestroyRenderPass(dev,load_pass,nullptr);
             if(pass)vkDestroyRenderPass(dev,pass,nullptr);
@@ -215,9 +270,7 @@ struct VulkanCore{
             Destroy(depth_readback);Destroy(stencil_readback);
             fence.reset();
             if(pool)vkDestroyCommandPool(dev,pool,nullptr);
-            vkDestroyDevice(dev,nullptr);
         }
-        if(instance)vkDestroyInstance(instance,nullptr);
     }
     uint32_t Type(uint32_t bits,VkMemoryPropertyFlags flags){
         for(uint32_t i=0;i<mem.memoryTypeCount;++i)
@@ -256,7 +309,7 @@ struct VulkanCore{
         VkMemoryDedicatedRequirements dr{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS};
         VkMemoryRequirements2 req{VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};req.pNext=&dr;
         vkGetImageMemoryRequirements2(dev,&ri,&req);
-        if(!images.Allocate(dev,req.memoryRequirements,Type(req.memoryRequirements.memoryTypeBits,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+        if(!context->images.Allocate(dev,req.memoryRequirements,Type(req.memoryRequirements.memoryTypeBits,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
                             dr.requiresDedicatedAllocation||dr.prefersDedicatedAllocation,out.image,out.alloc))
             throw std::runtime_error("SCDA image pool allocation failed");
         Check(vkBindImageMemory(dev,out.image,out.alloc.memory,out.alloc.offset),"bind image");
@@ -269,7 +322,7 @@ struct VulkanCore{
         image_bytes-=std::min<uint64_t>(image_bytes,x.bytes);
         if(x.view)vkDestroyImageView(dev,x.view,nullptr);
         if(x.image)vkDestroyImage(dev,x.image,nullptr);
-        images.Free(dev,x.alloc);x={};
+        context->images.Free(dev,x.alloc);x={};
     }
     void FlushBatch(){
         if(!HasPendingCommands())return;
@@ -296,38 +349,17 @@ struct VulkanCore{
         b.subresourceRange={aspect,0,levels,0,layers};
         vkCmdPipelineBarrier(cmd,before,after,0,0,nullptr,0,nullptr,1,&b);
     }
-    void Init(uint32_t width=64,uint32_t height=64){
+    void Init(uint32_t width=64,uint32_t height=64,std::shared_ptr<VulkanDeviceContext> shared={}){
         if(!width||!height||width>4096||height>4096)throw std::invalid_argument("Invalid Vulkan target extent");
         W=width;H=height;
-        VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};app.pApplicationName="HulkPocket offscreen regression";app.apiVersion=VK_API_VERSION_1_1;
-        VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};ici.pApplicationInfo=&app;
-        Check(vkCreateInstance(&ici,nullptr,&instance),"instance");
-        uint32_t n=0;Check(vkEnumeratePhysicalDevices(instance,&n,nullptr),"enumerate devices");
-        if(!n)throw std::runtime_error("No Vulkan device");
-        std::vector<VkPhysicalDevice> ps(n);Check(vkEnumeratePhysicalDevices(instance,&n,ps.data()),"physical devices");
-        for(auto p:ps){
-            VkPhysicalDeviceProperties props{};vkGetPhysicalDeviceProperties(p,&props);
-            if(props.apiVersion<VK_API_VERSION_1_1)continue;
-            uint32_t count=0;vkGetPhysicalDeviceQueueFamilyProperties(p,&count,nullptr);
-            std::vector<VkQueueFamilyProperties> q(count);vkGetPhysicalDeviceQueueFamilyProperties(p,&count,q.data());
-            for(uint32_t i=0;i<count;++i)if(q[i].queueCount&&(q[i].queueFlags&VK_QUEUE_GRAPHICS_BIT)){physical=p;family=i;break;}
-            if(physical)break;
-        }
-        if(!physical)throw std::runtime_error("No Vulkan 1.1 graphics queue");
-        VkPhysicalDeviceProperties props{};vkGetPhysicalDeviceProperties(physical,&props);
-        std::printf("Vulkan device: %s\n",props.deviceName);limits=props.limits;
-        if(W>limits.maxFramebufferWidth||H>limits.maxFramebufferHeight)throw std::invalid_argument("Vulkan framebuffer extent exceeds limit");
-        vkGetPhysicalDeviceMemoryProperties(physical,&mem);
-        float priority=1;VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
-        qi.queueFamilyIndex=family;qi.queueCount=1;qi.pQueuePriorities=&priority;
-        VkPhysicalDeviceFeatures supported{},enabled{};
-        vkGetPhysicalDeviceFeatures(physical,&supported);
-        enabled.samplerAnisotropy=supported.samplerAnisotropy;
-        enabled.occlusionQueryPrecise=supported.occlusionQueryPrecise;
+        if(context)throw std::logic_error("Vulkan core already initialized");
+        if(!shared){shared=std::make_shared<VulkanDeviceContext>();shared->Init();}
+        context=std::move(shared);
+        instance=context->instance;physical=context->physical;dev=context->dev;queue=context->queue;family=context->family;
+        mem=context->mem;limits=context->limits;pipeline_cache=context->pipeline_cache;
+        const auto& enabled=context->enabled;
         sampler_anisotropy=enabled.samplerAnisotropy==VK_TRUE;
-        VkDeviceCreateInfo di{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};di.queueCreateInfoCount=1;di.pQueueCreateInfos=&qi;
-        di.pEnabledFeatures=&enabled;
-        Check(vkCreateDevice(physical,&di,nullptr,&dev),"device");vkGetDeviceQueue(dev,family,0,&queue);
+        if(W>limits.maxFramebufferWidth||H>limits.maxFramebufferHeight)throw std::invalid_argument("Vulkan framebuffer extent exceeds limit");
         if(enabled.occlusionQueryPrecise){
             VkQueryPoolCreateInfo qci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
             qci.queryType=VK_QUERY_TYPE_OCCLUSION;qci.queryCount=1;
@@ -378,8 +410,6 @@ struct VulkanCore{
         sci.addressModeU=sci.addressModeV=sci.addressModeW=VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         sci.mipmapMode=VK_SAMPLER_MIPMAP_MODE_NEAREST;sci.maxLod=0;
         Check(vkCreateSampler(dev,&sci,nullptr,&sampler),"sampler");
-        VkPipelineCacheCreateInfo pci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
-        Check(vkCreatePipelineCache(dev,&pci,nullptr,&pipeline_cache),"pipeline cache");
         VkAttachmentDescription ad{};ad.format=Format;ad.samples=VK_SAMPLE_COUNT_1_BIT;
         ad.loadOp=VK_ATTACHMENT_LOAD_OP_CLEAR;ad.storeOp=VK_ATTACHMENT_STORE_OP_STORE;
         ad.stencilLoadOp=VK_ATTACHMENT_LOAD_OP_DONT_CARE;ad.stencilStoreOp=VK_ATTACHMENT_STORE_OP_DONT_CARE;

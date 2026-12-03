@@ -12,6 +12,20 @@ void Expect(const char* label,std::array<uint8_t,4> got,std::array<int,4> want){
 int main(int argc,char** argv){
     if(argc!=2)return 2;
     try{
+        // The device context must survive either core and share memory blocks.
+        {
+            auto main=std::make_unique<Fixture>();main->Init();
+            Fixture aux;aux.Init(32,32,main->context);
+            if(main->dev!=aux.dev||main->queue!=aux.queue||main->pipeline_cache!=aux.pipeline_cache||
+               main->context.get()!=aux.context.get())throw std::runtime_error("Auxiliary context not shared");
+            main->ClearFrame(0xf3,0xff123456,1,0);
+            aux.ClearFrame(0xf3,0xffabcdef,1,0);
+            Expect("shared main independent color",main->Pixel(0,0),{18,52,86,255});
+            Expect("shared aux independent color",aux.Pixel(0,0),{171,205,239,255});
+            main.reset();
+            aux.ClearFrame(0xf0,0xff654321,1,0);
+            Expect("shared context survives main destruction",aux.Pixel(0,0),{101,67,33,255});
+        }
         { Fixture f;f.Init();
         f.Draw(argv[1],false,false,false);Expect("diffuse center",f.Pixel(32,32),{0,255,0,255});Expect("outside triangle",f.Pixel(0,0),{0,0,0,255});
         f.Draw(argv[1],false,false,true);Expect("alpha blend",f.Pixel(32,32),{128,0,127,191});
@@ -885,6 +899,7 @@ int main(int argc,char** argv){
                 if(why.find("depth/stencil test unsupported: zenable=1")==std::string::npos)
                     throw std::runtime_error("Auxiliary depth test with depth surface accepted");
                 call("D3DDevice_SetRenderTarget",{surface,0});viewport(64,64);
+                if(backend.PerfCounters().find("vk_devices=1")==std::string::npos)throw std::runtime_error("Bridge did not share Vulkan device");
                 std::printf("auxiliary target: 32x32 effect pass written back, main frame intact (%s)\n",backend.PerfCounters().c_str()+1);
             }
             // Feed two actual Xbox texture headers and a final combiner

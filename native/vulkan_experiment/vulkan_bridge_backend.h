@@ -2,6 +2,7 @@
 #include "vulkan_core.h"
 #include "gpu/backend.h"
 #include "gpu/guest_memory.h"
+#include <set>
 namespace hulkpocket::vkexp {
 // First real Backend ABI integration. Synchronous, offscreen and strict:
 // unsupported guest commands fail rather than silently corrupting frames.
@@ -18,6 +19,7 @@ inline std::string SurfaceText(const gpu::Surface& s){
 }
 class VulkanBridgeBackend final:public gpu::Backend {
     VulkanCore core_;
+    bool shared_device_=true;
     gpu::Surface target_{};
     uint32_t address_=0,pitch_=0,presented_frames_=0;
     struct DepthBacking {
@@ -34,7 +36,8 @@ class VulkanBridgeBackend final:public gpu::Backend {
     // Auxiliary color-only render targets. Thunderclap measured the title's
     // gameplay effects using 320x240 and two 160x120 targets (blur chain) plus
     // a 640x480 copy; the main core is fixed to the framebuffer extent with its
-    // depth slots and rotation. Each smaller extent gets its own VulkanCore;
+    // depth slots and rotation. Each extent has separate framebuffer resources;
+    // by default all cores share one logical device and image allocator;
     // data moves through checked guest memory (the main frame is written back
     // when an auxiliary target is entered, the auxiliary color when it is left),
     // so the main core's textures see effect results through the content cache.
@@ -71,7 +74,7 @@ class VulkanBridgeBackend final:public gpu::Backend {
             core_.FlushBatch();
             ++aux_entries_;
         }
-        if(!a.core){a.core=std::make_unique<VulkanCore>();a.core->Init(d.width,d.height);}
+        if(!a.core){a.core=std::make_unique<VulkanCore>();a.core->Init(d.width,d.height,shared_device_?core_.context:nullptr);}
         if(a.target.header!=s.header||a.address!=d.data||a.pitch!=d.pitch){
             StoreAux(a);
             a.core->FlushBatch();a.core->frame_valid=false;a.core->readback_valid=false;
@@ -266,6 +269,8 @@ class VulkanBridgeBackend final:public gpu::Backend {
         }
     }
 public:
+    // Legacy independent-device mode remains available for reference tests.
+    explicit VulkanBridgeBackend(bool shared_device=true):shared_device_(shared_device){}
     bool Init(uint32_t w,uint32_t h)override{core_.Init(w,h);return true;}
     void Clear(const gpu::State& s,uint32_t count,const uint8_t* rects,uint32_t flags,uint32_t color,float z,uint32_t stencil)override{
         if(count>4096||(count&&!rects))throw std::invalid_argument("Invalid Vulkan clear rectangles");
@@ -432,10 +437,12 @@ public:
         // Keep legacy main-core fields for comparisons; total fields include every live auxiliary core.
         uint64_t submits=0,batches=0,reads=0,depth_reads=0,decodes=0,tex_hits=0,raw_hits=0,evictions=0;
         uint64_t buffer_bytes=0,image_bytes=0,reserved=0,blocks=0,host_tex=0,desc_copies=0,desc_calls=0,entries=0;
+        std::set<const VulkanDeviceContext*> devices;
         auto collect=[&](const VulkanCore& c){
             submits+=c.queue_submissions;batches+=c.draw_batches;reads+=c.readback_copies;depth_reads+=c.depth_readback_copies;
             decodes+=c.texture_decodes;tex_hits+=c.texture_cache_hits;raw_hits+=c.raw_texture_hits;evictions+=c.texture_cache_evictions;
-            buffer_bytes+=c.buffer_bytes;image_bytes+=c.image_bytes;reserved+=c.images.ReservedBytes();blocks+=c.images.BlockCount();
+            buffer_bytes+=c.buffer_bytes;image_bytes+=c.image_bytes;
+            if(devices.insert(c.context.get()).second){reserved+=c.context->images.ReservedBytes();blocks+=c.context->images.BlockCount();}
             host_tex+=c.TextureHostCapacity();entries+=c.texture_cache.size();desc_copies+=c.descriptor_copies;desc_calls+=c.descriptor_copy_calls;
         };
         collect(core_);
@@ -449,7 +456,7 @@ public:
             " vk_total_submits=%llu vk_total_batches=%llu vk_total_color_reads=%llu vk_total_depth_reads=%llu"
             " vk_total_tex_decodes=%llu vk_total_tex_hits=%llu vk_total_raw_hits=%llu vk_total_tex_evictions=%llu"
             " vk_total_buffer_mb=%.1f vk_total_image_req_mb=%.1f vk_total_image_reserved_mb=%.1f vk_total_image_blocks=%llu"
-            " vk_total_texture_host_mb=%.1f vk_total_texture_entries=%llu vk_total_descriptor_copies=%llu vk_total_descriptor_copy_calls=%llu",
+            " vk_total_texture_host_mb=%.1f vk_total_texture_entries=%llu vk_total_descriptor_copies=%llu vk_total_descriptor_copy_calls=%llu vk_devices=%zu",
             (unsigned long long)core_.queue_submissions,(unsigned long long)core_.draw_batches,
             core_.shaders.Compiled(),core_.shaders.Hits(),core_.shaders.Evicted(),
             (unsigned long long)core_.pipeline_creates,(unsigned long long)core_.pipeline_hits,
@@ -465,7 +472,7 @@ public:
             (unsigned long long)submits,(unsigned long long)batches,(unsigned long long)reads,(unsigned long long)depth_reads,
             (unsigned long long)decodes,(unsigned long long)tex_hits,(unsigned long long)raw_hits,(unsigned long long)evictions,
             buffer_bytes/1048576.0,image_bytes/1048576.0,reserved/1048576.0,(unsigned long long)blocks,
-            host_tex/1048576.0,(unsigned long long)entries,(unsigned long long)desc_copies,(unsigned long long)desc_calls);
+            host_tex/1048576.0,(unsigned long long)entries,(unsigned long long)desc_copies,(unsigned long long)desc_calls,devices.size());
         return line;
     }
     std::array<uint8_t,4> ReadPixel(uint32_t x,uint32_t y){if(!core_.frame_valid||x>=core_.W||y>=core_.H)throw std::out_of_range("Invalid Vulkan pixel read");return core_.Pixel(x,y);}
