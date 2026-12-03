@@ -14,6 +14,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -67,6 +68,8 @@ struct VulkanDeviceContext{
     VkPhysicalDeviceLimits limits{};
     VkPhysicalDeviceFeatures enabled{};
     uint64_t color_serial_counter=0;
+    uint32_t timestamp_bits=0;
+    float timestamp_period=0;
     gpu::ImageMemory images;
     VkPipelineCache pipeline_cache{};
     std::map<VkFormat,VkFormatProperties> format_properties;
@@ -93,12 +96,12 @@ struct VulkanDeviceContext{
             if(props.apiVersion<VK_API_VERSION_1_1)continue;
             uint32_t count=0;vkGetPhysicalDeviceQueueFamilyProperties(p,&count,nullptr);
             std::vector<VkQueueFamilyProperties> q(count);vkGetPhysicalDeviceQueueFamilyProperties(p,&count,q.data());
-            for(uint32_t i=0;i<count;++i)if(q[i].queueCount&&(q[i].queueFlags&VK_QUEUE_GRAPHICS_BIT)){physical=p;family=i;break;}
+            for(uint32_t i=0;i<count;++i)if(q[i].queueCount&&(q[i].queueFlags&VK_QUEUE_GRAPHICS_BIT)){physical=p;family=i;timestamp_bits=q[i].timestampValidBits;break;}
             if(physical)break;
         }
         if(!physical)throw std::runtime_error("No Vulkan 1.1 graphics queue");
         VkPhysicalDeviceProperties props{};vkGetPhysicalDeviceProperties(physical,&props);
-        std::printf("Vulkan device: %s\n",props.deviceName);limits=props.limits;
+        std::printf("Vulkan device: %s\n",props.deviceName);limits=props.limits;timestamp_period=props.limits.timestampPeriod;
         vkGetPhysicalDeviceMemoryProperties(physical,&mem);
         float priority=1;VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
         qi.queueFamilyIndex=family;qi.queueCount=1;qi.pQueuePriorities=&priority;
@@ -233,6 +236,13 @@ struct VulkanCore{
     bool merge_passes=true,pass_open=false;
     VkPipeline bound_pipeline{};
     uint64_t render_pass_begins=0,render_pass_reuses=0,pipeline_binds=0,us_fence_wait=0;
+    enum class SubmitKind:size_t{Batch,ColorRead,DepthRead,TextureUpload,ColorCopy,DepthCopy,Restore,Init,Count};
+    std::array<uint64_t,size_t(SubmitKind::Count)> submit_kinds{};
+    uint64_t cpu_to_gpu_bytes=0,gpu_to_cpu_bytes=0;
+    VkQueryPool timestamp_queries{};
+    bool profile_gpu=false;
+    uint64_t gpu_timed_submits=0,gpu_timestamp_errors=0;
+    double gpu_execution_ns=0;
     void EndPass(){
         if(!pass_open)return;
         vkCmdEndRenderPass(cmd);gpu::RenderPassBarrier(cmd);
@@ -272,6 +282,7 @@ struct VulkanCore{
         if(dev){
             vkDeviceWaitIdle(dev);
             if(visibility_query)vkDestroyQueryPool(dev,visibility_query,nullptr);
+            if(timestamp_queries)vkDestroyQueryPool(dev,timestamp_queries,nullptr);
             for(const auto& entry:pipelines)vkDestroyPipeline(dev,entry.second.handle,nullptr);
             if(descriptors)vkDestroyDescriptorPool(dev,descriptors,nullptr);
             if(pipeline_layout)vkDestroyPipelineLayout(dev,pipeline_layout,nullptr);
@@ -345,9 +356,9 @@ struct VulkanCore{
         if(x.image)vkDestroyImage(dev,x.image,nullptr);
         context->images.Free(dev,x.alloc);x={};
     }
-    void FlushBatch(){
+    void FlushBatch(SubmitKind kind=SubmitKind::Batch){
         if(!HasPendingCommands())return;
-        Submit();pending_draws=0;pending_clears=0;++draw_batches;
+        Submit(kind);pending_draws=0;pending_clears=0;++draw_batches;
     }
     void Begin(){
         FlushBatch();
@@ -355,15 +366,27 @@ struct VulkanCore{
         Check(vkResetCommandBuffer(cmd,0),"reset command buffer");
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};bi.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         Check(vkBeginCommandBuffer(cmd,&bi),"begin commands");
+        if(timestamp_queries){
+            vkCmdResetQueryPool(cmd,timestamp_queries,0,2);
+            vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,timestamp_queries,0);
+        }
     }
-    void Submit(){
+    void Submit(SubmitKind kind=SubmitKind::Init){
         ScopedUs timing{us_submit};
         EndPass();
+        if(timestamp_queries)vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,timestamp_queries,1);
         Check(vkEndCommandBuffer(cmd),"end commands");
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};si.commandBufferCount=1;si.pCommandBuffers=&cmd;
         if(!fence->Submit(queue,0,si))throw std::runtime_error("Vulkan submit failed");
         {ScopedUs wait{us_fence_wait};if(!fence->Begin(0))throw std::runtime_error("Vulkan wait failed");}
-        ++queue_submissions;
+        ++queue_submissions;++submit_kinds.at(size_t(kind));
+        if(timestamp_queries){
+            uint64_t ticks[2]{};
+            if(vkGetQueryPoolResults(dev,timestamp_queries,0,2,sizeof(ticks),ticks,sizeof(uint64_t),VK_QUERY_RESULT_64_BIT)==VK_SUCCESS){
+                const uint64_t mask=context->timestamp_bits>=64?UINT64_MAX:(uint64_t(1)<<context->timestamp_bits)-1;
+                gpu_execution_ns+=double((ticks[1]-ticks[0])&mask)*context->timestamp_period;++gpu_timed_submits;
+            }else ++gpu_timestamp_errors;
+        }
     }
     void Transition(VkImage im,VkImageLayout old,VkImageLayout next,VkAccessFlags src,VkAccessFlags dst,
                     VkPipelineStageFlags before,VkPipelineStageFlags after,uint32_t levels=1,uint32_t layers=1,VkImageAspectFlags aspect=VK_IMAGE_ASPECT_COLOR_BIT){
@@ -383,6 +406,12 @@ struct VulkanCore{
         const auto& enabled=context->enabled;
         sampler_anisotropy=enabled.samplerAnisotropy==VK_TRUE;
         if(W>limits.maxFramebufferWidth||H>limits.maxFramebufferHeight)throw std::invalid_argument("Vulkan framebuffer extent exceeds limit");
+        const char* profiling=std::getenv("HULK_VULKAN_PROFILE");
+        profile_gpu=profiling&&std::strcmp(profiling,"1")==0;
+        if(profile_gpu&&context->timestamp_bits){
+            VkQueryPoolCreateInfo tqi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};tqi.queryType=VK_QUERY_TYPE_TIMESTAMP;tqi.queryCount=2;
+            if(vkCreateQueryPool(dev,&tqi,nullptr,&timestamp_queries)!=VK_SUCCESS){timestamp_queries=VK_NULL_HANDLE;++gpu_timestamp_errors;}
+        }
         if(enabled.occlusionQueryPrecise){
             VkQueryPoolCreateInfo qci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
             qci.queryType=VK_QUERY_TYPE_OCCLUSION;qci.queryCount=1;
@@ -647,7 +676,7 @@ struct VulkanCore{
         vkCmdCopyImage(cmd,source.target.image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,texture.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&copy);
         Transition(texture.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                    VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
-        Submit();
+        Submit(SubmitKind::ColorCopy);
         VkDescriptorImageInfo im{VK_NULL_HANDLE,texture.view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         VkWriteDescriptorSet wr{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};wr.dstSet=set;wr.dstBinding=2+stage;
         wr.descriptorCount=1;wr.descriptorType=VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;wr.pImageInfo=&im;
@@ -711,7 +740,7 @@ struct VulkanCore{
             VK_ACCESS_TRANSFER_READ_BIT,attachment_access,VK_PIPELINE_STAGE_TRANSFER_BIT,tests,1,1,aspects);
         Transition(texture.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
             VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,1,1,aspects);
-        Submit();
+        Submit(SubmitKind::DepthCopy);
         VkDescriptorImageInfo im{VK_NULL_HANDLE,texture.view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         VkWriteDescriptorSet wr{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};wr.dstSet=set;wr.dstBinding=2+stage;
         wr.descriptorCount=1;wr.descriptorType=VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;wr.pImageInfo=&im;
@@ -749,7 +778,8 @@ struct VulkanCore{
             b.buffer=i?stencil_readback.b:depth_readback.b;b.size=VK_WHOLE_SIZE;
         }
         vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,0,nullptr,2,barriers,0,nullptr);
-        Submit();
+        Submit(SubmitKind::DepthRead);
+        gpu_to_cpu_bytes+=uint64_t(count)*5; // four depth bytes and one stencil byte per pixel
         std::vector<uint32_t> packed(count);
         const auto* bytes=static_cast<const uint8_t*>(depth_readback.data);
         const auto* stencil=static_cast<const uint8_t*>(stencil_readback.data);
@@ -801,7 +831,8 @@ struct VulkanCore{
             texture_cache.erase(victim);++texture_cache_evictions;
         }
     }
-    void UploadGuestTexture(uint32_t header,unsigned stage=0,uint32_t palette=0){
+    uint64_t transient_texture_decodes=0;
+    void UploadGuestTexture(uint32_t header,unsigned stage=0,uint32_t palette=0,bool transient=false){
         if(stage>=textures.size())throw std::invalid_argument("Invalid Xbox texture stage");
         gpu::TextureDesc desc{};if(!gpu::Describe(header,desc))throw std::invalid_argument("Invalid Xbox texture header");
         unsigned max_levels=1;for(unsigned n=std::max({desc.width,desc.height,desc.depth});n>1;n>>=1)++max_levels;
@@ -860,7 +891,7 @@ struct VulkanCore{
             raw.key=raw_key;raw.bytes.assign(source,source+source_bytes);
             if(colors)std::memcpy(raw.palette.data(),colors,1024);
         };
-        const bool cacheable=source&&!shadow;
+        const bool cacheable=source&&!shadow&&!transient;
         if(cacheable){
             for(auto& e:texture_cache){
                 if(e->key==raw_key&&e->bytes.size()==source_bytes&&e->has_palette==bool(colors)&&
@@ -870,7 +901,7 @@ struct VulkanCore{
             }
         }
         check_timing.reset();
-        ++texture_decodes;
+        ++texture_decodes;if(transient)++transient_texture_decodes;
         std::vector<uint8_t> pixels;std::vector<VkBufferImageCopy> copies;
         std::optional<ScopedUs> decode_timing;decode_timing.emplace(us_decode);
         const auto decode_begin=std::chrono::steady_clock::now();
@@ -910,7 +941,7 @@ struct VulkanCore{
                            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,desc.levels,faces,aspect);
                 vkCmdCopyBufferToImage(cmd,staging.b,entry->image.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,uint32_t(copies.size()),copies.data());
                 Transition(entry->image.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,desc.levels,faces,aspect);
-                Submit();
+                Submit(SubmitKind::TextureUpload);cpu_to_gpu_bytes+=pixels.size();
             }catch(...){Destroy(entry->image);throw;}
             texture_cache_bytes+=entry->gpu_bytes;
             texture_cache.push_back(std::move(entry));
@@ -937,7 +968,7 @@ struct VulkanCore{
                    resize?VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT:VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,desc.levels,faces,aspect);
         vkCmdCopyBufferToImage(cmd,staging.b,texture.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,uint32_t(copies.size()),copies.data());
         Transition(texture.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,desc.levels,faces,aspect);
-        Submit();
+        Submit(SubmitKind::TextureUpload);cpu_to_gpu_bytes+=pixels.size();
         VkDescriptorImageInfo im{VK_NULL_HANDLE,texture.view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         VkWriteDescriptorSet wr{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};wr.dstSet=set;wr.dstBinding=2+stage;
         wr.descriptorCount=1;wr.descriptorType=VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;wr.pImageInfo=&im;
@@ -1054,11 +1085,11 @@ struct VulkanCore{
             // command buffer instead of submitting and waiting twice.
             if(HasPendingCommands()){
                 ReadbackCommands();
-                FlushBatch();
+                FlushBatch(SubmitKind::ColorRead);
             }else{
-                Begin();ReadbackCommands();Submit();
+                Begin();ReadbackCommands();Submit(SubmitKind::ColorRead);
             }
-            readback_valid=true;++readback_copies;
+            readback_valid=true;++readback_copies;gpu_to_cpu_bytes+=uint64_t(W)*H*4;
         }else{
             // Pending depth/stencil-only work still needs to complete.
             FlushBatch();++readback_hits;
@@ -1127,7 +1158,7 @@ struct VulkanCore{
         vkCmdCopyBufferToImage(cmd,staging.b,target.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&copy);
         Transition(target.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                    VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_TRANSFER_READ_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT);
-        Submit();
+        Submit(SubmitKind::Restore);cpu_to_gpu_bytes+=uint64_t(W)*H*4;
         std::memcpy(readback.data,staging.data,size_t(W)*H*4);readback_valid=true;ColorChanged();
     }
     void Draw(const std::filesystem::path& root,bool packed,bool textured,bool blend,bool multi=false,const gpu::State* state=nullptr,bool second=false,const gpu::Assembled* guest=nullptr,bool dynamic=false,bool preserve=false,bool guest_viewport=false){

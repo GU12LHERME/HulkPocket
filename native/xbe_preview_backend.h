@@ -15,7 +15,8 @@ class XbePreviewBackend final:public gpu::Backend {
 public:
     XbePreviewBackend(){
         const char* v=std::getenv("HULK_RENDERER");
-        if(v&&std::strcmp(v,"vulkan")==0)vk_=std::make_unique<vkexp::VulkanBridgeBackend>();
+        const char* legacy=std::getenv("HULK_VULKAN_LEGACY");
+        if(v&&std::strcmp(v,"vulkan")==0)vk_=std::make_unique<vkexp::VulkanBridgeBackend>(!legacy||std::strcmp(legacy,"1")!=0);
         else gl_=std::make_unique<XbeGlesBackend>();
         std::fprintf(stderr,"HULK RENDERER %s\n",vk_?"Vulkan experimental":"OpenGL ES");
     }
