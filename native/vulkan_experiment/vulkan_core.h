@@ -230,6 +230,20 @@ struct VulkanCore{
     VkPhysicalDeviceLimits limits{};
     VkFormat depth_format=VK_FORMAT_UNDEFINED;
     VkRenderPass pass{},load_pass{};bool frame_valid=false;VkFramebuffer fb{};VkSampler sampler{};
+    bool merge_passes=true,pass_open=false;
+    VkPipeline bound_pipeline{};
+    uint64_t render_pass_begins=0,render_pass_reuses=0,pipeline_binds=0,us_fence_wait=0;
+    void EndPass(){
+        if(!pass_open)return;
+        vkCmdEndRenderPass(cmd);gpu::RenderPassBarrier(cmd);
+        pass_open=false;bound_pipeline=VK_NULL_HANDLE;
+    }
+    void BeginPass(const VkRenderPassBeginInfo& ri,bool preserve){
+        if(pass_open&&preserve&&merge_passes){++render_pass_reuses;return;}
+        EndPass();
+        vkCmdBeginRenderPass(cmd,&ri,VK_SUBPASS_CONTENTS_INLINE);
+        pass_open=true;++render_pass_begins;
+    }
     bool readback_valid=false;
     uint64_t color_serial=0,mirror_serial=0;
     std::vector<uint8_t> packed_guest_mirror;
@@ -344,9 +358,11 @@ struct VulkanCore{
     }
     void Submit(){
         ScopedUs timing{us_submit};
+        EndPass();
         Check(vkEndCommandBuffer(cmd),"end commands");
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};si.commandBufferCount=1;si.pCommandBuffers=&cmd;
-        if(!fence->Submit(queue,0,si)||!fence->Begin(0))throw std::runtime_error("Vulkan submit/wait failed");
+        if(!fence->Submit(queue,0,si))throw std::runtime_error("Vulkan submit failed");
+        {ScopedUs wait{us_fence_wait};if(!fence->Begin(0))throw std::runtime_error("Vulkan wait failed");}
         ++queue_submissions;
     }
     void Transition(VkImage im,VkImageLayout old,VkImageLayout next,VkAccessFlags src,VkAccessFlags dst,
@@ -1034,8 +1050,7 @@ struct VulkanCore{
         if(!frame_valid)throw std::logic_error("Readback of uninitialized Vulkan frame");
         if(!readback_valid){
             ScopedUs readback_timing{us_readback};
-            // Draw records end outside the render pass, with attachment
-            // visibility established. Append the transfer to the same
+            // Close a compatible pass and append the transfer to the same
             // command buffer instead of submitting and waiting twice.
             if(HasPendingCommands()){
                 ReadbackCommands();
@@ -1056,7 +1071,8 @@ struct VulkanCore{
         std::array<uint8_t,4> out{};std::memcpy(out.data(),pixels+(y*W+x)*4,4);return out;
     }
     void ReadbackCommands(){
-        gpu::RenderPassBarrier(cmd);
+        // Finish the attachment pass before reading its final layout.
+        if(pass_open)EndPass();else gpu::RenderPassBarrier(cmd);
         VkBufferImageCopy copy{};copy.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};copy.imageExtent={W,H,1};
         vkCmdCopyImageToBuffer(cmd,target.image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,readback.b,1,&copy);
         VkBufferMemoryBarrier b{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};b.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;b.dstAccessMask=VK_ACCESS_HOST_READ_BIT;
@@ -1076,7 +1092,7 @@ struct VulkanCore{
         if(!HasPendingCommands())Begin();
         VkRenderPassBeginInfo ri{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};ri.renderPass=frame_valid?load_pass:pass;ri.framebuffer=fb;
         ri.renderArea={{0,0},{W,H}};ri.clearValueCount=frame_valid?0:2;ri.pClearValues=frame_valid?nullptr:values;
-        vkCmdBeginRenderPass(cmd,&ri,VK_SUBPASS_CONTENTS_INLINE);
+        BeginPass(ri,frame_valid);
         if(frame_valid){
             VkClearAttachment ca[2]{};uint32_t n=0;
             if(flags&0xf0){ca[n].aspectMask=VK_IMAGE_ASPECT_COLOR_BIT;ca[n++].clearValue=values[0];}
@@ -1084,8 +1100,7 @@ struct VulkanCore{
             VkClearRect rect{{{0,0},{W,H}},0,1};
             vkCmdClearAttachments(cmd,n,ca,rects.empty()?1u:uint32_t(rects.size()),rects.empty()?&rect:rects.data());
         }
-        // Preserve attachment visibility even when there is no CPU read.
-        vkCmdEndRenderPass(cmd);gpu::RenderPassBarrier(cmd);
+        if(!merge_passes)EndPass();
         if(!frame_valid||(flags&0xf0)){readback_valid=false;ColorChanged();}
         frame_valid=true;
         // Keep command recording bounded even for clear-only guest frames.
@@ -1207,9 +1222,9 @@ struct VulkanCore{
         if(counted)vkCmdResetQueryPool(cmd,visibility_query,0,1);
         VkClearValue clear[2]{};clear[0].color.float32[2]=blend?1:0;clear[0].color.float32[3]=1;clear[1].depthStencil={1.0f,0};
         VkRenderPassBeginInfo ri{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};ri.renderPass=preserve?load_pass:pass;ri.framebuffer=fb;ri.renderArea={{0,0},{W,H}};ri.clearValueCount=preserve?0:2;ri.pClearValues=preserve?nullptr:clear;
-        vkCmdBeginRenderPass(cmd,&ri,VK_SUBPASS_CONTENTS_INLINE);
+        BeginPass(ri,preserve);
         if(counted)vkCmdBeginQuery(cmd,visibility_query,0,VK_QUERY_CONTROL_PRECISE_BIT);
-        vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,pipeline);
+        if(bound_pipeline!=pipeline){vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,pipeline);bound_pipeline=pipeline;++pipeline_binds;}
         VkViewport draw_vp{0,float(H),float(W),-float(H),0,1};VkRect2D draw_sc{{0,0},{W,H}};
         if(guest_viewport){draw_vp=region.viewport;draw_sc=region.scissor;}
         vkCmdSetViewport(cmd,0,1,&draw_vp);vkCmdSetScissor(cmd,0,1,&draw_sc);
@@ -1250,8 +1265,7 @@ struct VulkanCore{
         }else vkCmdDraw(cmd,3,1,0,0);
         if(second)vkCmdDraw(cmd,3,1,3,0);
         if(counted)vkCmdEndQuery(cmd,visibility_query,0);
-        vkCmdEndRenderPass(cmd);
-        gpu::RenderPassBarrier(cmd);
+        if(!merge_passes||counted)EndPass();
         ++pending_draws;frame_valid=true;++draw_submissions;
         if(counted)++query_flushes;else if(pending_draws==BatchLimit)++batch_full;
         if(counted||pending_draws==BatchLimit||vb_bytes>ExtraSlotLimit||ib_bytes>ExtraSlotLimit)FlushBatch();

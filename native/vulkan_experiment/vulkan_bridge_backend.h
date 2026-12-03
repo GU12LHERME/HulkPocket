@@ -94,7 +94,7 @@ class VulkanBridgeBackend final:public gpu::Backend {
             core_.FlushBatch();
             ++aux_entries_;
         }
-        if(!a.core){a.core=std::make_unique<VulkanCore>();a.core->Init(d.width,d.height,shared_device_?core_.context:nullptr);}
+        if(!a.core){a.core=std::make_unique<VulkanCore>();a.core->merge_passes=shared_device_;a.core->Init(d.width,d.height,shared_device_?core_.context:nullptr);}
         if(a.target.header!=s.header||a.address!=d.data||a.pitch!=d.pitch){
             StoreAux(a);
             a.core->FlushBatch();a.core->frame_valid=false;a.core->readback_valid=false;
@@ -291,7 +291,7 @@ class VulkanBridgeBackend final:public gpu::Backend {
 public:
     // Legacy independent-device mode remains available for reference tests.
     explicit VulkanBridgeBackend(bool shared_device=true):shared_device_(shared_device){}
-    bool Init(uint32_t w,uint32_t h)override{core_.Init(w,h);return true;}
+    bool Init(uint32_t w,uint32_t h)override{core_.merge_passes=shared_device_;core_.Init(w,h);return true;}
     void Clear(const gpu::State& s,uint32_t count,const uint8_t* rects,uint32_t flags,uint32_t color,float z,uint32_t stencil)override{
         if(count>4096||(count&&!rects))throw std::invalid_argument("Invalid Vulkan clear rectangles");
         if(gpu::TextureDesc aux{};AuxExtent(s.rt,aux)){ClearAux(aux,s,count,rects,flags,color);return;}
@@ -463,6 +463,7 @@ public:
         uint64_t submits=0,batches=0,reads=0,depth_reads=0,decodes=0,tex_hits=0,raw_hits=0,evictions=0;
         uint64_t buffer_bytes=0,image_bytes=0,reserved=0,blocks=0,host_tex=0,desc_copies=0,desc_calls=0,entries=0;
         uint64_t gpu_copies=0,gpu_reuses=0,gpu_bytes=0,guest_mismatches=0,mirror_bytes=0;
+        uint64_t passes=0,pass_reuses=0,binds=0,fence_us=0;
         std::set<const VulkanDeviceContext*> devices;
         auto collect=[&](const VulkanCore& c){
             submits+=c.queue_submissions;batches+=c.draw_batches;reads+=c.readback_copies;depth_reads+=c.depth_readback_copies;
@@ -472,6 +473,7 @@ public:
             host_tex+=c.TextureHostCapacity();entries+=c.texture_cache.size();desc_copies+=c.descriptor_copies;desc_calls+=c.descriptor_copy_calls;
             gpu_copies+=c.gpu_color_copies;gpu_reuses+=c.gpu_color_reuses;gpu_bytes+=c.gpu_color_bytes;
             guest_mismatches+=c.gpu_color_guest_mismatches;mirror_bytes+=c.packed_guest_mirror.capacity();
+            passes+=c.render_pass_begins;pass_reuses+=c.render_pass_reuses;binds+=c.pipeline_binds;fence_us+=c.us_fence_wait;
         };
         collect(core_);
         for(const auto& [extent,a]:aux_)if(a.core)collect(*a.core);
@@ -484,7 +486,7 @@ public:
             " vk_total_submits=%llu vk_total_batches=%llu vk_total_color_reads=%llu vk_total_depth_reads=%llu"
             " vk_total_tex_decodes=%llu vk_total_tex_hits=%llu vk_total_raw_hits=%llu vk_total_tex_evictions=%llu"
             " vk_total_buffer_mb=%.1f vk_total_image_req_mb=%.1f vk_total_image_reserved_mb=%.1f vk_total_image_blocks=%llu"
-            " vk_total_texture_host_mb=%.1f vk_total_texture_entries=%llu vk_total_descriptor_copies=%llu vk_total_descriptor_copy_calls=%llu vk_devices=%zu vk_gpu_color_copies=%llu vk_gpu_color_reuses=%llu vk_gpu_color_bytes=%llu vk_gpu_color_guest_mismatches=%llu vk_color_mirror_bytes=%llu",
+            " vk_total_texture_host_mb=%.1f vk_total_texture_entries=%llu vk_total_descriptor_copies=%llu vk_total_descriptor_copy_calls=%llu vk_devices=%zu vk_gpu_color_copies=%llu vk_gpu_color_reuses=%llu vk_gpu_color_bytes=%llu vk_gpu_color_guest_mismatches=%llu vk_color_mirror_bytes=%llu vk_total_render_passes=%llu vk_total_pass_reuses=%llu vk_total_pipeline_binds=%llu t_total_fence_wait_ms=%.1f",
             (unsigned long long)core_.queue_submissions,(unsigned long long)core_.draw_batches,
             core_.shaders.Compiled(),core_.shaders.Hits(),core_.shaders.Evicted(),
             (unsigned long long)core_.pipeline_creates,(unsigned long long)core_.pipeline_hits,
@@ -501,7 +503,8 @@ public:
             (unsigned long long)decodes,(unsigned long long)tex_hits,(unsigned long long)raw_hits,(unsigned long long)evictions,
             buffer_bytes/1048576.0,image_bytes/1048576.0,reserved/1048576.0,(unsigned long long)blocks,
             host_tex/1048576.0,(unsigned long long)entries,(unsigned long long)desc_copies,(unsigned long long)desc_calls,devices.size(),(unsigned long long)gpu_copies,(unsigned long long)gpu_reuses,
-             (unsigned long long)gpu_bytes,(unsigned long long)guest_mismatches,(unsigned long long)mirror_bytes);
+             (unsigned long long)gpu_bytes,(unsigned long long)guest_mismatches,(unsigned long long)mirror_bytes,
+             (unsigned long long)passes,(unsigned long long)pass_reuses,(unsigned long long)binds,fence_us/1000.0);
         return line;
     }
     std::array<uint8_t,4> ReadPixel(uint32_t x,uint32_t y){if(!core_.frame_valid||x>=core_.W||y>=core_.H)throw std::out_of_range("Invalid Vulkan pixel read");return core_.Pixel(x,y);}

@@ -752,10 +752,13 @@ int main(int argc,char** argv){
         // Distinct per-draw vertex and constant storage, one submission
         // for multiple ordered draws. Explicit flush does not read color.
         auto submits=f.queue_submissions,batches=f.draw_batches;
+        const auto passes=f.render_pass_begins,reuses=f.render_pass_reuses;
         f.Draw(argv[1],false,false,false);
         f.Draw(argv[1],false,false,true,false,nullptr,false,nullptr,false,true);
         if(f.queue_submissions!=submits||f.pending_draws!=2)
             throw std::runtime_error("Vulkan draw batch submitted too early");
+        if(f.render_pass_begins!=passes+1||f.render_pass_reuses!=reuses+1||!f.pass_open)
+            throw std::runtime_error("Compatible draws did not share one pass");
         f.FlushBatch();
         if(f.queue_submissions!=submits+1||f.draw_batches!=batches+1||f.pending_draws)
             throw std::runtime_error("Vulkan batch did not submit exactly once");
@@ -794,11 +797,13 @@ int main(int argc,char** argv){
         // Existing blend regression establishes the exact center blend;
         // verify this ordering against a separate explicitly flushed run.
         auto interleaved=f.Pixel(32,32);
+        f.merge_passes=false;
         f.Draw(argv[1],false,false,false);f.FlushBatch();
         f.ClearFrame(0xf0,0xff102030,1,0);f.FlushBatch();
         f.Draw(argv[1],false,false,true,false,nullptr,false,nullptr,false,true);
         Expect("interleaved draw clear reference",f.Pixel(32,32),
             {interleaved[0],interleaved[1],interleaved[2],interleaved[3]});
+        f.merge_passes=true;
         submits=f.queue_submissions;
         for(unsigned i=0;i<VulkanCore::BatchLimit;++i)f.ClearFrame(0xf0,0xff000000u|i,1,0);
         if(f.HasPendingCommands()||f.queue_submissions!=submits+1)
