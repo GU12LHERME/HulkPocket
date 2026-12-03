@@ -115,4 +115,12 @@ int main(){
     assert(setenv("HULK_FRAME_LIMIT","60oops",1)==0);
     assert(DiagnosticFrameLimit()==60);
     unsetenv("HULK_FRAME_LIMIT");
+    assert(setenv("HULK_CONTINUOUS_GAMEPLAY","1",1)==0);
+    assert(SessionFrameLimit()==0&&SessionWatchdogSeconds()==0);
+    swap(10800,true);swap(10801,true);swap(108000,true);swap(0,false);
+    complete_swap=false;swap(10801,false);complete_swap=true;
+    assert(!SessionFrameBudgetReached(0,108000));
+    assert(SessionFrameBudgetReached(10800,10800));
+    unsetenv("HULK_CONTINUOUS_GAMEPLAY");
+    assert(SessionFrameLimit()==60&&SessionWatchdogSeconds()==15);
 }

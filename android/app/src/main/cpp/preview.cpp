@@ -104,7 +104,7 @@ public:
                         if(line.starts_with("HULK INPUT ")){
                             input_events.push_back(line);if(input_events.size()>256)input_events.pop_front();
                         }
-                        if(line.starts_with("HULK RENDERER ")||line.starts_with("HULK OBSERVERS ")||line.starts_with("HULK AUTOMATION ")||line.starts_with("HULK VBLANK ")||line.starts_with("D3D TEXTURE DECODE ")||line.starts_with("Guest stopped:")||
+                        if(line.starts_with("HULK SESSION ")||line.starts_with("HULK RENDERER ")||line.starts_with("HULK OBSERVERS ")||line.starts_with("HULK AUTOMATION ")||line.starts_with("HULK VBLANK ")||line.starts_with("D3D TEXTURE DECODE ")||line.starts_with("Guest stopped:")||
                            line.starts_with("D3D VULKAN DRAW FAILURE")||line.starts_with("D3D LIVE PUSH FAILURE")||
                            line.starts_with("D3D DECLARATION ")||line.starts_with("D3D TWO-SIDED PROGRAM ")||line.starts_with("D3D COPYRECTS ")||line.starts_with("D3D PIXEL SHADER ")||line.starts_with("D3D SAMPLER ")||line.starts_with("D3D FIXED STAGE ")||line.starts_with("HULK DISPLAY ")||line.starts_with("HULK FPS60 ")||
                            line.starts_with("HULK AAUDIO SUMMARY")||line.starts_with("HULK AUDIO SUMMARY")||
@@ -150,7 +150,7 @@ extern "C" JNIEXPORT void JNICALL Java_com_hulkpocket_diagnostic_GameActivity_na
 extern "C" JNIEXPORT void JNICALL Java_com_hulkpocket_diagnostic_GameActivity_nativeStop(JNIEnv*,jclass){hulkpocket::preview_host.stop.store(true);}
 // Automated runs (debug launcher extras): bounded input script and frame limit.
 // Empty script / non-positive limit keep the interactive defaults.
-static std::string automation_script;static int automation_frames=0;
+static std::string automation_script;static int automation_frames=0;static bool automation_diagnostic=false;
 // Opt-in collect mode (launcher checkbox / hulk_collect extra): skip
 // unsupported draws and drop rejected NV2A methods, list every reason.
 static bool collect_failures=false;
@@ -163,7 +163,8 @@ static bool display_widescreen=false,display_fps60=false;
 extern "C" JNIEXPORT void JNICALL Java_com_hulkpocket_diagnostic_GameActivity_nativeDisplay(JNIEnv*,jclass,jboolean widescreen,jboolean fps60){
     display_widescreen=widescreen;display_fps60=fps60;
 }
-extern "C" JNIEXPORT void JNICALL Java_com_hulkpocket_diagnostic_GameActivity_nativeConfigure(JNIEnv* e,jclass,jstring script,jint frames){
+extern "C" JNIEXPORT void JNICALL Java_com_hulkpocket_diagnostic_GameActivity_nativeConfigure(JNIEnv* e,jclass,jstring script,jint frames,jboolean diagnostic){
+    automation_diagnostic=diagnostic;
     automation_script=script?Str(e,script):std::string();
     automation_frames=frames>0&&frames<=10800?frames:0;
 }
@@ -185,7 +186,10 @@ extern "C" JNIEXPORT jint JNICALL Java_com_hulkpocket_diagnostic_GameActivity_na
         setenv("HULK_FVF_SHADER",f.c_str(),1);
         setenv("HULK_ISOLATE_INVALID_XYZ","1",1);
         setenv("HULK_CONTINUE_CREATE","1",1);setenv("HULK_CONTINUE_DRAW","1",1);setenv("HULK_CONTINUE_SWAP","1",1);
+        const bool continuous=vulkan&&!automation_diagnostic&&!collect_failures&&automation_script.empty()&&!automation_frames;
+        if(continuous)setenv("HULK_CONTINUOUS_GAMEPLAY","1",1);else unsetenv("HULK_CONTINUOUS_GAMEPLAY");
         setenv("HULK_FRAME_LIMIT","10800",1);setenv("HULK_WATCHDOG_SECONDS","600",1);setenv("HULK_DRAW_LIMIT",vulkan?"8192":"128",1);
+        std::fprintf(stderr,"HULK SESSION mode=%s frame_limit=%u watchdog_seconds=%u\n",continuous?"gameplay":"diagnostic",continuous?0u:unsigned(automation_frames?automation_frames:10800),hulkpocket::SessionWatchdogSeconds());
         setenv("HULK_COMPACT_AUDIO_TRACE","1",1);setenv("HULK_COMPACT_REPORT","1",1);setenv("HULK_AUDIO_OUTPUT","1",1);
         unsetenv("HULK_INPUT_SCRIPT");unsetenv("HULK_AUDIO_PCM");unsetenv("HULK_REPLAY_BITMAP");
         if(display_widescreen)setenv("HULK_WIDESCREEN","1",1);else unsetenv("HULK_WIDESCREEN");
@@ -197,7 +201,7 @@ extern "C" JNIEXPORT jint JNICALL Java_com_hulkpocket_diagnostic_GameActivity_na
         if(hulkpocket::collect_log.Enabled())
             std::fprintf(stderr,"HULK COLLECT MODE enabled: unsupported draws are skipped and rejected NV2A methods dropped; images are not trustworthy\n");
         std::fprintf(stderr,"HULK AUTOMATION script=%s frame_limit=%s\n",automation_script.empty()?"none":automation_script.c_str(),
-            std::getenv("HULK_FRAME_LIMIT"));
+            continuous?"unlimited":std::getenv("HULK_FRAME_LIMIT"));
         hulkpocket::preview_host.enabled.store(true);
         // Fault lines go straight to this file (the report pipe is lost when
         // the process dies) and the system crash handler then records a

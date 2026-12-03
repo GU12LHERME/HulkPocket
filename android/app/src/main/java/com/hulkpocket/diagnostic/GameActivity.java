@@ -12,11 +12,11 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     private static native void nativeSurface(Surface surface);
     private static native void nativeInput(boolean connected,int buttons,byte[] analog,int lx,int ly,int rx,int ry);
     private static native void nativeStop();
-    private static native void nativeConfigure(String inputScript,int frameLimit);
+    private static native void nativeConfigure(String inputScript,int frameLimit,boolean diagnostic);
     private static native void nativeCollect(boolean on);
     private static native void nativeDisplay(boolean widescreen,boolean fps60);
     private static native int nativeRun(String disc,String module,String partition,String log,String fvf,boolean vulkan);
-    private boolean started=false,finished=false;
+    private boolean started=false,finished=false,closing=false,destroyed=false;
     private int device=-1,keys=0,hat=0,lx=0,ly=0,rx=0,ry=0;
     private final byte[] analog=new byte[8];
     private TextView status;
@@ -52,16 +52,23 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         File partition=new File(getFilesDir(),"preview-partition1");
         for(String dir:new String[]{"TDATA","UDATA"})new File(partition,dir+"/56550039").mkdirs();
         // Automated runs (rp6.py): optional reproducible input script and frame limit.
-        nativeConfigure(getIntent().getStringExtra("input_script"),getIntent().getIntExtra("frame_limit",0));
+        nativeConfigure(getIntent().getStringExtra("input_script"),getIntent().getIntExtra("frame_limit",0),getIntent().getBooleanExtra("diagnostic",false));
         // Collect mode: skip unsupported draws/methods and list every reason (diagnostic only).
         nativeCollect(getIntent().getBooleanExtra("collect",false));
         nativeDisplay(getIntent().getBooleanExtra("widescreen",false),getIntent().getBooleanExtra("fps60",false));
         new Thread(()->{
             int code=nativeRun(disc,module,partition.getAbsolutePath(),new File(getFilesDir(),"preview-report.txt").getAbsolutePath(),getIntent().getStringExtra("fvf"),getIntent().getBooleanExtra("vulkan",false));
             publishRun(code);
-            runOnUiThread(()->{finished=true;status.setVisibility(View.VISIBLE);status.setText("Execução encerrada ("+code+"). Volte ao launcher para exportar o relatório.");});
+            runOnUiThread(()->{
+                finished=true;
+                // The isolated process is single-session: only exit after the
+                // guest, native resource teardown and report publication returned.
+                if(destroyed){System.exit(0);return;}
+                if(closing){finish();return;}
+                status.setVisibility(View.VISIBLE);status.setText("Execução encerrada ("+code+"). Volte ao launcher para exportar o relatório.");
+            });
         },"hulk-game").start();
-        status.postDelayed(()->{if(!finished)status.setVisibility(View.GONE);},3000);
+        status.postDelayed(()->{if(!finished&&!closing)status.setVisibility(View.GONE);},3000);
     }
     // Copy the report and exit code to the app's external files directory,
     // which adb can read without root (Android/data/<package>/files).
@@ -124,6 +131,13 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     @Override public void onInputDeviceChanged(int id){if(device==id&&!pad(InputDevice.getDevice(id)))scan();}
     @Override protected void onResume(){super.onResume();if(input!=null)input.registerInputDeviceListener(this,null);scan();}
     @Override protected void onPause(){if(input!=null)input.unregisterInputDeviceListener(this);device=-1;reset();super.onPause();}
-    @Override public void onBackPressed(){nativeStop();finish();}
-    @Override protected void onDestroy(){nativeStop();nativeSurface(null);super.onDestroy();android.os.Process.killProcess(android.os.Process.myPid());}
+    @Override public void onBackPressed(){
+        if(!started||finished){finish();return;}
+        if(!closing){closing=true;nativeStop();status.setVisibility(View.VISIBLE);status.setText("Encerrando e salvando relatório…");}
+    }
+    @Override protected void onDestroy(){
+        destroyed=true;nativeStop();nativeSurface(null);super.onDestroy();
+        if(!started||finished)System.exit(0);
+        // Otherwise the worker will exit this isolated process after teardown.
+    }
 }

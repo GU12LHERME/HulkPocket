@@ -231,7 +231,7 @@ private:
             auto base=vblank?vblanks_at_swap:waits_at_swap;
             return expanded_preview?PreviewBudgetReached(total,base,kVulkanPreviewWaitsPerFrame):total>=4*frame_limit;
         }
-        const unsigned frame_limit=DiagnosticFrameLimit();
+        const unsigned frame_limit=SessionFrameLimit();
         const bool detailed_draws=std::getenv("HULK_FULL_DRAW_CAPTURE")&&
             std::strcmp(std::getenv("HULK_FULL_DRAW_CAPTURE"),"1")==0;
         uint32_t last_capture_format=0xffffffffu,last_capture_primitive=0xffffffffu;
@@ -373,7 +373,12 @@ private:
     void Pause(X86Context& cpu,std::unique_lock<std::mutex>& lock) {
         Worker* w=nullptr;
         for(size_t i=0;i<count_;++i) if(workers_[i].handle==cpu.thread_handle) w=&workers_[i];
-        cv_.wait(lock,[&]{return stopping_ || !w || !w->suspend;});
+        const auto requested=[] {return preview_host.enabled.load()&&preview_host.stop.load();};
+        const auto ready=[&]{return stopping_ || requested() || !w || !w->suspend;};
+        if(preview_host.enabled.load()){
+            while(!ready())cv_.wait_for(lock,std::chrono::milliseconds(50));
+        }else cv_.wait(lock,ready);
+        if(requested())throw std::runtime_error("Android preview stop requested");
         if(stopping_) throw std::runtime_error("Diagnostic session stopping");
     }
     uint32_t Arg(const X86Context& cpu,unsigned i) {
@@ -538,6 +543,7 @@ private:
         // may arrive. Schedule cooperative mixer progress, not a fake signal.
         if(PreviewAudioClock()&&sound_.HasPendingPlayback())
             deadline=std::min(deadline,Steady::now()+std::chrono::milliseconds(10));
+        if(preview_host.enabled.load())deadline=std::min(deadline,Steady::now()+std::chrono::milliseconds(50));
         return deadline;
     }
     // Cooperative DPC delivery: execute one guest callback at a kernel safe
@@ -745,7 +751,9 @@ private:
         if(ordinal==277) {
             ++critical_[addr];update();
             do {
-                cv_.wait(lock,[&]{auto owner=mem_.Read32(addr+24);return stopping_ || !owner || owner==me;});
+                const auto ready=[&]{auto owner=mem_.Read32(addr+24);return stopping_ || (preview_host.enabled.load()&&preview_host.stop.load()) || !owner || owner==me;};
+                if(preview_host.enabled.load())cv_.wait_for(lock,std::chrono::milliseconds(50),ready);
+                else cv_.wait(lock,ready);
                 Pause(cpu,lock);
             } while(mem_.Read32(addr+24) && mem_.Read32(addr+24)!=me);
             --critical_[addr];
@@ -1785,7 +1793,7 @@ private:
                     live.last_presented_pixels.assign(pixels,pixels+size_t(desc.pitch)*desc.height);
                     live.last_presented_width=desc.width;live.last_presented_height=desc.height;live.last_presented_pitch=desc.pitch;
                     if(!live.diagnostic_swap_returns||(live.diagnostic_swap_returns+1)%120==0||
-                        live.diagnostic_swap_returns+1>=live.frame_limit)live.SaveLastPresented();
+                        SessionFrameBudgetReached(live.frame_limit,live.diagnostic_swap_returns+1))live.SaveLastPresented();
                 }else if(const char* path=std::getenv("HULK_REPLAY_BITMAP");path&&*path){
                     try{WriteDiagnosticBitmap(path,pixels,desc.width,desc.height,desc.pitch);}
                     catch(const std::exception& ex){std::fprintf(stderr,"D3D SWAP BITMAP FAILED: %s\n",ex.what());}
@@ -1805,7 +1813,7 @@ private:
                 if(!swap_opt||std::strcmp(swap_opt,"1")||
                     presented!=live.diagnostic_swap_returns+1||(!vk&&mem_.Read32(cpu.esp)!=0x0031b1d4)||live.buffers.BufferCount()!=2)
                     throw std::runtime_error("D3D original swap reached; guest continuation not enabled or outside verified swap profile");
-                if(presented>=live.frame_limit)
+                if(SessionFrameBudgetReached(live.frame_limit,presented))
                     throw std::runtime_error("D3D diagnostic frame budget reached (offscreen; no gameplay claim)");
                 // Pinned XDK bridge semantics: stable surface headers,
                 // physical data and lock words rotate, return swap count.

@@ -316,7 +316,7 @@ public final class PreviewLauncherActivity extends Activity {
                     Intent g=new Intent(this,GameActivity.class);g.putExtra("disc",disc().getAbsolutePath());g.putExtra("module",module().getAbsolutePath());
                     g.putExtra("fvf",getPreferences(0).getString("moduleFvf",""));g.putExtra("vulkan",vk&&BuildConfig.VULKAN_PREVIEW);
                     if(script!=null)g.putExtra("input_script",script);if(frames>0)g.putExtra("frame_limit",frames);
-                    g.putExtra("collect",collectRun&&vk&&BuildConfig.VULKAN_PREVIEW);
+                    g.putExtra("diagnostic",true);g.putExtra("collect",collectRun&&vk&&BuildConfig.VULKAN_PREVIEW);
                     startActivity(g);
                 }
             });

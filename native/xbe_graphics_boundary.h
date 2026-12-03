@@ -123,10 +123,18 @@ inline unsigned DiagnosticBudget(const char* name,unsigned fallback,unsigned max
     }
     return n?n:fallback;
 }
+// Only the Android interactive Vulkan launcher opts into continuous gameplay.
+// Headless, scripted, collect and legacy GLES sessions retain their budgets.
+inline bool ContinuousGameplay(){
+    const char* value=std::getenv("HULK_CONTINUOUS_GAMEPLAY");
+    return value&&std::strcmp(value,"1")==0;
+}
 // The guest override and host session must agree on the same frame ceiling.
 inline unsigned DiagnosticFrameLimit(){
     return DiagnosticBudget("HULK_FRAME_LIMIT",kDiagnosticFrameLimit,kDiagnosticMaxFrames);
 }
+inline unsigned SessionFrameLimit(){return ContinuousGameplay()?0:DiagnosticFrameLimit();}
+constexpr bool SessionFrameBudgetReached(unsigned limit,unsigned presented){return limit!=0&&presented>=limit;}
 // Keep the historical floor for short sessions, with a bounded per-frame
 // allowance for extended ones. The frame ceiling remains bounded.
 constexpr unsigned DiagnosticSetterLimit(unsigned frames){
@@ -136,6 +144,7 @@ constexpr unsigned DiagnosticSetterLimit(unsigned frames){
 inline unsigned DiagnosticWatchdogSeconds(){
     return DiagnosticBudget("HULK_WATCHDOG_SECONDS",15,kDiagnosticMaxSeconds);
 }
+inline unsigned SessionWatchdogSeconds(){return ContinuousGameplay()?0:DiagnosticWatchdogSeconds();}
 inline unsigned DiagnosticAudioSeconds(){
     const unsigned seconds=DiagnosticWatchdogSeconds();
     return seconds>120?seconds:120;

@@ -922,7 +922,7 @@ public:
         // catch-up after a long pause rather than producing unbounded audio.
         uint32_t frames=mixer_clock_.Advance(uint64_t(elapsed));
         last_=now;++pump_calls_;
-        if(rendered_+frames>uint64_t(kRate)*DiagnosticAudioSeconds())throw std::runtime_error("Audio diagnostic capture budget reached");
+        if(!ContinuousGameplay()&&rendered_+frames>uint64_t(kRate)*DiagnosticAudioSeconds())throw std::runtime_error("Audio diagnostic capture budget reached");
         if(!voices_.empty()||!streams_.empty()||output_||reverb_){
             auto pcm=Render(frames);
             Capture(pcm);
