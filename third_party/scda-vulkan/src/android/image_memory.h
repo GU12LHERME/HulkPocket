@@ -3,6 +3,7 @@
 #include <vulkan/vulkan.h>
 #include <algorithm>
 #include <cassert>
+#include <cstddef>
 #include <vector>
 
 namespace gpu {
@@ -36,7 +37,8 @@ public:
             r = vkAllocateMemory(dev, &ai, nullptr, &memory);
         }
         if (r != VK_SUCCESS) return false;
-        blocks_.push_back({memory, type, dedicated, 0, {{0, ai.allocationSize}}});
+        blocks_.push_back({memory, type, dedicated, 0, {{0, ai.allocationSize}}, ai.allocationSize});
+        reserved_bytes_ += ai.allocationSize;
         bool ok = Take(blocks_.back(), req, out);
         assert(ok);
         return ok;
@@ -48,6 +50,7 @@ public:
         auto it = std::find_if(blocks_.begin(), blocks_.end(), [&](const Block& b) { return b.memory == a.memory; });
         assert(it != blocks_.end());
         if (--it->live == 0) {
+            reserved_bytes_ -= it->size;
             vkFreeMemory(dev, it->memory, nullptr);
             blocks_.erase(it);
         } else {
@@ -64,6 +67,9 @@ public:
         a = {};
     }
 
+    VkDeviceSize ReservedBytes() const { return reserved_bytes_; }
+    std::size_t BlockCount() const { return blocks_.size(); }
+
 private:
     struct Range { VkDeviceSize offset, size; };
     struct Block {
@@ -72,6 +78,7 @@ private:
         bool dedicated;
         uint32_t live;
         std::vector<Range> free;
+        VkDeviceSize size;
     };
     static bool Take(Block& b, const VkMemoryRequirements& req, Allocation& out) {
         for (size_t i = 0; i < b.free.size(); ++i) {
@@ -89,6 +96,7 @@ private:
         return false;
     }
     std::vector<Block> blocks_;
+    VkDeviceSize reserved_bytes_ = 0;
 };
 
 }  // namespace gpu

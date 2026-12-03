@@ -142,7 +142,13 @@ def summarize(report: str, extra: dict | None = None) -> dict:
     if perf:
         fields = dict(kv.split("=", 1) for kv in perf[-1].split() if "=" in kv)
         for key in ("fps", "frame_ms", "draw_ms", "draws", "geom_ms", "guest_ms", "vblank_sleep_ms", "readback_ms",
-                    "window_ms", "t_submit_ms", "t_decode_ms", "t_shader_ms", "t_pipeline_ms"):
+                    "window_ms", "t_submit_ms", "t_decode_ms", "t_shader_ms", "t_pipeline_ms",
+                    "replay_ms", "gpu_wait_ms", "rss_mb", "pss_mb", "rss_peak_mb", "pss_peak_mb",
+                    "vk_total_submits", "vk_total_batches", "vk_total_color_reads", "vk_total_depth_reads",
+                    "vk_total_tex_decodes", "vk_total_tex_hits", "vk_total_raw_hits", "vk_total_tex_evictions",
+                    "vk_total_buffer_mb", "vk_total_image_req_mb", "vk_total_image_reserved_mb", "vk_total_image_blocks",
+                    "vk_total_texture_host_mb", "vk_total_texture_entries", "vk_total_descriptor_copies",
+                    "vk_total_descriptor_copy_calls"):
             if key in fields:
                 try:
                     s[key] = float(fields[key])

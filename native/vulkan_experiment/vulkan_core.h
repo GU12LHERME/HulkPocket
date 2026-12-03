@@ -173,7 +173,7 @@ struct VulkanCore{
     VkFormat depth_format=VK_FORMAT_UNDEFINED;
     VkRenderPass pass{},load_pass{};bool frame_valid=false;VkFramebuffer fb{};VkSampler sampler{};
     bool readback_valid=false;
-    uint64_t readback_copies=0,readback_hits=0,draw_submissions=0;
+    uint64_t readback_copies=0,depth_readback_copies=0,readback_hits=0,draw_submissions=0;
     // Where draw time goes (PERF line): batches closed because full, per-draw
     // flushes for visibility queries, texture content checks, readback waits.
     uint64_t batch_full=0,query_flushes=0,us_texture_check=0,us_readback=0;
@@ -680,7 +680,15 @@ struct VulkanCore{
             }
             packed[i]=(z<<8)|stencil[i];
         }
+        ++depth_readback_copies;
         return packed;
+    }
+    uint64_t TextureHostCapacity()const{
+        uint64_t bytes=0;
+        for(const auto& e:texture_cache)bytes+=sizeof(CachedTexture)+e->bytes.capacity();
+        for(const auto& e:raw_textures)bytes+=sizeof(RawTexture)+e.bytes.capacity();
+        for(const auto& e:last_pixels)bytes+=e.capacity();
+        return bytes;
     }
     void BindCachedTexture(unsigned stage,CachedTexture& e){
         if(stage_cached[stage]==&e){e.used=++texture_cache_tick;return;}

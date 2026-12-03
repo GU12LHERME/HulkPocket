@@ -429,12 +429,27 @@ public:
         // Effect targets draw on their own cores, outside t_coredraw_ms.
         uint64_t aux_draw_us=0,aux_submit_us=0;
         for(const auto& [extent,a]:aux_)if(a.core){aux_draw_us+=a.core->us_draw;aux_submit_us+=a.core->us_submit;}
-        char line[820];
+        // Keep legacy main-core fields for comparisons; total fields include every live auxiliary core.
+        uint64_t submits=0,batches=0,reads=0,depth_reads=0,decodes=0,tex_hits=0,raw_hits=0,evictions=0;
+        uint64_t buffer_bytes=0,image_bytes=0,reserved=0,blocks=0,host_tex=0,desc_copies=0,desc_calls=0,entries=0;
+        auto collect=[&](const VulkanCore& c){
+            submits+=c.queue_submissions;batches+=c.draw_batches;reads+=c.readback_copies;depth_reads+=c.depth_readback_copies;
+            decodes+=c.texture_decodes;tex_hits+=c.texture_cache_hits;raw_hits+=c.raw_texture_hits;evictions+=c.texture_cache_evictions;
+            buffer_bytes+=c.buffer_bytes;image_bytes+=c.image_bytes;reserved+=c.images.ReservedBytes();blocks+=c.images.BlockCount();
+            host_tex+=c.TextureHostCapacity();entries+=c.texture_cache.size();desc_copies+=c.descriptor_copies;desc_calls+=c.descriptor_copy_calls;
+        };
+        collect(core_);
+        for(const auto& [extent,a]:aux_)if(a.core)collect(*a.core);
+        char line[1800];
         std::snprintf(line,sizeof(line),
             " vk_submits=%llu batches=%llu shaders=%zu/%zu/%zu pipelines=%llu/%llu tex_decodes=%llu tex_cache=%llu/%llu raw_hits=%llu samplers=%llu/%llu"
             " t_submit_ms=%.1f t_decode_ms=%.1f t_shader_ms=%.1f t_pipeline_ms=%.1f aux_targets=%zu aux_entries=%llu"
             " batch_full=%llu query_flushes=%llu readbacks=%llu t_texcheck_ms=%.1f t_readback_ms=%.1f"
-            " vk_buffer_mb=%.1f vk_image_mb=%.1f t_coredraw_ms=%.1f t_auxdraw_ms=%.1f t_auxsubmit_ms=%.1f",
+            " vk_buffer_mb=%.1f vk_image_mb=%.1f t_coredraw_ms=%.1f t_auxdraw_ms=%.1f t_auxsubmit_ms=%.1f"
+            " vk_total_submits=%llu vk_total_batches=%llu vk_total_color_reads=%llu vk_total_depth_reads=%llu"
+            " vk_total_tex_decodes=%llu vk_total_tex_hits=%llu vk_total_raw_hits=%llu vk_total_tex_evictions=%llu"
+            " vk_total_buffer_mb=%.1f vk_total_image_req_mb=%.1f vk_total_image_reserved_mb=%.1f vk_total_image_blocks=%llu"
+            " vk_total_texture_host_mb=%.1f vk_total_texture_entries=%llu vk_total_descriptor_copies=%llu vk_total_descriptor_copy_calls=%llu",
             (unsigned long long)core_.queue_submissions,(unsigned long long)core_.draw_batches,
             core_.shaders.Compiled(),core_.shaders.Hits(),core_.shaders.Evicted(),
             (unsigned long long)core_.pipeline_creates,(unsigned long long)core_.pipeline_hits,
@@ -446,7 +461,11 @@ public:
             (unsigned long long)core_.batch_full,(unsigned long long)core_.query_flushes,(unsigned long long)core_.readback_copies,
             core_.us_texture_check/1000.0,core_.us_readback/1000.0,
             core_.buffer_bytes/1048576.0,core_.image_bytes/1048576.0,core_.us_draw/1000.0,
-            aux_draw_us/1000.0,aux_submit_us/1000.0);
+            aux_draw_us/1000.0,aux_submit_us/1000.0,
+            (unsigned long long)submits,(unsigned long long)batches,(unsigned long long)reads,(unsigned long long)depth_reads,
+            (unsigned long long)decodes,(unsigned long long)tex_hits,(unsigned long long)raw_hits,(unsigned long long)evictions,
+            buffer_bytes/1048576.0,image_bytes/1048576.0,reserved/1048576.0,(unsigned long long)blocks,
+            host_tex/1048576.0,(unsigned long long)entries,(unsigned long long)desc_copies,(unsigned long long)desc_calls);
         return line;
     }
     std::array<uint8_t,4> ReadPixel(uint32_t x,uint32_t y){if(!core_.frame_valid||x>=core_.W||y>=core_.H)throw std::out_of_range("Invalid Vulkan pixel read");return core_.Pixel(x,y);}
