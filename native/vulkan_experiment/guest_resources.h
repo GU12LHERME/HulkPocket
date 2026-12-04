@@ -58,6 +58,25 @@ inline void SwapColorChannels(uint8_t* dst,const uint8_t* src,size_t count){
 #endif
     for(;i<count;++i){dst[i*4]=src[i*4+2];dst[i*4+1]=src[i*4+1];dst[i*4+2]=src[i*4];dst[i*4+3]=src[i*4+3];}
 }
+// Compare every visible channel exactly, including alpha. Vectorized
+// channel permutation avoids scalar per-pixel work on ARM64. Padding is
+// excluded by callers, and the final partial vector never overreads.
+inline bool SameSwappedColorRow(const uint8_t* bgra,const uint8_t* rgba,size_t count){
+    size_t i=0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    const uint8x16_t order={2,1,0,3,6,5,4,7,10,9,8,11,14,13,12,15};
+    for(;count-i>=4;i+=4){
+        const auto a=vld1q_u8(bgra+i*4);
+        const auto b=vqtbl1q_u8(vld1q_u8(rgba+i*4),order);
+        if(vminvq_u8(vceqq_u8(a,b))!=255)return false;
+    }
+#endif
+    for(;i<count;++i){
+        const auto* a=bgra+i*4;const auto* b=rgba+i*4;
+        if(a[0]!=b[2]||a[1]!=b[1]||a[2]!=b[0]||a[3]!=b[3])return false;
+    }
+    return true;
+}
 inline gpu::TextureDesc CheckedColorSurface(const gpu::Surface& target,const uint8_t* pixels,uint32_t width,uint32_t height){
     gpu::TextureDesc d{};
     if(!pixels||!width||!height||width>4096||height>4096||!gpu::DescribeSurface(target,d)||!d.linear||d.format!=0x12||
@@ -73,6 +92,7 @@ inline void StoreColor(const gpu::Surface& target,const uint8_t* rgba,uint32_t w
 inline void StorePackedColor(const gpu::Surface& target,const uint8_t* bgra,uint32_t width,uint32_t height){
     const auto d=CheckedColorSurface(target,bgra,width,height);
     auto* dst=gpu::CheckedGuestRange(d.data,uint64_t(d.pitch)*height);
-    for(uint32_t y=0;y<height;++y)std::memcpy(dst+size_t(y)*d.pitch,bgra+size_t(y)*width*4,size_t(width)*4);
+    if(d.pitch==size_t(width)*4)std::memcpy(dst,bgra,size_t(width)*height*4);
+    else for(uint32_t y=0;y<height;++y)std::memcpy(dst+size_t(y)*d.pitch,bgra+size_t(y)*width*4,size_t(width)*4);
 }
 }

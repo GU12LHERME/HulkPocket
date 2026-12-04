@@ -805,7 +805,9 @@ struct VulkanCore{
            d.width!=W||d.height!=H||d.pitch<uint64_t(W)*4)return false;
         const auto* guest=gpu::CheckedGuestRange(d.data,uint64_t(d.pitch)*H);
         const auto* mirror=PackedColorMirror();
-        for(unsigned y=0;y<H;++y)if(std::memcmp(guest+size_t(y)*d.pitch,mirror+size_t(y)*W*4,size_t(W)*4)){
+        if(d.pitch==uint64_t(W)*4){
+            if(std::memcmp(guest,mirror,size_t(W)*H*4)){++gpu_color_guest_mismatches;return false;}
+        }else for(unsigned y=0;y<H;++y)if(std::memcmp(guest+size_t(y)*d.pitch,mirror+size_t(y)*W*4,size_t(W)*4)){
             ++gpu_color_guest_mismatches;return false;
         }
         return true;
@@ -1262,14 +1264,9 @@ struct VulkanCore{
     }
     // Compare visible channels only; row padding belongs to guest memory.
     static bool SameColorBytes(const uint8_t* bgra,uint32_t pitch,const uint8_t* rgba,uint32_t w,uint32_t h){
-        for(uint32_t y=0;y<h;++y){
-            const auto* a=bgra+size_t(y)*pitch;const auto* b=rgba+size_t(y)*w*4;
-            for(uint32_t x=0;x<w;++x){
-                uint32_t guest,host;std::memcpy(&guest,a+x*4,4);std::memcpy(&host,b+x*4,4);
-                const uint32_t swapped=(host&0xff00ff00u)|((host&0xffu)<<16)|((host>>16)&0xffu);
-                if(guest!=swapped)return false;
-            }
-        }
+        if(pitch==uint64_t(w)*4)return SameSwappedColorRow(bgra,rgba,size_t(w)*h);
+        for(uint32_t y=0;y<h;++y)
+            if(!SameSwappedColorRow(bgra+size_t(y)*pitch,rgba+size_t(y)*w*4,w))return false;
         return true;
     }
     // Called only for color-only auxiliary cores, after StoreAux has made

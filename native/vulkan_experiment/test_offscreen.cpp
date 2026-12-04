@@ -57,6 +57,14 @@ int main(int argc,char** argv){
             for(size_t i=0;i<original.size();++i)original[i]=uint8_t(i*13+7);
             SwapColorChannels(swapped.data(),original.data(),37);SwapColorChannels(roundtrip.data(),swapped.data(),37);
             if(roundtrip!=original||swapped[0]!=original[2]||swapped[3]!=original[3])throw std::runtime_error("Color conversion tail mismatch");
+            for(size_t n=0;n<=37;++n){
+                if(!SameSwappedColorRow(swapped.data(),original.data(),n))throw std::runtime_error("Exact color comparison failed");
+                for(size_t b=0;b<n*4;++b){
+                    swapped[b]^=1;
+                    if(SameSwappedColorRow(swapped.data(),original.data(),n))throw std::runtime_error("Color mutation not detected");
+                    swapped[b]^=1;
+                }
+            }
             submits=f.queue_submissions;f.ReplaceColor(bytes(a),33*4);
             if(f.queue_submissions!=submits||f.restore_noops!=1)throw std::runtime_error("Exact restore submitted");
             f.SwitchAuxColor(1,33*4,2,33*4,bytes(b));
