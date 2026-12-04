@@ -150,9 +150,10 @@ struct VulkanCore{
     static constexpr unsigned UploadSlotLimit=4;
     static constexpr VkDeviceSize UploadSlotBytes=1024*1024;
     std::array<Buffer,UploadSlotLimit> upload_staging{};
-    unsigned pending_texture_uploads=0;
+    unsigned pending_texture_uploads=0,pending_restore=0;
+    uint64_t deferred_restores=0,combined_restore_submits=0;
     uint64_t deferred_texture_uploads=0,combined_texture_submits=0;
-    bool HasPendingCommands()const{return pending_draws||pending_clears||pending_color_copies||pending_texture_uploads;}
+    bool HasPendingCommands()const{return pending_draws||pending_clears||pending_color_copies||pending_texture_uploads||pending_restore;}
     uint64_t queue_submissions=0,draw_batches=0;
     Image target,depth;
     // One extra color backing per auxiliary extent: the two blur surfaces
@@ -401,10 +402,11 @@ struct VulkanCore{
         if(!draws&&kind==SubmitKind::Batch){
             if(pending_color_copies)kind=SubmitKind::ColorCopy;
             else if(pending_texture_uploads)kind=SubmitKind::TextureUpload;
+            else if(pending_restore)kind=SubmitKind::Restore;
         }
         Submit(kind);
         if(draws)++draw_batches;
-        pending_draws=pending_clears=pending_color_copies=pending_texture_uploads=0;
+        pending_draws=pending_clears=pending_color_copies=pending_texture_uploads=pending_restore=0;
         batch_descriptor_sets.clear();
     }
     void Begin(){
@@ -427,6 +429,7 @@ struct VulkanCore{
         if(!fence->Submit(queue,0,si))throw std::runtime_error("Vulkan submit failed");
         {ScopedUs wait{us_fence_wait};if(!fence->Begin(0))throw std::runtime_error("Vulkan wait failed");}
         ++queue_submissions;++submit_kinds.at(size_t(kind));
+        if(pending_restore&&(pending_draws||pending_texture_uploads||pending_color_copies||kind==SubmitKind::ColorRead))++combined_restore_submits;
         if(pending_color_copies&&(pending_draws||pending_clears||pending_color_copies>1||kind!=SubmitKind::ColorCopy))++combined_color_copy_submits;
         if(pending_texture_uploads&&(pending_draws||pending_clears||pending_color_copies||pending_texture_uploads>1||kind!=SubmitKind::TextureUpload))++combined_texture_submits;
         if(timestamp_queries){
@@ -1273,17 +1276,20 @@ struct VulkanCore{
             frame_valid=readback_valid=false;color_serial=0;++aux_color_cpu_changes;
         }
     }
-    void RestoreColor(const uint8_t* bgra,uint32_t pitch){
+    void RestoreColor(const uint8_t* bgra,uint32_t pitch,bool defer=false){
         if(!bgra||pitch<uint64_t(W)*4||frame_valid)throw std::invalid_argument("Invalid Vulkan restored color");
         ClearFrame(0xf3,0,1,0);
-        ReplaceColor(bgra,pitch);
+        ReplaceColor(bgra,pitch,defer);
     }
     // Update the color image without discarding existing depth/stencil.
-    void ReplaceColor(const uint8_t* bgra,uint32_t pitch){
+    void ReplaceColor(const uint8_t* bgra,uint32_t pitch,bool defer=false){
         if(!bgra||pitch<uint64_t(W)*4||!frame_valid)throw std::invalid_argument("Invalid Vulkan color replacement");
         if(merge_passes&&readback_valid&&SameColorBytes(bgra,pitch,static_cast<const uint8_t*>(readback.data),W,H)){
             FlushBatch();++restore_noops;return;
         }
+        // The restore staging buffer is distinct from cached upload slots.
+        // Drain its previous reader before replacing or growing it.
+        if(pending_restore)FlushBatch();
         EnsureBuffer(staging,VkDeviceSize(W)*H*4,VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
         auto* dst=static_cast<uint8_t*>(staging.data);
         for(uint32_t y=0;y<H;++y)SwapColorChannels(dst+size_t(y)*W*4,bgra+size_t(y)*pitch,W);
@@ -1296,7 +1302,8 @@ struct VulkanCore{
         vkCmdCopyBufferToImage(cmd,staging.b,target.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&copy);
         Transition(target.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                    VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_TRANSFER_READ_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT);
-        if(HasPendingCommands())FlushBatch(SubmitKind::Restore);else Submit(SubmitKind::Restore);
+        if(defer&&merge_passes){pending_restore=1;++deferred_restores;}
+        else if(HasPendingCommands())FlushBatch(SubmitKind::Restore);else Submit(SubmitKind::Restore);
         cpu_to_gpu_bytes+=uint64_t(W)*H*4;
         std::memcpy(readback.data,staging.data,size_t(W)*H*4);readback_valid=true;ColorChanged();
     }

@@ -68,6 +68,15 @@ int main(int argc,char** argv){
             if(f.frame_valid||f.aux_color_cpu_changes!=2)throw std::runtime_error("Re-entry CPU write ignored");
             f.RestoreColor(bytes(b),33*4);
             Expect("re-entry CPU write restored",f.Pixel(0,0),{1,2,3,255});
+            f.VerifyAuxColor(bytes(a),33*4); // new guest content
+            submits=f.queue_submissions;
+            f.RestoreColor(bytes(a),33*4,true);
+            if(!f.pending_restore||f.queue_submissions!=submits)
+                throw std::runtime_error("Auxiliary restore submitted early");
+            f.Draw(argv[1],false,false,false,false,nullptr,false,nullptr,false,true);
+            Expect("deferred restore preserves outside triangle",f.Pixel(0,0),{18,52,86,255});
+            if(f.queue_submissions!=submits+1||f.pending_restore||!f.combined_restore_submits)
+                throw std::runtime_error("Auxiliary restore not combined with draw");
             f.SnapshotColorTexture(0);f.FlushBatch(); // allocate the sampled image once
             submits=f.queue_submissions;const auto revisions=f.descriptor_revisions[2];
             f.ClearFrame(0xf0,0xffabcdef,1,0);
