@@ -64,8 +64,13 @@ def adb(*args: str, check: bool = True, timeout: float = 120, binary: bool = Fal
     return result.stdout if binary else result.stdout.decode("utf-8", "replace")
 
 
+def normalize_lines(value: str) -> str:
+    # adb shell on Windows can expand an Android newline to CR CR LF.
+    return re.sub(r"\r+\n?", "\n", value)
+
+
 def shell(cmd: str, serial: str | None = None, check: bool = False, timeout: float = 60) -> str:
-    return adb("shell", cmd, check=check, timeout=timeout, serial=serial).strip()
+    return normalize_lines(adb("shell", cmd, check=check, timeout=timeout, serial=serial)).strip()
 
 
 def pick_device(serial: str | None) -> str:
@@ -186,6 +191,7 @@ def stop_kind(summary):
 
 
 def summarize(report: str, extra: dict | None = None, gameplay=None) -> dict:
+    report = normalize_lines(report)
     s: dict = dict(extra or {})
     swaps = re.findall(r"D3D ORIGINAL SWAP OFFSCREEN PASS: presents=(\d+) draws=(\d+) vertices=(\d+) waits=(\d+)", report)
     if swaps:
@@ -404,6 +410,13 @@ def cmd_run(a) -> int:
         raise Rp6Error("initial saves differ from the recording")
     if route and route_meta["route_options"] != {"direct": a.direct, "gles": a.gles}:
         raise Rp6Error("renderer options differ from the recording")
+    if record:
+        # Keep the initial fingerprint even if collection is interrupted.
+        (out / "pad-start.json").write_text(json.dumps({
+            "save_before": save_before,
+            "apk_sha256": apk_sha,
+            "route_options": {"direct": a.direct, "gles": a.gles},
+        }, indent=2), encoding="utf-8")
     shell(f"mkdir -p {EXT}", serial, check=True)
     shell(f"rm -f {EXT}/run-status.txt {EXT}/last-report.txt {EXT}/launcher-status.txt {EXT}/pad-input.hpad",
           serial, check=True)
@@ -672,6 +685,14 @@ def cmd_pull_xbe(a) -> int:
 
 
 def self_test() -> None:
+    status = normalize_lines("exit=5\r\r\nstop_source=android_back\r\r\n")
+    source = re.search(r"^stop_source=(\w+)$", status, re.M)
+    assert source and source[1] == "android_back"
+    captured = summarize("HULK PAD TRACE mode=record\r\r\n"
+                         "Guest stopped: Android preview stop requested; last indirect target=FE0003A8\r\r\n",
+                         {"stop_source": source[1]})
+    assert captured["pad_trace"] == "record"
+    assert stop_kind(captured) == "android_back"
     assert pad_trace_frames(b"HPAD1" + bytes([1]) + bytes(18)) == 1
     for malformed in (b"HPAD0" + bytes(19), b"HPAD1" + bytes(18), b"HPAD1\x02" + bytes(18)):
         try:
