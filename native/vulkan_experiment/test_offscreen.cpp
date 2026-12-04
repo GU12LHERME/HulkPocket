@@ -1,5 +1,6 @@
 #include "vulkan_bridge_backend.h"
 #include "wsi_selection.h"
+#include "presentation_composer.h"
 #include "../xbe_d3d8_bridge.h"
 using namespace hulkpocket::vkexp;
 namespace {
@@ -37,6 +38,33 @@ int main(int argc,char** argv){
             {std::fstream file(path,std::ios::binary|std::ios::in|std::ios::out);file.seekp(-1,std::ios::end);file.put(char(1));}
             if(!ReadPipelineCache(path.string(),props).empty())throw std::runtime_error("Corrupted opaque pipeline cache accepted");
         }
+        // Execute the same composition pipeline used by WSI, on an ordinary
+        // image. Distinct source corners and nonopaque guest alpha expose
+        // orientation, channel, alpha and layout errors; no actual WSI claim.
+        {
+            auto ctx=std::make_shared<VulkanDeviceContext>();ctx->Init();ctx->window_swapchain=true;
+            Fixture source;source.Init(2,2,ctx);
+            const uint32_t pixels[]={0x00112233,0x40445566,0x80778899,0xffaabbcc};
+            source.RestoreColor(reinterpret_cast<const uint8_t*>(pixels),8);
+            (void)source.ColorPixels();
+            Image output{};Buffer capture{};
+            source.CreateImage(output,2,2,VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+            source.CreateBuffer(capture,16,VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+            const unsigned order[4][4]={{0,1,2,3},{2,0,3,1},{3,2,1,0},{1,3,0,2}};
+            const VkSurfaceTransformFlagBitsKHR rotations[]={VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR,VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR,VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR};
+            for(unsigned i=0;i<4;++i){
+                PresentationComposer compose(*ctx,{2,2},Format,rotations[i],{output.image});
+                compose.Init(source,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+                source.Begin();compose.Record(source.cmd,source,0);
+                VkBufferImageCopy region{};region.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};region.imageExtent={2,2,1};
+                vkCmdCopyImageToBuffer(source.cmd,output.image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,capture.b,1,&region);
+                source.Submit();
+                const auto* bytes=static_cast<const uint8_t*>(capture.data);
+                for(unsigned n=0;n<4;++n){const auto want=pixels[order[i][n]];Expect("composition rotation and opaque alpha",{bytes[4*n],bytes[4*n+1],bytes[4*n+2],bytes[4*n+3]},{int((want>>16)&255),int((want>>8)&255),int(want&255),255});}
+            }
+            source.Destroy(capture);source.Destroy(output);
+            Expect("composition preserves source",source.Pixel(0,0),{17,34,51,0});
+        }
         // The device context must survive either core and share memory blocks.
         {
             auto main=std::make_unique<Fixture>();main->Init();
@@ -46,8 +74,8 @@ int main(int argc,char** argv){
             auto& allocator=main->context->images;
             auto before=allocator.Telemetry();
             Image a{},b{};
-            main->CreateImage(a,64,64,VK_IMAGE_USAGE_TRANSFER_DST_BIT);
-            main->CreateImage(b,128,64,VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+            main->CreateImage(a,64,64,VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_SAMPLED_BIT);
+            main->CreateImage(b,128,64,VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_SAMPLED_BIT);
             auto during=allocator.Telemetry();
             if(during.live!=before.live+a.bytes+b.bytes||during.live+during.free!=allocator.ReservedBytes())
                 throw std::runtime_error("Image pool accounting mismatch");

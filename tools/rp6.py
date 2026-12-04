@@ -150,7 +150,7 @@ def summarize(report: str, extra: dict | None = None) -> dict:
             heavy = [w for w in unique.values() if float(w.get("draws", 0)) > 450]
             s["heavy_windows_retained"] = len(heavy)
             if heavy:
-                for name in ("frame_ms","draw_ms","replay_ms","guest_ms","decl_ms","tables_ms","push_ms","window_ms"):
+                for name in ("frame_ms","draw_ms","replay_ms","guest_ms","decl_ms","tables_ms","push_ms","window_ms","present_thread_cpu_ms"):
                     values = [float(w[name]) for w in heavy if name in w]
                     if values:
                         s["heavy_" + name] = sum(values) / len(values)
@@ -184,7 +184,10 @@ def summarize(report: str, extra: dict | None = None) -> dict:
                     "vk_read_target_switch", "vk_read_copyrects", "vk_read_present", "vk_read_sync", "vk_read_hit_other",
                     "vk_read_hit_aux_guest", "vk_read_hit_aux_entry", "vk_read_hit_target_switch", "vk_read_hit_copyrects",
                     "vk_read_hit_present", "vk_read_hit_sync", "vk_present_frames", "vk_present_submits", "vk_present_rebuilds",
-                    "vk_present_fallbacks", "vk_present_unavailable", "vk_present_acquire_us", "vk_present_queue_us", "vk_present_wait_us"):
+                    "vk_present_fallbacks", "vk_present_unavailable", "vk_present_acquire_us", "vk_present_queue_us", "vk_present_wait_us", "vk_present_composed", "present_thread_cpu_ms",
+                    "vk_image_live_bytes", "vk_image_free_bytes", "vk_image_largest_free_bytes", "vk_image_freed_bytes",
+                    "vk_image_released_bytes", "vk_image_free_ranges", "vk_image_allocations", "vk_image_frees",
+                    "vk_image_pool_reuses", "vk_image_blocks_created", "vk_image_blocks_released"):
             if key in fields:
                 try:
                     s[key] = float(fields[key])
@@ -193,6 +196,7 @@ def summarize(report: str, extra: dict | None = None) -> dict:
         for key in ("shaders", "pipelines", "tex_cache", "vk_submits", "tex_decodes"):
             if key in fields:
                 s[key] = fields[key]
+    s["wsi_diagnostics"] = list(dict.fromkeys(re.findall(r"^HULK SWAPCHAIN (.*)$",report,re.M)))
     stops = [l for l in re.findall(r"^Guest stopped: (.*)$", report, re.M) if "Diagnostic session stopping" not in l]
     if stops:
         s["stop"] = stops[-1][:240]
