@@ -151,7 +151,7 @@ extern "C" JNIEXPORT void JNICALL Java_com_hulkpocket_diagnostic_GameActivity_na
 // Automated runs (debug launcher extras): bounded input script and frame limit.
 // Empty script / non-positive limit keep the interactive defaults.
 static std::string automation_script;static int automation_frames=0;static bool automation_diagnostic=false;static bool vulkan_profile=false,vulkan_legacy=false,guest_profile=false;
-static std::string apk_revision;
+static std::string apk_revision,guest_opt,module_sha;
 // Opt-in collect mode (launcher checkbox / hulk_collect extra): skip
 // unsupported draws and drop rejected NV2A methods, list every reason.
 static bool collect_failures=false;
@@ -164,8 +164,8 @@ static bool display_widescreen=false,display_fps60=false;
 extern "C" JNIEXPORT void JNICALL Java_com_hulkpocket_diagnostic_GameActivity_nativeDisplay(JNIEnv*,jclass,jboolean widescreen,jboolean fps60){
     display_widescreen=widescreen;display_fps60=fps60;
 }
-extern "C" JNIEXPORT void JNICALL Java_com_hulkpocket_diagnostic_GameActivity_nativeConfigure(JNIEnv* e,jclass,jstring script,jint frames,jboolean diagnostic,jboolean profile,jboolean legacy,jboolean guest,jstring revision){
-    automation_diagnostic=diagnostic;vulkan_profile=profile;vulkan_legacy=legacy;guest_profile=guest;apk_revision=revision?Str(e,revision):std::string();
+extern "C" JNIEXPORT void JNICALL Java_com_hulkpocket_diagnostic_GameActivity_nativeConfigure(JNIEnv* e,jclass,jstring script,jint frames,jboolean diagnostic,jboolean profile,jboolean legacy,jboolean guest,jstring revision,jstring opt,jstring sha){
+    automation_diagnostic=diagnostic;vulkan_profile=profile;vulkan_legacy=legacy;guest_profile=guest;apk_revision=revision?Str(e,revision):std::string();guest_opt=opt?Str(e,opt):"unknown";module_sha=sha?Str(e,sha):"";
     automation_script=script?Str(e,script):std::string();
     automation_frames=frames>0&&frames<=10800?frames:0;
 }
@@ -175,7 +175,7 @@ extern "C" JNIEXPORT jint JNICALL Java_com_hulkpocket_diagnostic_GameActivity_na
     try{
         auto d=Str(e,disc),m=Str(e,module),p=Str(e,partition),l=Str(e,log);
         Report report(l);
-        std::fprintf(stderr,"HULK REVISION apk=%s\n",apk_revision.c_str());
+        std::fprintf(stderr,"HULK REVISION apk=%s guest_opt=%s module_sha256=%s\n",apk_revision.c_str(),guest_opt.c_str(),module_sha.c_str());
         auto f=Str(e,fvf);
         if(f.size()!=8||f.find_first_not_of("0123456789abcdefABCDEF")!=std::string::npos)
             throw std::runtime_error("Invalid FVF in local preview package");

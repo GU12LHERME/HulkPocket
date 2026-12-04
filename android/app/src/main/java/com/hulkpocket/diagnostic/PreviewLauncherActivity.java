@@ -74,6 +74,7 @@ public final class PreviewLauncherActivity extends Activity {
             }).show());
         playButton.setOnClickListener(v->{
             Intent i=new Intent(this,GameActivity.class);i.putExtra("disc",disc().getAbsolutePath());i.putExtra("module",module().getAbsolutePath());
+            i.putExtra("guest_opt",getPreferences(0).getString("moduleGuestOpt","unknown"));i.putExtra("module_sha",getPreferences(0).getString("moduleSha",""));
             i.putExtra("fvf",getPreferences(0).getString("moduleFvf",""));i.putExtra("vulkan",vulkan.isChecked());
             i.putExtra("collect",collect.isChecked()&&vulkan.isChecked());
             i.putExtra("vulkan_profile",profile.isChecked()&&vulkan.isChecked());i.putExtra("vulkan_legacy",legacy.isChecked()&&vulkan.isChecked());i.putExtra("guest_profile",guestProfile.isChecked());
@@ -149,6 +150,7 @@ public final class PreviewLauncherActivity extends Activity {
         if(!meta||!code||!"1".equals(p.getProperty("format"))||!BuildConfig.PREVIEW_REVISION.equals(p.getProperty("revision"))||
            !p.getProperty("fvf","").matches("[0-9A-Fa-f]{8}")||!p.getProperty("xbe_sha256","").matches("[0-9a-f]{64}")||
            !p.getProperty("module_sha256","").equals(sha(target)))throw new IOException("Pacote inválido ou de revisão diferente do APK");
+        if(!p.getProperty("guest_opt","unknown").matches("unknown|O2|O3"))throw new IOException("Variante guest inválida");
         byte[] h=new byte[20];try(DataInputStream in=new DataInputStream(new FileInputStream(target))){in.readFully(h);}
         if(h[0]!=127||h[1]!='E'||h[2]!='L'||h[3]!='F'||h[4]!=2||h[5]!=1||h[16]!=3||h[17]!=0||(h[18]&255)!=183||h[19]!=0)throw new IOException("Módulo não é ELF ARM64 compartilhado");
         return p;
@@ -266,7 +268,8 @@ public final class PreviewLauncherActivity extends Activity {
             }else{
                 Properties p=importBundle(uri,target);
                 edit.putString("moduleRevision",p.getProperty("revision"))
-                    .putString("moduleXbe",p.getProperty("xbe_sha256")).putString("moduleFvf",p.getProperty("fvf"));
+                    .putString("moduleXbe",p.getProperty("xbe_sha256")).putString("moduleFvf",p.getProperty("fvf"))
+                    .putString("moduleGuestOpt",p.getProperty("guest_opt","unknown")).putString("moduleSha",p.getProperty("module_sha256"));
             }
             String key=request==10?"disc":"module";
             String old=getPreferences(0).getString(key,"");
@@ -318,6 +321,7 @@ public final class PreviewLauncherActivity extends Activity {
                 if(autoplay){
                     new File(out,"run-status.txt").delete();new File(out,"last-report.txt").delete();
                     Intent g=new Intent(this,GameActivity.class);g.putExtra("disc",disc().getAbsolutePath());g.putExtra("module",module().getAbsolutePath());
+                    g.putExtra("guest_opt",getPreferences(0).getString("moduleGuestOpt","unknown"));g.putExtra("module_sha",getPreferences(0).getString("moduleSha",""));
                     g.putExtra("fvf",getPreferences(0).getString("moduleFvf",""));g.putExtra("vulkan",vk&&BuildConfig.VULKAN_PREVIEW);
                     if(script!=null)g.putExtra("input_script",script);if(frames>0)g.putExtra("frame_limit",frames);
                     g.putExtra("vulkan_profile",i.getBooleanExtra("hulk_vulkan_profile",false));g.putExtra("vulkan_legacy",i.getBooleanExtra("hulk_vulkan_legacy",false));g.putExtra("guest_profile",i.getBooleanExtra("hulk_guest_profile",false));

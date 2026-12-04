@@ -18,7 +18,9 @@ def sha(path):
             h.update(chunk)
     return h.hexdigest()
 
-def metadata(module, xbe, fvf, revision, dynamic):
+def metadata(module, xbe, fvf, revision, dynamic, guest_opt="unknown"):
+    if guest_opt not in ("unknown", "O2", "O3"):
+        raise ValueError("Invalid guest optimization variant")
     if not re.fullmatch(r"[0-9A-Fa-f]{8}", fvf) or int(fvf,16)<0x10000 or int(fvf,16)%4:
         raise ValueError("Invalid locally discovered FVF pointer")
     if not re.fullmatch(r"[0-9a-f]{40}", revision):
@@ -32,11 +34,11 @@ def metadata(module, xbe, fvf, revision, dynamic):
     if not needed or needed-ALLOWED:
         raise ValueError("APK cannot resolve module dependencies: "+", ".join(sorted(needed-ALLOWED or {"missing NEEDED inventory"})))
     return ("format=1\nrevision="+revision+"\nfvf="+fvf.upper()+"\nxbe_sha256="+sha(xbe)+
-            "\nmodule_sha256="+sha(module)+"\n").encode("ascii")
+            "\nmodule_sha256="+sha(module)+"\nguest_opt="+guest_opt+"\n").encode("ascii")
 
-def export(module,xbe,fvf,revision,readelf,dest):
+def export(module,xbe,fvf,revision,readelf,dest,guest_opt="unknown"):
     dynamic=subprocess.check_output([str(readelf),"-d",str(module)],text=True)
-    manifest=metadata(module,xbe,fvf,revision,dynamic)
+    manifest=metadata(module,xbe,fvf,revision,dynamic,guest_opt)
     dest.parent.mkdir(parents=True,exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=dest.parent,delete=False) as f: tmp=pathlib.Path(f.name)
     try:
@@ -54,6 +56,10 @@ def self_test():
         args=(m,x,"0039A000","a"*40)
         good="(NEEDED) Shared library: [libc.so]\n(NEEDED) Shared library: [libc++_shared.so]"
         assert b"fvf=0039A000\n" in metadata(*args,good)
+        assert b"guest_opt=O3\n" in metadata(*args,good,"O3")
+        try: metadata(*args,good,"fast-math")
+        except ValueError: pass
+        else: raise AssertionError("Unknown optimization variant accepted")
         for bad in (good+"\n(NEEDED) Shared library: [libtermux.so]", ""):
             try: metadata(*args,bad)
             except ValueError: pass
@@ -64,6 +70,7 @@ if __name__=="__main__":
     p.add_argument("--self-test",action="store_true")
     for k in ("module","xbe","readelf","output"):p.add_argument("--"+k,type=pathlib.Path)
     p.add_argument("--fvf");p.add_argument("--revision")
+    p.add_argument("--guest-opt",choices=("unknown","O2","O3"),default="unknown")
     a=p.parse_args()
     if a.self_test:self_test()
-    else:export(a.module,a.xbe,a.fvf,a.revision,a.readelf,a.output)
+    else:export(a.module,a.xbe,a.fvf,a.revision,a.readelf,a.output,a.guest_opt)

@@ -207,10 +207,20 @@ def build_module(a) -> int:
     out = ROOT / "build" / ("pc-module" if a.guest_opt == "O2" else "pc-module-" + a.guest_opt.lower()) / "HulkPocket-module.zip"
     out.parent.mkdir(parents=True, exist_ok=True)
     run([sys.executable, ROOT / "tools/export_hulk_preview.py", "--module", module, "--xbe", xbe, "--fvf", fvf,
-         "--revision", revision, "--readelf", ndk_bin / "llvm-readelf", "--output", out])
+         "--revision", revision, "--readelf", ndk_bin / "llvm-readelf", "--output", out, "--guest-opt", a.guest_opt])
     meta = {"revision": revision, "guest_opt": a.guest_opt, "xbe_sha256": xbe_sha, "fvf": fvf, "sdk": SDK_REV, "hulk_config": HULK_REV,
             "module_sha256": hashlib.sha256(module.read_bytes()).hexdigest(), "seconds": round(time.monotonic() - t0, 1)}
     (out.parent / "module.json").write_text(json.dumps(meta, indent=1))
+    if a.profile_symbols:
+        # Exact unstripped ELF for simpleperf's binary cache. Private,
+        # revision/variant/hash keyed; never part of the export archive.
+        symbols = out.parent / "private-symbols" / (revision + "-" + meta["module_sha256"][:16])
+        symbols.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(module, symbols / "libhulk-code.so")
+        with (symbols / "guest-symbols.txt").open("w") as dest:
+            subprocess.run([str(ndk_bin / "llvm-nm"), "-n", "--defined-only", str(module)], stdout=dest, check=True, text=True)
+        (symbols / "module.json").write_text(json.dumps(meta, indent=1))
+        log(f"PRIVATE profiling symbols: {symbols}")
     log(f"module ready: {out.relative_to(ROOT)} in {meta['seconds']} s (revision {revision[:8]}, fvf {fvf})")
     return 0
 
@@ -262,6 +272,7 @@ def main() -> int:
     p.add_argument("--jobs", type=int, default=os.cpu_count() or 4)
     p.add_argument("--min-free-gb", type=float, default=10)
     p.add_argument("--guest-opt", choices=VARIANTS, default="O2", help="generated guest optimization (O3 experimental; isolated cache/output)")
+    p.add_argument("--profile-symbols", action="store_true", help="save private matching ELF and address symbol map for simpleperf")
     p.add_argument("--expected-revision", help="APK git revision; refuse a mismatched module build")
     p.add_argument("--self-test", action="store_true")
     p.add_argument("--references", action="store_true", help="clone pinned Thunderclap into WORK/thunderclap (docs reference)")
