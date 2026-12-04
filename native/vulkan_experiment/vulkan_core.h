@@ -185,6 +185,7 @@ struct VulkanDeviceContext{
 struct VulkanCore{
     // Declared first so shared context outlives all per-target resources.
     std::shared_ptr<VulkanDeviceContext> context;
+    bool presentation_sampled=false;
     VulkanCore()=default;
     VulkanCore(const VulkanCore&)=delete;
     VulkanCore& operator=(const VulkanCore&)=delete;
@@ -553,7 +554,15 @@ struct VulkanCore{
         CreateBuffer(vertex_constants,VkDeviceSize(constant_stride)*BatchLimit,VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
         CreateBuffer(readback,VkDeviceSize(W)*H*4,VK_BUFFER_USAGE_TRANSFER_DST_BIT);
         CreateBuffer(staging,16,VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
-        CreateImage(target,W,H,VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+        VkImageUsageFlags target_usage=VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        if(context->window_swapchain){
+            VkImageFormatProperties prop{};
+            if(vkGetPhysicalDeviceImageFormatProperties(physical,Format,VK_IMAGE_TYPE_2D,VK_IMAGE_TILING_OPTIMAL,
+                target_usage|VK_IMAGE_USAGE_SAMPLED_BIT,0,&prop)==VK_SUCCESS&&W<=prop.maxExtent.width&&H<=prop.maxExtent.height)
+                target_usage|=VK_IMAGE_USAGE_SAMPLED_BIT;
+        }
+        presentation_sampled=bool(target_usage&VK_IMAGE_USAGE_SAMPLED_BIT);
+        CreateImage(target,W,H,target_usage);
         for(auto format:{VK_FORMAT_D24_UNORM_S8_UINT,VK_FORMAT_D32_SFLOAT_S8_UINT}){
             VkFormatProperties fp{};vkGetPhysicalDeviceFormatProperties(physical,format,&fp);
             if(fp.optimalTilingFeatures&VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT){depth_format=format;break;}

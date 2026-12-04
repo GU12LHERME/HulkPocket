@@ -1,4 +1,5 @@
 #include "shader_compiler.h"
+#include "presentation_shaders.h"
 #include "gpu/shaders.h"
 #include "gpu/vertex.h"
 #include "android/vertex_hlsl.h"
@@ -33,6 +34,12 @@ int main(int argc,char** argv){
     std::filesystem::path root=argv[1];std::filesystem::create_directories(root);
     if(!glslang::InitializeProcess())return 3;
     try{
+        Save(root,"presentation.vert.spv",Compile(hulkpocket::vkexp::PresentVertexHlsl,EShLangVertex));
+        unsigned rotation=0;
+        for(auto t:{VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR,VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR,VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR}){
+            auto name="presentation-"+std::to_string(rotation++)+".frag.spv";
+            Save(root,name.c_str(),Compile(hulkpocket::vkexp::PresentFragmentHlsl(t),EShLangFragment));
+        }
         State s{};
         s.rs[kRsLighting]=s.rs[kRsNormalizeNormals]=s.rs[kRsSpecularEnable]=1;
         s.light_enable=7;s.lights[0][0]=3;s.lights[1][0]=1;s.lights[2][0]=2;
