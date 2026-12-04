@@ -1556,13 +1556,13 @@ private:
                 const auto snap_begin=LiveD3dDevice::PerfClock::now();
                 const auto summary=live.bridge.DiagnosticDrawSummary();
                 live.perf_snap_us+=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(LiveD3dDevice::PerfClock::now()-snap_begin).count());
-                std::optional<gpu::State> captured;
+                std::optional<gpu::State> draw_snapshot;
                 auto snapshot=[&]() -> const gpu::State& {
-                    if(!captured){
+                    if(!draw_snapshot){
                         LiveD3dDevice::PerfScope timing{live.perf_snap_us};
-                        captured.emplace(live.bridge.Snapshot());
+                        draw_snapshot.emplace(live.bridge.Snapshot());
                     }
-                    return *captured;
+                    return *draw_snapshot;
                 };
                 if(full_capture)for(auto slot:{2,3,256}){
                     const auto& synced=snapshot();
@@ -1628,7 +1628,7 @@ private:
                     if(full_capture||(frame_draws==0&&live.TraceFrame()))
                         std::fprintf(stderr,"D3D VULKAN LIVE DRAW RETURN: vs=%08X instructions=%zu ps=%08X combiners=%u vertices=%u\n",
                             summary.vs_handle,summary.instructions,summary.ps_handle,summary.combiners,vertices);
-                    if(!captured)++live.draw_snapshots_avoided;
+                    if(!draw_snapshot)++live.draw_snapshots_avoided;
                     Ret(cpu,3,0);return;
                 }
                 const auto& synced=snapshot();
