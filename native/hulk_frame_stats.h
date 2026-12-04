@@ -3,7 +3,34 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <string>
+#include <string_view>
+#include <vector>
 namespace hulkpocket {
+// Split only at token boundaries. Reserve ample space for the record prefix
+// and interval/part labels within the Android collector's 4096-byte limit.
+inline std::vector<std::string> HulkPerfCounterChunks(std::string_view counters){
+    constexpr size_t limit=3000;
+    std::vector<std::string> chunks;
+    std::string current;
+    while(!counters.empty()){
+        const auto start=counters.find_first_not_of(' ');
+        if(start==std::string_view::npos)break;
+        counters.remove_prefix(start);
+        auto end=counters.find(' ');
+        if(end==std::string_view::npos)end=counters.size();
+        auto token=counters.substr(0,end);
+        counters.remove_prefix(end);
+        if(token.size()>limit)token="perf_oversize_token=1";
+        if(!current.empty()&&current.size()+1+token.size()>limit){
+            chunks.push_back(std::move(current));current.clear();
+        }
+        if(!current.empty())current+=' ';
+        current.append(token);
+    }
+    if(!current.empty())chunks.push_back(std::move(current));
+    return chunks;
+}
 // Per-window cumulative hooks are differenced per frame. Replay is part of
 // draw; residual is intentionally not labeled as recompiled guest CPU time.
 struct HulkFrameBreakdown {

@@ -117,7 +117,11 @@ public:
                         if(line.starts_with("D3D ORIGINAL SWAP OFFSCREEN PASS:"))last_swap=line;
                         if(line.starts_with("D3D FRAME CHECKSUM "))last_checksum=line;
                         if(line.starts_with("D3D PERF ")){
-                            last_perf=line;perf_events.push_back(line);if(perf_events.size()>400)perf_events.pop_front();
+                            // One complete primary window plus bounded counter
+                            // continuations; retain at least the previous
+                            // ~400 windows at today's counter volume.
+                            if(!line.starts_with("D3D PERF COUNTERS "))last_perf=line;
+                            perf_events.push_back(line);if(perf_events.size()>1600)perf_events.pop_front();
                         }
                         tail.push_back(std::move(line));line.clear();if(tail.size()>4096)tail.pop_front();
                     }

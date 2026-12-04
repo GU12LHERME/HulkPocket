@@ -229,14 +229,18 @@ private:
                 std::fprintf(stderr,"D3D PERF frames=%u elapsed_ms=%.3f fps=%.2f frame_ms=%.3f readback_ms=%.3f window_ms=%.3f post_ms=%.3f"
                     " draw_ms=%.3f draws=%.1f geom_ms=%.3f gpu_wait_ms=%.3f vblank_sleep_ms=%.3f guest_ms=%.3f copies=%u"
                     " tables_ms=%.3f push_ms=%.3f targets_ms=%.3f decl_ms=%.3f snap_ms=%.3f replay_ms=%.3f rss_mb=%.0f"
-                    " t_rv_ms=%.1f t_rc_ms=%.1f t_rp_ms=%.1f t_rb_ms=%.1f%s%s\n",
+                    " t_rv_ms=%.1f t_rc_ms=%.1f t_rp_ms=%.1f t_rb_ms=%.1f%s\n",
                     perf_frames,elapsed/1000.0,elapsed?n*1000000.0/elapsed:0.0,elapsed/1000.0/n,
                     perf_readback_us/1000.0/n,perf_window_us/1000.0/n,perf_diag_us/1000.0/n,
                     perf_draw_us/1000.0/n,perf_draws/n,perf_geom_us/1000.0/n,perf_wait_us/1000.0/n,perf_vblank_us/1000.0/n,
                     elapsed>hooks?(elapsed-hooks)/1000.0/n:0.0,copy_calls,
                     perf_tables_us/1000.0/n,perf_push_us/1000.0/n,perf_targets_us/1000.0/n,perf_decl_us/1000.0/n,perf_snap_us/1000.0/n,perf_replay_us/1000.0/n,rss_mb,
                     replay_perf[0]/1000.0,replay_perf[1]/1000.0,replay_perf[2]/1000.0,replay_perf[3]/1000.0,
-                    PreviewPerfCounters(backend).c_str(),session);
+                    session);
+                unsigned part=0;
+                for(const auto& counters:HulkPerfCounterChunks(PreviewPerfCounters(backend)))
+                    std::fprintf(stderr,"D3D PERF COUNTERS session_intervals=%llu perf_part=%u %s\n",
+                        (unsigned long long)frame_stats.frames,++part,counters.c_str());
                 slow_frames={};
                 perf_cpu_owner=std::this_thread::get_id();perf_cpu_start_ns=PresentThreadCpuNs();
                 perf_start=end;perf_frames=0;perf_readback_us=perf_window_us=perf_diag_us=0;

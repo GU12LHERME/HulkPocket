@@ -143,10 +143,25 @@ def summarize(report: str, extra: dict | None = None) -> dict:
         s.update(presents=p, draws=d, vertices=v, waits=w)
     perf = PERF.findall(report)
     if perf:
-        windows = [dict(kv.split("=", 1) for kv in line.split() if "=" in kv) for line in perf]
-        # Report exports repeat the last performance line. Deduplicate by
-        # session interval, not by FPS or identical content across frames.
+        def parse_fields(line):
+            return dict(kv.split("=", 1) for kv in line.split() if "=" in kv)
+        windows = [parse_fields(line) for line in perf if not line.startswith("COUNTERS ")]
+        if not windows:
+            windows = [{}]
+        # Legacy reports have one record; new records contain primary timing
+        # and separate counter parts. Never borrow a previous window's counters.
+        # Exports repeat the tail, so merge by the exact interval and part.
         unique = {int(w["session_intervals"]): w for w in windows if w.get("session_intervals", "").isdigit()}
+        parts = {}
+        for line in perf:
+            if not line.startswith("COUNTERS "):
+                continue
+            p = parse_fields(line)
+            interval, part = p.pop("session_intervals", ""), p.pop("perf_part", "")
+            if interval.isdigit() and part.isdigit() and int(interval) in unique:
+                parts[(int(interval), int(part))] = p
+        for (interval, part), p in sorted(parts.items()):
+            unique[interval].update(p)
         fields = unique[max(unique)] if unique else windows[-1]
         if unique:
             s["perf_windows_retained"] = len(unique)
@@ -520,6 +535,14 @@ def self_test() -> None:
     assert s2["perf_windows_retained"]==3 and s2["heavy_windows_retained"]==2
     assert s2["heavy_frame_ms"]==35 and s2["heavy_replay_ms"]==9
     assert s2["guest_opt"]=="O3" and s2["module_sha256"]=="b"*64 and s2["vk_present_frames"]==120
+    primary="D3D PERF frames=60 draws=500 frame_ms=34 session_intervals=239 session_p99_upper_ms=44.5"
+    part1="D3D PERF COUNTERS session_intervals=239 perf_part=1 vk_present_frames=240"
+    part2="D3D PERF COUNTERS session_intervals=239 perf_part=2 vk_gpu_to_cpu_bytes=123456"
+    orphan="D3D PERF COUNTERS session_intervals=299 perf_part=1 vk_present_frames=300"
+    old="D3D PERF COUNTERS session_intervals=179 perf_part=1 vk_gpu_to_cpu_bytes=99"
+    s3=summarize("\n".join([latest,old,primary,part1,part2,orphan,primary,part2]))
+    assert s3["perf_windows_retained"]==2 and s3["heavy_windows_retained"]==2
+    assert s3["session_p99_upper_ms"]==44.5 and s3["vk_present_frames"]==240 and s3["vk_gpu_to_cpu_bytes"]==123456
     print("rp6 report parsing tests passed")
 
 

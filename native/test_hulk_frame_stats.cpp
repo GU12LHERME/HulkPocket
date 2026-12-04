@@ -5,6 +5,15 @@
 #include "hulk_trace_sample.h"
 #include "vulkan_experiment/descriptor_batch_cache.h"
 int main(){
+    std::string counters;
+    for(unsigned i=0;i<500;++i)counters+=" vk_test_"+std::to_string(i)+"="+std::to_string(i);
+    const auto chunks=hulkpocket::HulkPerfCounterChunks(counters);
+    assert(chunks.size()>1);
+    std::string rebuilt;
+    for(const auto& chunk:chunks){assert(!chunk.empty()&&chunk.size()<=3000);rebuilt+=" "+chunk;}
+    assert(rebuilt==counters);
+    assert(hulkpocket::HulkPerfCounterChunks("   ").empty());
+    assert(hulkpocket::HulkPerfCounterChunks(std::string(3001,'x'))[0]=="perf_oversize_token=1");
     unsigned traced=0;
     for(unsigned frame=1;frame<=4560;++frame){
         traced+=hulkpocket::FrameTraceSample(true,false,frame,0);
