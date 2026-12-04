@@ -144,8 +144,9 @@ struct VulkanCore{
     Buffer verts,indices,uniform,vertex_constants,readback,staging,depth_readback,stencil_readback;
     std::array<Buffer,BatchLimit-1> extra_verts{},extra_indices{};
     uint32_t uniform_stride=4096,constant_stride=3072;
-    unsigned pending_draws=0,pending_clears=0;
-    bool HasPendingCommands()const{return pending_draws||pending_clears;}
+    unsigned pending_draws=0,pending_clears=0,pending_color_copies=0;
+    uint64_t deferred_color_copies=0,combined_color_copy_submits=0;
+    bool HasPendingCommands()const{return pending_draws||pending_clears||pending_color_copies;}
     uint64_t queue_submissions=0,draw_batches=0;
     Image target,depth;
     // One extra color backing per auxiliary extent: the two blur surfaces
@@ -366,7 +367,11 @@ struct VulkanCore{
     }
     void FlushBatch(SubmitKind kind=SubmitKind::Batch){
         if(!HasPendingCommands())return;
-        Submit(kind);pending_draws=0;pending_clears=0;++draw_batches;
+        const bool draws=pending_draws||pending_clears;
+        if(!draws&&pending_color_copies&&kind==SubmitKind::Batch)kind=SubmitKind::ColorCopy;
+        Submit(kind);
+        if(draws)++draw_batches;
+        pending_draws=pending_clears=pending_color_copies=0;
     }
     void Begin(){
         FlushBatch();
@@ -388,6 +393,7 @@ struct VulkanCore{
         if(!fence->Submit(queue,0,si))throw std::runtime_error("Vulkan submit failed");
         {ScopedUs wait{us_fence_wait};if(!fence->Begin(0))throw std::runtime_error("Vulkan wait failed");}
         ++queue_submissions;++submit_kinds.at(size_t(kind));
+        if(pending_color_copies&&(pending_draws||pending_clears||pending_color_copies>1||kind!=SubmitKind::ColorCopy))++combined_color_copy_submits;
         if(timestamp_queries){
             uint64_t ticks[2]{};
             if(vkGetQueryPoolResults(dev,timestamp_queries,0,2,sizeof(ticks),ticks,sizeof(uint64_t),VK_QUERY_RESULT_64_BIT)==VK_SUCCESS){
@@ -655,17 +661,22 @@ struct VulkanCore{
     }
     // Snapshot the finished color image into a separate sampled image.
     // The next draw never reads and writes the same Vulkan attachment.
-    void SnapshotColorTexture(unsigned stage){SnapshotColorTextureFrom(*this,stage);}
+    void SnapshotColorTexture(unsigned stage){SnapshotColorTextureFrom(*this,stage,merge_passes);}
     // Exact RGBA snapshot, same device and owner thread. Never bind an image
     // still used as an attachment: use an independent sampled image per stage.
-    void SnapshotColorTextureFrom(VulkanCore& source,unsigned stage){
+    // Cross-core deferral is opt-in: the bridge must flush the consumer
+    // before switching its target or mutating the source. Standalone callers
+    // retain immediate completion by default.
+    void SnapshotColorTextureFrom(VulkanCore& source,unsigned stage,bool defer=false){
         if(stage>=textures.size()||!source.frame_valid||context!=source.context||!source.color_serial)
             throw std::invalid_argument("Invalid shared framebuffer texture snapshot");
         if(sampled_color_serial[stage]==source.color_serial){++gpu_color_reuses;return;}
-        source.FlushBatch();FlushBatch();
+        if(&source!=this)source.FlushBatch();
         const auto width=source.W,height=source.H;
         bool resize=stage_cached[stage]||tex_width[stage]!=width||tex_height[stage]!=height||tex_levels[stage]!=1||tex_cube[stage]||tex_depth[stage]!=1||tex_shadow[stage]||tex_depth_snapshot[stage];
         auto& texture=textures[stage];
+        // Resource replacement cannot invalidate already recorded descriptors.
+        if(resize||!defer)FlushBatch();
         if(resize){
             Destroy(texture);
             CreateImage(texture,width,height,VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT,Format,VK_IMAGE_ASPECT_COLOR_BIT,1);
@@ -674,7 +685,7 @@ struct VulkanCore{
         tex_rect[stage]=true;tex_cube[stage]=false;tex_shadow[stage]=0;tex_depth_snapshot[stage]=false;
         // GPU copies are not represented by the CPU decoded-pixel cache.
         last_pixels[stage].clear();raw_textures[stage]={};stage_cached[stage]=nullptr;
-        Begin();
+        if(HasPendingCommands())EndPass();else Begin();
         Transition(texture.image,resize?VK_IMAGE_LAYOUT_UNDEFINED:VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                    resize?0:VK_ACCESS_SHADER_READ_BIT,VK_ACCESS_TRANSFER_WRITE_BIT,
                    resize?VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT:VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT);
@@ -684,13 +695,19 @@ struct VulkanCore{
         vkCmdCopyImage(cmd,source.target.image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,texture.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&copy);
         Transition(texture.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                    VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
-        Submit(SubmitKind::ColorCopy);
-        VkDescriptorImageInfo im{VK_NULL_HANDLE,texture.view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-        VkWriteDescriptorSet wr{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};wr.dstSet=set;wr.dstBinding=2+stage;
-        wr.descriptorCount=1;wr.descriptorType=VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;wr.pImageInfo=&im;
-        WriteDescriptor(wr);
+        if(defer){++pending_color_copies;++deferred_color_copies;}
+        else Submit(SubmitKind::ColorCopy);
+        // Rewriting the same sampled view only changes descriptor revisions,
+        // not the image content; slot sets already reference the live view.
+        if(resize){
+            VkDescriptorImageInfo im{VK_NULL_HANDLE,texture.view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            VkWriteDescriptorSet wr{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};wr.dstSet=set;wr.dstBinding=2+stage;
+            wr.descriptorCount=1;wr.descriptorType=VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;wr.pImageInfo=&im;
+            WriteDescriptor(wr);
+        }
         sampled_color_serial[stage]=source.color_serial;
         ++gpu_color_copies;gpu_color_bytes+=uint64_t(width)*height*4;
+        if(pending_color_copies==BatchLimit)FlushBatch();
     }
     // A readback remains mandatory for untracked raw guest reads. Only use
     // its GPU source as a texture if the visible BGRA bytes still match RAM.

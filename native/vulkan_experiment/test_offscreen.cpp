@@ -61,6 +61,15 @@ int main(int argc,char** argv){
             if(f.frame_valid||f.aux_color_cpu_changes!=2)throw std::runtime_error("Re-entry CPU write ignored");
             f.RestoreColor(bytes(b),33*4);
             Expect("re-entry CPU write restored",f.Pixel(0,0),{1,2,3,255});
+            f.SnapshotColorTexture(0);f.FlushBatch(); // allocate the sampled image once
+            submits=f.queue_submissions;const auto revisions=f.descriptor_revisions[2];
+            f.ClearFrame(0xf0,0xffabcdef,1,0);
+            f.SnapshotColorTexture(0);
+            if(f.queue_submissions!=submits||f.pending_color_copies!=1||f.descriptor_revisions[2]!=revisions)
+                throw std::runtime_error("Same-view snapshot forced submit or descriptor rewrite");
+            f.Draw(argv[1],false,true,false,false,nullptr,false,nullptr,false,true);
+            f.FlushBatch();
+            if(f.queue_submissions!=submits+1||!f.combined_color_copy_submits)throw std::runtime_error("Snapshot not batched with draw");
         }
         { Fixture f;f.Init();
         f.Draw(argv[1],false,false,false);Expect("diffuse center",f.Pixel(32,32),{0,255,0,255});Expect("outside triangle",f.Pixel(0,0),{0,0,0,255});
