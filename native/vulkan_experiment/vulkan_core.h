@@ -146,7 +146,13 @@ struct VulkanCore{
     uint32_t uniform_stride=4096,constant_stride=3072;
     unsigned pending_draws=0,pending_clears=0,pending_color_copies=0;
     uint64_t deferred_color_copies=0,combined_color_copy_submits=0;
-    bool HasPendingCommands()const{return pending_draws||pending_clears||pending_color_copies;}
+    // Bounded independent staging slots, retained until synchronous submit.
+    static constexpr unsigned UploadSlotLimit=4;
+    static constexpr VkDeviceSize UploadSlotBytes=1024*1024;
+    std::array<Buffer,UploadSlotLimit> upload_staging{};
+    unsigned pending_texture_uploads=0;
+    uint64_t deferred_texture_uploads=0,combined_texture_submits=0;
+    bool HasPendingCommands()const{return pending_draws||pending_clears||pending_color_copies||pending_texture_uploads;}
     uint64_t queue_submissions=0,draw_batches=0;
     Image target,depth;
     // One extra color backing per auxiliary extent: the two blur surfaces
@@ -332,6 +338,7 @@ struct VulkanCore{
             for(auto& b:extra_indices)Destroy(b);
             Destroy(uniform);Destroy(vertex_constants);Destroy(readback);Destroy(staging);
             Destroy(depth_readback);Destroy(stencil_readback);
+            for(auto& b:upload_staging)Destroy(b);
             fence.reset();
             if(pool)vkDestroyCommandPool(dev,pool,nullptr);
         }
@@ -391,10 +398,13 @@ struct VulkanCore{
     void FlushBatch(SubmitKind kind=SubmitKind::Batch){
         if(!HasPendingCommands())return;
         const bool draws=pending_draws||pending_clears;
-        if(!draws&&pending_color_copies&&kind==SubmitKind::Batch)kind=SubmitKind::ColorCopy;
+        if(!draws&&kind==SubmitKind::Batch){
+            if(pending_color_copies)kind=SubmitKind::ColorCopy;
+            else if(pending_texture_uploads)kind=SubmitKind::TextureUpload;
+        }
         Submit(kind);
         if(draws)++draw_batches;
-        pending_draws=pending_clears=pending_color_copies=0;
+        pending_draws=pending_clears=pending_color_copies=pending_texture_uploads=0;
         batch_descriptor_sets.clear();
     }
     void Begin(){
@@ -418,6 +428,7 @@ struct VulkanCore{
         {ScopedUs wait{us_fence_wait};if(!fence->Begin(0))throw std::runtime_error("Vulkan wait failed");}
         ++queue_submissions;++submit_kinds.at(size_t(kind));
         if(pending_color_copies&&(pending_draws||pending_clears||pending_color_copies>1||kind!=SubmitKind::ColorCopy))++combined_color_copy_submits;
+        if(pending_texture_uploads&&(pending_draws||pending_clears||pending_color_copies||pending_texture_uploads>1||kind!=SubmitKind::TextureUpload))++combined_texture_submits;
         if(timestamp_queries){
             uint64_t ticks[2]{};
             if(vkGetQueryPoolResults(dev,timestamp_queries,0,2,sizeof(ticks),ticks,sizeof(uint64_t),VK_QUERY_RESULT_64_BIT)==VK_SUCCESS){
@@ -990,9 +1001,11 @@ struct VulkanCore{
         }
         if(cacheable){
             EvictTexturesFor(pixels.size());
-            FlushBatch();
-            EnsureBuffer(staging,pixels.size(),VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
-            std::memcpy(staging.data,pixels.data(),pixels.size());
+            const bool defer=merge_passes&&pixels.size()<=UploadSlotBytes;
+            if(!defer||pending_texture_uploads==UploadSlotLimit)FlushBatch();
+            auto& upload=defer?upload_staging[pending_texture_uploads]:staging;
+            EnsureBuffer(upload,pixels.size(),VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+            std::memcpy(upload.data,pixels.data(),pixels.size());
             auto entry=std::make_unique<CachedTexture>();
             entry->key=raw_key;entry->bytes.assign(source,source+source_bytes);
             if(colors){std::memcpy(entry->palette.data(),colors,1024);entry->has_palette=true;}
@@ -1000,12 +1013,14 @@ struct VulkanCore{
             entry->cube=desc.cube;entry->rect=desc.linear;entry->gpu_bytes=pixels.size();
             CreateImage(entry->image,desc.width,desc.height,VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT,Format,aspect,desc.levels,desc.cube,desc.depth);
             try{
-                Begin();
+                if(HasPendingCommands())EndPass();else Begin();
                 Transition(entry->image.image,VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,0,VK_ACCESS_TRANSFER_WRITE_BIT,
                            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,desc.levels,faces,aspect);
-                vkCmdCopyBufferToImage(cmd,staging.b,entry->image.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,uint32_t(copies.size()),copies.data());
+                vkCmdCopyBufferToImage(cmd,upload.b,entry->image.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,uint32_t(copies.size()),copies.data());
                 Transition(entry->image.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,desc.levels,faces,aspect);
-                Submit(SubmitKind::TextureUpload);cpu_to_gpu_bytes+=pixels.size();
+                if(defer){++pending_texture_uploads;++deferred_texture_uploads;}
+                else Submit(SubmitKind::TextureUpload);
+                cpu_to_gpu_bytes+=pixels.size();
             }catch(...){Destroy(entry->image);throw;}
             texture_cache_bytes+=entry->gpu_bytes;
             texture_cache.push_back(std::move(entry));

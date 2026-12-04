@@ -162,6 +162,23 @@ int main(int argc,char** argv){
         f.UploadGuestTexture(tex);
         f.Draw(argv[1],false,true,false,false,&guest_state,false,&assembled);
         Expect("guest BGRA texture and indexed geometry",f.Pixel(32,32),{64,128,255,255});
+        // Two distinct cache misses must keep their staging bytes alive
+        // until both draws complete. The final draw samples the second.
+        {
+            const uint32_t red[]={0xffff0000,0xffff0000,0xffff0000,0xffff0000};
+            const uint32_t green[]={0xff00ff00,0xff00ff00,0xff00ff00,0xff00ff00};
+            const auto submits=f.queue_submissions;
+            memory.Write(0x80100000,red,sizeof(red));f.UploadGuestTexture(tex);
+            f.Draw(argv[1],false,true,false,false,&guest_state,false,&assembled);
+            memory.Write(0x80100000,green,sizeof(green));f.UploadGuestTexture(tex);
+            f.Draw(argv[1],false,true,false,false,&guest_state,false,&assembled);
+            if(f.pending_texture_uploads!=2||f.queue_submissions!=submits)
+                throw std::runtime_error("Independent texture uploads submitted early");
+            Expect("batched distinct texture uploads",f.Pixel(32,32),{0,255,0,255});
+            if(f.queue_submissions!=submits+1||f.pending_texture_uploads||!f.combined_texture_submits)
+                throw std::runtime_error("Texture transfers and draws not combined");
+            memory.Write(0x80100000,pixels,sizeof(pixels));f.UploadGuestTexture(tex);
+        }
         auto raw_decodes_before=f.texture_decodes,raw_hits_before=f.raw_texture_hits,uploads_before=f.texture_uploads;
         f.UploadGuestTexture(tex);f.UploadGuestTexture(tex);
         if(f.texture_decodes!=raw_decodes_before||f.raw_texture_hits!=raw_hits_before+2||f.texture_uploads!=uploads_before)
@@ -834,12 +851,13 @@ int main(int argc,char** argv){
         // rewrite it. Dynamic uniform/vertex slots remain independent.
         const auto reuse_before=f.descriptor_set_reuses;
         f.Draw(argv[1],false,false,false);
-        VkDescriptorImageInfo image{VK_NULL_HANDLE,f.textures[1].view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        const auto original_view=f.stage_cached[0]?f.stage_cached[0]->image.view:f.textures[0].view;
+        VkDescriptorImageInfo image{VK_NULL_HANDLE,original_view==f.textures[1].view?f.textures[0].view:f.textures[1].view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
         write.dstSet=f.set;write.dstBinding=2;write.descriptorCount=1;write.descriptorType=VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;write.pImageInfo=&image;
         f.WriteDescriptor(write);
         f.Draw(argv[1],false,false,false);
-        image.imageView=f.textures[0].view;f.WriteDescriptor(write);
+        image.imageView=original_view;f.WriteDescriptor(write);
         const auto copies_before=f.descriptor_copies;
         f.Draw(argv[1],false,false,true,false,nullptr,false,nullptr,false,true);
         if(f.batch_descriptor_sets.size()!=2||f.descriptor_set_reuses!=reuse_before+1||f.descriptor_copies!=copies_before)
