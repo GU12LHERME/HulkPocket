@@ -17,6 +17,7 @@
 #include "hulk_preview_host.h"
 #include "hulk_frame_present.h"
 #include "hulk_frame_stats.h"
+#include "hulk_trace_sample.h"
 #include "hulk_hook_profile.h"
 #include "hulk_collect.h"
 #include "hulk_title_display.h"
@@ -259,6 +260,17 @@ private:
         const unsigned diagnostic_draw_limit=expanded_preview
             ?DiagnosticBudget("HULK_DRAW_LIMIT",kVulkanPreviewDrawsPerFrame,kVulkanPreviewMaxDrawsPerFrame)
             :DiagnosticBudget("HULK_DRAW_LIMIT",kDiagnosticDrawsPerFrame,512);
+        bool TraceFrame()const{
+            return FrameTraceSample(expanded_preview&&compact_capture,detailed_draws,diagnostic_swap_returns+1,frame_limit);
+        }
+        unsigned push_trace_calls=0;
+        bool TracePush(){
+            return !expanded_preview||!compact_capture||detailed_draws||
+                DiagnosticTracePoll(++push_trace_calls);
+        }
+        bool TraceSetter()const{
+            return !expanded_preview||!compact_capture||detailed_draws||DiagnosticTracePoll(setter_calls);
+        }
         bool TraceGraphics()const{
             return !expanded_preview||!compact_capture||detailed_draws||
                 diagnostic_swap_returns<2||DiagnosticTracePoll(diagnostic_draw_returns);
@@ -309,7 +321,7 @@ private:
     }
     void DrainLivePush(LiveD3dDevice& live,bool flush_before_reuse=false){
         live.buffers.RefillScratch([&](uint32_t begin,uint32_t end){
-        const bool trace=live.TraceGraphics();
+        const bool trace=live.TracePush();
         auto dump=[&]{
             for(auto m:DecodeNv2aMethods(mem_,begin,end))
                 std::fprintf(stderr,"D3D LIVE PUSH method=%04X value=%08X\n",m.method,m.value);
@@ -909,7 +921,8 @@ private:
                 if(live.SetterLimitReached())
                     throw std::runtime_error("D3D live setter budget exceeded");
                 ++live.setter_calls;
-                if(live.TraceGraphics()){
+                const bool trace_setter=live.TraceSetter();
+                if(trace_setter){
                     std::fprintf(stderr,"D3D LIVE SETTER caller=%08X id=%08X ECX=%08X EDX=%08X stack_args=%u\n",
                         mem_.Read32(cpu.esp),ordinal,cpu.ecx,cpu.edx,n);
                     for(unsigned i=0;i<n;++i)std::fprintf(stderr,"D3D LIVE ARG %u=%08X\n",i,Arg(cpu,i));
@@ -917,7 +930,7 @@ private:
                 // Preserve ordering with direct guest writes. Only supported
                 // state-only packets may be consumed; unknown ones stop.
                 DrainLivePush(live);
-                XbeD3dDefaultTrace trace(mem_,live.bridge.Snapshot(),live.TraceGraphics());
+                XbeD3dDefaultTrace trace(mem_,live.bridge.Snapshot(),trace_setter);
                 apply(trace);
                 live.bridge.AdoptLiveSetters(trace.State());
             }
@@ -1592,7 +1605,7 @@ private:
                     ++live.diagnostic_draw_returns;live.diagnostic_vertices+=vertices;
                     if(synced.vs&&synced.vs->program.empty())++live.diagnostic_lit_returns;
                     if(!synced.ps)++live.diagnostic_texture_returns;
-                    if(full_capture||frame_draws==0)
+                    if(full_capture||(frame_draws==0&&live.TraceFrame()))
                         std::fprintf(stderr,"D3D VULKAN LIVE DRAW RETURN: vs=%08X instructions=%zu ps=%08X combiners=%u vertices=%u\n",
                             synced.vs_handle,synced.vs?synced.vs->program.size()/4:0,
                             synced.ps?synced.ps->handle:0,synced.ps?synced.ps->def[53]&255:0,vertices);
@@ -1785,12 +1798,15 @@ private:
                             result==FramePaceResult::NotResident?"unavailable: pacing flag or code not resident":"unavailable: SwapBuffers code differs (other build)");
                     }
                 }
-                std::fprintf(stderr,"D3D ORIGINAL SWAP caller=%08X flags=%08X\n",mem_.Read32(cpu.esp),Arg(cpu,0));
 #ifdef HULK_ENABLE_GLES_DEVICE_PROBE
+                // Still print invalid ownership attempts before rejection.
+                if(!live_d3d_||default_trace_||live_d3d_->owner!=cpu.thread_handle||live_d3d_->TraceFrame())
+                    std::fprintf(stderr,"D3D ORIGINAL SWAP caller=%08X flags=%08X\n",mem_.Read32(cpu.esp),Arg(cpu,0));
                 if(default_trace_||!live_d3d_||live_d3d_->owner!=cpu.thread_handle)
                     throw std::runtime_error("D3D swap without owned live device");
                 auto& live=*live_d3d_;
                 const char* allow=std::getenv("HULK_CONTINUE_DRAW");
+                const bool trace_frame=live.TraceFrame();
                 const bool no_draw=live.diagnostic_draw_returns==live.draws_at_swap;
                 const auto caller=mem_.Read32(cpu.esp);
                 // Vulkan uses the checked resource state rather than a
@@ -1848,7 +1864,7 @@ private:
                 live.RecordPresentPerf(perf_begin,perf_readback,perf_window,LiveD3dDevice::PerfClock::now());
                 if(checksum&&presented>1&&hash==live.last_frame_hash)++live.identical_frames;
                 live.last_frame_hash=hash;
-                std::fprintf(stderr,"D3D ORIGINAL SWAP OFFSCREEN PASS: presents=%u draws=%u vertices=%u waits=%u (reduced diagnostic)\n",
+                if(trace_frame)std::fprintf(stderr,"D3D ORIGINAL SWAP OFFSCREEN PASS: presents=%u draws=%u vertices=%u waits=%u (reduced diagnostic)\n",
                     presented,live.diagnostic_draw_returns,live.diagnostic_vertices,live.diagnostic_gpu_waits);
                 if(checksum)std::fprintf(stderr,"D3D FRAME CHECKSUM frame=%u/%u hash=%016llX identical_to_previous_total=%u draws_in_frame=%u\n",
                     presented,live.frame_limit,static_cast<unsigned long long>(hash),live.identical_frames,live.diagnostic_draw_returns-live.draws_at_swap);
@@ -1879,7 +1895,7 @@ private:
                 live.waits_at_swap=live.diagnostic_gpu_waits;
                 live.vblanks_at_swap=live.diagnostic_vblanks;
                 ++live.diagnostic_swap_returns;
-                std::fprintf(stderr,"D3D ORIGINAL SWAP RETURN: count=%u front=%08X back=%08X (next frame requires full clear)\n",n,mem_.Read32(front+4),mem_.Read32(back+4));
+                if(trace_frame)std::fprintf(stderr,"D3D ORIGINAL SWAP RETURN: count=%u front=%08X back=%08X (next frame requires full clear)\n",n,mem_.Read32(front+4),mem_.Read32(back+4));
                 input_frame_=n;
                 Ret(cpu,1,n);return;
 #else

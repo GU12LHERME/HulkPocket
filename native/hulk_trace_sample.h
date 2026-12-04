@@ -24,6 +24,11 @@ inline double ReportSeconds(){
 // prints the per-window delta: a stalled streaming thread stops reading
 // (RP6 48a20ad: in-game background sound stopped after a save attempt).
 inline std::atomic<uint64_t> disc_read_bytes{0};
+// Keep startup and periodic frame evidence, plus a requested bounded
+// run's final frame. Full diagnostics retain their original cadence.
+inline constexpr bool FrameTraceSample(bool compact,bool detailed,uint32_t frame,uint32_t limit){
+    return !compact||detailed||frame<=2||frame%60==0||(limit&&frame>=limit);
+}
 // Without compact mode every occurrence prints. With it: the first 16,
 // then every 1024th (DiagnosticTracePoll's cadence).
 inline bool TraceSample(std::atomic<unsigned>& count){

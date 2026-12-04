@@ -2,8 +2,18 @@
 #include <cassert>
 #include <cmath>
 #include "hulk_hook_profile.h"
+#include "hulk_trace_sample.h"
 #include "vulkan_experiment/descriptor_batch_cache.h"
 int main(){
+    unsigned traced=0;
+    for(unsigned frame=1;frame<=4560;++frame){
+        traced+=hulkpocket::FrameTraceSample(true,false,frame,0);
+        assert(hulkpocket::FrameTraceSample(false,false,frame,0));
+        assert(hulkpocket::FrameTraceSample(true,true,frame,0));
+    }
+    assert(traced==78);
+    assert(hulkpocket::FrameTraceSample(true,false,17,17));
+    assert(!hulkpocket::FrameTraceSample(true,false,17,0));
     hulkpocket::HulkFrameStats s;
     assert(s.PercentileMs(95)==-1&&s.Low1Fps()==0);
     for(int i=0;i<98;++i)s.Add(30000);
