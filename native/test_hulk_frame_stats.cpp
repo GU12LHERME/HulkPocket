@@ -2,6 +2,7 @@
 #include <cassert>
 #include <cmath>
 #include "hulk_hook_profile.h"
+#include "vulkan_experiment/descriptor_batch_cache.h"
 int main(){
     hulkpocket::HulkFrameStats s;
     assert(s.PercentileMs(95)==-1&&s.Low1Fps()==0);
@@ -27,4 +28,16 @@ int main(){
         hulkpocket::HulkHookProfile::Scope on(enabled,i%4,1);
     }
     assert(disabled.Samples()==0&&enabled.Samples()>0&&enabled.Samples()<4096);
+    hulkpocket::vkexp::DescriptorBatchCache<256> cache;
+    for(unsigned i=0;i<256;++i){
+        auto [slot,inserted]=cache.FindOrInsert({i,1,2,3,4,5,6,7},i);
+        assert(slot==i&&inserted);
+    }
+    for(unsigned i=0;i<256;++i){
+        auto [slot,inserted]=cache.FindOrInsert({i,1,2,3,4,5,6,7},0);
+        assert(slot==i&&!inserted);
+    }
+    cache.clear();assert(cache.empty());
+    auto [slot,inserted]=cache.FindOrInsert({255,1,2,3,4,5,6,7},0);
+    assert(slot==0&&inserted);
 }

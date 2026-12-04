@@ -10,6 +10,7 @@
 #include "vertex_plan.h"
 #include "runtime_shaders.h"
 #include "draw_constants.h"
+#include "descriptor_batch_cache.h"
 #include <array>
 #include <cassert>
 #include <cmath>
@@ -229,9 +230,9 @@ struct VulkanCore{
     // Dynamic uniform offsets are independent of the descriptor set. Reuse
     // exact image/sampler combinations within the current synchronous batch.
     // Resource destruction always drains pending draws before recycling handles.
-    using DescriptorKey=std::array<uint64_t,8>;
+    using DescriptorKey=DescriptorBatchCache<BatchLimit>::Key;
     DescriptorKey descriptor_key{};
-    std::map<DescriptorKey,unsigned> batch_descriptor_sets;
+    DescriptorBatchCache<BatchLimit> batch_descriptor_sets;
     uint64_t descriptor_set_reuses=0,descriptor_set_misses=0,descriptor_base_writes=0,us_descriptor=0;
     template<class Handle> static uint64_t DescriptorHandle(Handle handle){
         static_assert(sizeof(Handle)<=sizeof(uint64_t));
@@ -297,6 +298,8 @@ struct VulkanCore{
     std::array<uint64_t,4> sampled_color_serial{};
     uint64_t gpu_color_copies=0,gpu_color_reuses=0,gpu_color_bytes=0,gpu_color_guest_mismatches=0;
     void ColorChanged(){color_serial=++context->color_serial_counter;}
+    enum class ReadReason:size_t {Other,AuxGuest,AuxEntry,TargetSwitch,CopyRects,Present,Sync,Count};
+    std::array<uint64_t,size_t(ReadReason::Count)> color_read_reasons{},color_hit_reasons{};
     uint64_t readback_copies=0,depth_readback_copies=0,readback_hits=0,draw_submissions=0;
     // Where draw time goes (PERF line): batches closed because full, per-draw
     // flushes for visibility queries, texture content checks, readback waits.
@@ -758,8 +761,8 @@ struct VulkanCore{
         }else ++color_mirror_hits;
         return packed_guest_mirror.data();
     }
-    void StoreGuestColor(const gpu::Surface& s){
-        const auto* rgba=ColorPixels();
+    void StoreGuestColor(const gpu::Surface& s,ReadReason reason=ReadReason::Other){
+        const auto* rgba=ColorPixels(reason);
         if(merge_passes)StorePackedColor(s,PackedColorMirror(),W,H);else StoreColor(s,rgba,W,H);
         ++guest_color_stores;
     }
@@ -1166,7 +1169,7 @@ struct VulkanCore{
     }
     // GPU color remains authoritative between draws. Read CPU pixels only
     // at explicit consumers (present, resource sync, capture or pixel probe).
-    const uint8_t* ColorPixels(){
+    const uint8_t* ColorPixels(ReadReason reason=ReadReason::Other){
         if(!frame_valid)throw std::logic_error("Readback of uninitialized Vulkan frame");
         if(!readback_valid){
             ScopedUs readback_timing{us_readback};
@@ -1178,10 +1181,10 @@ struct VulkanCore{
             }else{
                 Begin();ReadbackCommands();Submit(SubmitKind::ColorRead);
             }
-            readback_valid=true;++readback_copies;gpu_to_cpu_bytes+=uint64_t(W)*H*4;
+            readback_valid=true;++readback_copies;++color_read_reasons.at(size_t(reason));gpu_to_cpu_bytes+=uint64_t(W)*H*4;
         }else{
             // Pending depth/stencil-only work still needs to complete.
-            FlushBatch();++readback_hits;
+            FlushBatch();++readback_hits;++color_hit_reasons.at(size_t(reason));
         }
         return static_cast<const uint8_t*>(readback.data);
     }
@@ -1416,8 +1419,8 @@ struct VulkanCore{
             ScopedUs timing{us_descriptor};
             bool reused=false;
             if(merge_passes){
-                auto [it,inserted]=batch_descriptor_sets.try_emplace(descriptor_key,slot);
-                descriptor_slot=it->second;reused=!inserted;
+                auto [existing,inserted]=batch_descriptor_sets.FindOrInsert(descriptor_key,slot);
+                descriptor_slot=existing;reused=!inserted;
             }
             if(reused)++descriptor_set_reuses;
             else{

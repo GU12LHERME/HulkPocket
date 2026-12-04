@@ -158,7 +158,12 @@ def summarize(report: str, extra: dict | None = None) -> dict:
                     "vk_submit_color_copy", "vk_submit_depth_copy", "vk_submit_restore", "vk_submit_init",
                     "vk_aux_color_reuses", "vk_aux_color_misses", "vk_aux_color_cpu_changes", "vk_restore_noops",
                     "vk_parked_color_host_bytes", "vk_deferred_color_copies", "vk_combined_color_copy_submits", "vk_color_mirror_builds", "vk_color_mirror_hits", "vk_guest_color_stores", "vk_texture_index_lookups", "vk_texture_index_candidates", "vk_descriptor_set_reuses", "vk_descriptor_set_misses",
-                    "vk_descriptor_base_writes", "t_descriptor_ms", "vk_deferred_texture_uploads", "vk_combined_texture_submits", "vk_deferred_restores", "vk_combined_restore_submits"):
+                    "vk_descriptor_base_writes", "t_descriptor_ms", "vk_deferred_texture_uploads", "vk_combined_texture_submits", "vk_deferred_restores", "vk_combined_restore_submits", "slow_max_ms", "slow_max_interval", "slow_draw_ms", "slow_replay_ms",
+                    "slow_guest_residual_ms", "slow_draws", "slow_readback_ms", "slow_window_ms", "slow_wait_ms", "slow_vblank_ms",
+                    "slow_post_ms", "slow_over50", "slow_over67", "vk_read_other", "vk_read_aux_guest", "vk_read_aux_entry",
+                    "vk_read_target_switch", "vk_read_copyrects", "vk_read_present", "vk_read_sync", "vk_read_hit_other",
+                    "vk_read_hit_aux_guest", "vk_read_hit_aux_entry", "vk_read_hit_target_switch", "vk_read_hit_copyrects",
+                    "vk_read_hit_present", "vk_read_hit_sync"):
             if key in fields:
                 try:
                     s[key] = float(fields[key])

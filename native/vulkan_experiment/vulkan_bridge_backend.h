@@ -83,7 +83,7 @@ class VulkanBridgeBackend final:public gpu::Backend {
                d.pitch>=uint64_t(d.width)*4;
     }
     void StoreAux(AuxTarget& a){
-        if(a.dirty&&a.core&&a.core->frame_valid)a.core->StoreGuestColor(a.target);
+        if(a.dirty&&a.core&&a.core->frame_valid)a.core->StoreGuestColor(a.target,VulkanCore::ReadReason::AuxGuest);
         // Even a copy-only consumer must finish before another core can
         // modify or park the source attachment referenced in its commands.
         if(a.core)a.core->FlushBatch();
@@ -105,7 +105,7 @@ class VulkanBridgeBackend final:public gpu::Backend {
         if(reenter){
             SettleAux();
             // Effects sample the main frame through guest memory.
-            if(target_.header&&core_.frame_valid)Writeback();
+            if(target_.header&&core_.frame_valid)Writeback(VulkanCore::ReadReason::AuxEntry);
             core_.FlushBatch();
             ++aux_entries_;
         }
@@ -275,7 +275,7 @@ class VulkanBridgeBackend final:public gpu::Backend {
                 throw std::logic_error("Vulkan partial color target alias");
             // Finish and store the previous target before reusing the image.
             // An untouched rotated backing already resides in guest memory.
-            if(core_.frame_valid)Writeback();
+            if(core_.frame_valid)Writeback(VulkanCore::ReadReason::TargetSwitch);
             core_.FlushBatch();
             core_.frame_valid=false;core_.readback_valid=false;rotated_=true;
         }
@@ -294,10 +294,10 @@ class VulkanBridgeBackend final:public gpu::Backend {
         catch(...){core_.frame_valid=false;throw;}
         rotated_=false;
     }
-    void Writeback(){
+    void Writeback(VulkanCore::ReadReason reason=VulkanCore::ReadReason::Other){
         if(!target_.header)throw std::logic_error("No initialized Vulkan target");
         EnsureColor();
-        core_.StoreGuestColor(target_);
+        core_.StoreGuestColor(target_,reason);
         if(!Saved(address_,pitch_)){
             // Invalidate overlapping older layouts; never restore a
             // differently pitched or partially aliased saved backing.
@@ -450,7 +450,7 @@ public:
         if(DepthOverlap(a.data,uint64_t(a.pitch)*a.height)||DepthOverlap(b.data,uint64_t(b.pitch)*b.height))
             throw std::logic_error("Vulkan copy aliases depth");
         bool from_target=active(a),to_target=active(b);
-        if(from_target||to_target)Writeback();
+        if(from_target||to_target)Writeback(VulkanCore::ReadReason::CopyRects);
         const auto* source=gpu::CheckedGuestRange(a.data,uint64_t(a.pitch)*a.height);
         auto* dest=gpu::CheckedGuestRange(b.data,uint64_t(b.pitch)*b.height);
         // Snapshot before any write only when the complete backing spans
@@ -487,6 +487,7 @@ public:
         uint64_t parked_reuses=0,parked_misses=0,parked_cpu_changes=0,restore_noops=0,parked_host_bytes=0;
         uint64_t deferred_copies=0,combined_copy_submits=0,mirror_builds=0,mirror_hits=0,guest_stores=0,index_lookups=0,index_candidates=0;
         std::array<uint64_t,size_t(VulkanCore::SubmitKind::Count)> kinds{};
+        std::array<uint64_t,size_t(VulkanCore::ReadReason::Count)> read_reasons{},hit_reasons{};
         std::set<const VulkanDeviceContext*> devices;
         auto collect=[&](const VulkanCore& c){
             submits+=c.queue_submissions;batches+=c.draw_batches;reads+=c.readback_copies;depth_reads+=c.depth_readback_copies;
@@ -508,6 +509,7 @@ public:
             upload_deferred+=c.deferred_texture_uploads;upload_combined+=c.combined_texture_submits;
             restore_deferred+=c.deferred_restores;restore_combined+=c.combined_restore_submits;
             for(size_t i=0;i<kinds.size();++i)kinds[i]+=c.submit_kinds[i];
+            for(size_t i=0;i<read_reasons.size();++i){read_reasons[i]+=c.color_read_reasons[i];hit_reasons[i]+=c.color_hit_reasons[i];}
         };
         collect(core_);
         for(const auto& [extent,a]:aux_)if(a.core)collect(*a.core);
@@ -553,10 +555,17 @@ public:
              (unsigned long long)index_lookups,(unsigned long long)index_candidates,
              (unsigned long long)desc_reuses,(unsigned long long)desc_misses,(unsigned long long)desc_writes,desc_us/1000.0,(unsigned long long)upload_deferred,(unsigned long long)upload_combined,
              (unsigned long long)restore_deferred,(unsigned long long)restore_combined);
-        return line;
+        std::string result=line;
+        constexpr const char* names[]={"other","aux_guest","aux_entry","target_switch","copyrects","present","sync"};
+        static_assert(std::size(names)==size_t(VulkanCore::ReadReason::Count));
+        for(size_t i=0;i<read_reasons.size();++i){
+            result+=" vk_read_";result+=names[i];result+='=';result+=std::to_string(read_reasons[i]);
+            result+=" vk_read_hit_";result+=names[i];result+='=';result+=std::to_string(hit_reasons[i]);
+        }
+        return result;
     }
     std::array<uint8_t,4> ReadPixel(uint32_t x,uint32_t y){if(!core_.frame_valid||x>=core_.W||y>=core_.H)throw std::out_of_range("Invalid Vulkan pixel read");return core_.Pixel(x,y);}
-    void ReadbackColor(const gpu::Surface& s){Target(s);Writeback();}
+    void ReadbackColor(const gpu::Surface& s){Target(s);Writeback(VulkanCore::ReadReason::Present);}
     void BeginRotatedFrame(const gpu::Surface& s){
         if(!target_.header||target_.header!=s.header||!core_.frame_valid)throw std::logic_error("Invalid Vulkan rotation");
         core_.FlushBatch();
@@ -579,7 +588,7 @@ public:
                 throw std::logic_error("Vulkan partial depth resource overlap");
             ReadbackDepth(slot);return;
         }
-        if(target_.header&&uint64_t(data)<uint64_t(address_)+uint64_t(pitch_)*core_.H&&uint64_t(address_)<uint64_t(data)+size)Writeback();
+        if(target_.header&&uint64_t(data)<uint64_t(address_)+uint64_t(pitch_)*core_.H&&uint64_t(address_)<uint64_t(data)+size)Writeback(VulkanCore::ReadReason::Sync);
     }
     void SyncLate(uint32_t data)override{Sync(data,1);}
     void Flush()override{core_.FlushBatch();if(active_aux_)active_aux_->core->FlushBatch();}
