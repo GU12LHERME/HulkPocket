@@ -270,6 +270,16 @@ int main(){
     mem.Write32(0x14000+12*3,20);mem.Write32(0x14000+12*3+8,0x15000);
     bridge.SyncGuestDrawTables(0x14000,0x12000,0x13000);
     auto synced=bridge.Snapshot();
+    {
+        const auto summary=bridge.DiagnosticDrawSummary();
+        assert(summary.zero_viewport==(!synced.viewport.w||!synced.viewport.h));
+        assert(summary.packed==bool(synced.vs&&synced.vs->program.empty()));
+        assert(summary.has_ps==bool(synced.ps));
+        assert(summary.vs_handle==synced.vs_handle);
+        assert(summary.ps_handle==(synced.ps?synced.ps->handle:0));
+        assert(summary.instructions==(synced.vs?synced.vs->program.size()/4:0));
+        assert(summary.combiners==(synced.ps?synced.ps->def[53]&255u:0));
+    }
     assert(synced.rs[gpu::kRsFogEnable]==1&&synced.tss[2][gpu::kTssColorOp]==4);
     assert(synced.streams[3].vb==0x15000&&synced.streams[3].stride==20);
     mem.Write32(0x14000+12*3,0);
@@ -374,6 +384,7 @@ int main(){
     assert(bridge.SyncFixedDiffuseShader(dev2)==0x42);
     assert(bridge.VerifyGuestGeometry(2,0,1020,0)==1020);
     assert(bridge.Snapshot().viewport.w==0&&backend.draws==2);
+    assert(bridge.DiagnosticDrawSummary().zero_viewport);
     mem.Write32(shader+0x14+3*16+4,8);
     bool invalid_layout=false;
     try{bridge.SyncFixedDiffuseShader(dev2);}catch(const std::logic_error&){invalid_layout=true;}

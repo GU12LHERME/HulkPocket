@@ -1340,6 +1340,19 @@ public:
         if(!initialized_||!surface)throw std::logic_error("No initialized present surface");
         backend_.Present(Surface(surface));return ++presents_;
     }
+    struct DrawDiagnosticSummary{
+        bool zero_viewport=false,packed=false,has_ps=false;
+        uint32_t vs_handle=0,ps_handle=0,combiners=0;
+        size_t instructions=0;
+    };
+    DrawDiagnosticSummary DiagnosticDrawSummary(){
+        std::lock_guard guard(lock_);
+        return {!state_.viewport.w||!state_.viewport.h,
+            state_.vs&&state_.vs->program.empty(),bool(state_.ps),
+            state_.vs_handle,state_.ps?state_.ps->handle:0,
+            state_.ps?state_.ps->def[53]&255u:0,
+            state_.vs?state_.vs->program.size()/4:0};
+    }
     gpu::State Snapshot(){std::lock_guard guard(lock_);return state_;}
     std::array<uint64_t,4> ReplayPerf(){
         std::lock_guard guard(lock_);

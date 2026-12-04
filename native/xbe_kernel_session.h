@@ -229,14 +229,14 @@ private:
                 std::fprintf(stderr,"D3D PERF frames=%u elapsed_ms=%.3f fps=%.2f frame_ms=%.3f readback_ms=%.3f window_ms=%.3f post_ms=%.3f"
                     " draw_ms=%.3f draws=%.1f geom_ms=%.3f gpu_wait_ms=%.3f vblank_sleep_ms=%.3f guest_ms=%.3f copies=%u"
                     " tables_ms=%.3f push_ms=%.3f targets_ms=%.3f decl_ms=%.3f snap_ms=%.3f replay_ms=%.3f rss_mb=%.0f"
-                    " t_rv_ms=%.1f t_rc_ms=%.1f t_rp_ms=%.1f t_rb_ms=%.1f%s\n",
+                    " t_rv_ms=%.1f t_rc_ms=%.1f t_rp_ms=%.1f t_rb_ms=%.1f diag_draw_snapshots_avoided=%llu%s\n",
                     perf_frames,elapsed/1000.0,elapsed?n*1000000.0/elapsed:0.0,elapsed/1000.0/n,
                     perf_readback_us/1000.0/n,perf_window_us/1000.0/n,perf_diag_us/1000.0/n,
                     perf_draw_us/1000.0/n,perf_draws/n,perf_geom_us/1000.0/n,perf_wait_us/1000.0/n,perf_vblank_us/1000.0/n,
                     elapsed>hooks?(elapsed-hooks)/1000.0/n:0.0,copy_calls,
                     perf_tables_us/1000.0/n,perf_push_us/1000.0/n,perf_targets_us/1000.0/n,perf_decl_us/1000.0/n,perf_snap_us/1000.0/n,perf_replay_us/1000.0/n,rss_mb,
                     replay_perf[0]/1000.0,replay_perf[1]/1000.0,replay_perf[2]/1000.0,replay_perf[3]/1000.0,
-                    session);
+                    (unsigned long long)draw_snapshots_avoided,session);
                 unsigned part=0;
                 for(const auto& counters:HulkPerfCounterChunks(PreviewPerfCounters(backend)))
                     std::fprintf(stderr,"D3D PERF COUNTERS session_intervals=%llu perf_part=%u %s\n",
@@ -267,6 +267,7 @@ private:
         bool TraceFrame()const{
             return FrameTraceSample(expanded_preview&&compact_capture,detailed_draws,diagnostic_swap_returns+1,frame_limit);
         }
+        uint64_t draw_snapshots_avoided=0;
         unsigned push_trace_calls=0;
         bool TracePush(){
             return !expanded_preview||!compact_capture||detailed_draws||
@@ -1550,18 +1551,30 @@ private:
                         indexed?Arg(cpu,1):Arg(cpu,2),indexed?Arg(cpu,2):0,VulkanPreviewSelected()?&prepared:nullptr);
                 }
                 if(live.TraceGraphics())std::fprintf(stderr,"D3D ORIGINAL GEOMETRY ASSEMBLED: fvf=%08X vertices=%u (not rendered)\n",fvf,vertices);
+                // The ordinary Vulkan path needs only a few diagnostic
+                // fields; replay still validates and copies its own state.
                 const auto snap_begin=LiveD3dDevice::PerfClock::now();
-                auto synced=live.bridge.Snapshot();
+                const auto summary=live.bridge.DiagnosticDrawSummary();
                 live.perf_snap_us+=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(LiveD3dDevice::PerfClock::now()-snap_begin).count());
+                std::optional<gpu::State> captured;
+                auto snapshot=[&]() -> const gpu::State& {
+                    if(!captured){
+                        LiveD3dDevice::PerfScope timing{live.perf_snap_us};
+                        captured.emplace(live.bridge.Snapshot());
+                    }
+                    return *captured;
+                };
                 if(full_capture)for(auto slot:{2,3,256}){
+                    const auto& synced=snapshot();
                     std::fprintf(stderr,"D3D DRAW MATRIX %u",slot);
                     for(auto v:synced.transforms[slot])std::fprintf(stderr," %08X",std::bit_cast<uint32_t>(v));
                     std::fprintf(stderr,"\n");
                 }
-                const bool zero_viewport=!synced.viewport.w||!synced.viewport.h;
+                const bool zero_viewport=summary.zero_viewport;
                 const char* allow=std::getenv("HULK_CONTINUE_DRAW");
                 const bool opted_in=allow&&std::strcmp(allow,"1")==0;
-                if(synced.vs&&synced.vs->program.empty()&&!live.diagnostic_lit_returns){
+                if(summary.packed&&!live.diagnostic_lit_returns){
+                    const auto& synced=snapshot();
                     std::fprintf(stderr,"D3D PACKED NORMAL GEOMETRY PASS vertices=%u lighting=%u specular=%u ambient=%08X diffuse_source=%u ambient_source=%u\n",
                         vertices,synced.rs[gpu::kRsLighting],synced.rs[gpu::kRsSpecularEnable],synced.rs[gpu::kRsAmbient],
                         synced.rs[gpu::kRsDiffuseMaterialSource],synced.rs[gpu::kRsAmbientMaterialSource]);
@@ -1593,6 +1606,9 @@ private:
                     catch(const std::exception& ex){
                         const auto collected=collect_log.Record("draw",ex.what());
                         if(collected==CollectLog::Result::Repeat){Ret(cpu,3,0);return;}
+                        // Replay filters a local copy and leaves bridge state intact.
+                        // Keep full state for error evidence, even in compact mode.
+                        const auto& synced=snapshot();
                         // program = captured vertex program instructions (0: fixed or declaration only).
                         std::fprintf(stderr,"D3D VULKAN DRAW FAILURE frame=%u draw=%u caller=%08X prim=%u start=%u count=%u indices=%08X fvf=%08X ps=%08X program=%zu\n",
                             live.diagnostic_swap_returns+1,frame_draws,caller,Arg(cpu,0),start,count,indices,fvf,synced.ps?synced.ps->handle:0,
@@ -1607,14 +1623,15 @@ private:
                         throw;
                     }
                     ++live.diagnostic_draw_returns;live.diagnostic_vertices+=vertices;
-                    if(synced.vs&&synced.vs->program.empty())++live.diagnostic_lit_returns;
-                    if(!synced.ps)++live.diagnostic_texture_returns;
+                    if(summary.packed)++live.diagnostic_lit_returns;
+                    if(!summary.has_ps)++live.diagnostic_texture_returns;
                     if(full_capture||(frame_draws==0&&live.TraceFrame()))
                         std::fprintf(stderr,"D3D VULKAN LIVE DRAW RETURN: vs=%08X instructions=%zu ps=%08X combiners=%u vertices=%u\n",
-                            synced.vs_handle,synced.vs?synced.vs->program.size()/4:0,
-                            synced.ps?synced.ps->handle:0,synced.ps?synced.ps->def[53]&255:0,vertices);
+                            summary.vs_handle,summary.instructions,summary.ps_handle,summary.combiners,vertices);
+                    if(!captured)++live.draw_snapshots_avoided;
                     Ret(cpu,3,0);return;
                 }
+                const auto& synced=snapshot();
                 if(((!indexed&&caller==0x0031c10f)||(indexed&&caller==0x00327371&&indices))&&(fvf==0x142||synced.vs)&&
                    ((Arg(cpu,0)==5&&count&&count%3==0)||(Arg(cpu,0)==6&&count>=3))){
                     if(frame_draws>=live.diagnostic_draw_limit)

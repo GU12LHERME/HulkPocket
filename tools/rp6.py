@@ -180,7 +180,7 @@ def summarize(report: str, extra: dict | None = None) -> dict:
             if m.group(3):
                 s["module_sha256"] = m.group(3)
         for key in ("fps", "frame_ms", "draw_ms", "draws", "geom_ms", "guest_ms", "vblank_sleep_ms", "readback_ms",
-                    "window_ms", "t_submit_ms", "t_decode_ms", "t_shader_ms", "t_pipeline_ms",
+                    "window_ms", "t_submit_ms", "t_decode_ms", "t_shader_ms", "t_pipeline_ms", "diag_draw_snapshots_avoided",
                     "replay_ms", "gpu_wait_ms", "rss_mb", "pss_mb", "rss_peak_mb", "pss_peak_mb",
                     "session_intervals", "session_ms", "session_fps", "session_frame_ms", "session_p95_upper_ms",
                     "session_p99_upper_ms", "session_1pct_low_est_fps", "pss_sample_frame",
