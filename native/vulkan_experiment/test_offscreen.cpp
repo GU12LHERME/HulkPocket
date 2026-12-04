@@ -41,6 +41,13 @@ int main(int argc,char** argv){
             f.RestoreColor(bytes(a),33*4);
             if(f.queue_submissions!=submits+1)throw std::runtime_error("Restore split clear and upload");
             Expect("auxiliary first restore",f.Pixel(0,0),{18,52,86,255});
+            const auto* mirror=f.PackedColorMirror();
+            if(mirror[0]!=0x56||mirror[1]!=0x34||mirror[2]!=0x12||mirror[3]!=0xff||f.PackedColorMirror()!=mirror||f.color_mirror_builds!=1||f.color_mirror_hits!=1)
+                throw std::runtime_error("Packed mirror conversion or reuse failed");
+            std::vector<uint8_t> original(37*4),swapped(37*4),roundtrip(37*4);
+            for(size_t i=0;i<original.size();++i)original[i]=uint8_t(i*13+7);
+            SwapColorChannels(swapped.data(),original.data(),37);SwapColorChannels(roundtrip.data(),swapped.data(),37);
+            if(roundtrip!=original||swapped[0]!=original[2]||swapped[3]!=original[3])throw std::runtime_error("Color conversion tail mismatch");
             submits=f.queue_submissions;f.ReplaceColor(bytes(a),33*4);
             if(f.queue_submissions!=submits||f.restore_noops!=1)throw std::runtime_error("Exact restore submitted");
             f.SwitchAuxColor(1,33*4,2,33*4,bytes(b));

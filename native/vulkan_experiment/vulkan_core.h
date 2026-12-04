@@ -709,6 +709,21 @@ struct VulkanCore{
         ++gpu_color_copies;gpu_color_bytes+=uint64_t(width)*height*4;
         if(pending_color_copies==BatchLimit)FlushBatch();
     }
+    uint64_t color_mirror_builds=0,color_mirror_hits=0,guest_color_stores=0;
+    const uint8_t* PackedColorMirror(){
+        if(!frame_valid||!readback_valid||!color_serial)throw std::logic_error("Invalid packed color mirror");
+        if(mirror_serial!=color_serial){
+            packed_guest_mirror.resize(size_t(W)*H*4);
+            SwapColorChannels(packed_guest_mirror.data(),static_cast<const uint8_t*>(readback.data),size_t(W)*H);
+            mirror_serial=color_serial;++color_mirror_builds;
+        }else ++color_mirror_hits;
+        return packed_guest_mirror.data();
+    }
+    void StoreGuestColor(const gpu::Surface& s){
+        const auto* rgba=ColorPixels();
+        if(merge_passes)StorePackedColor(s,PackedColorMirror(),W,H);else StoreColor(s,rgba,W,H);
+        ++guest_color_stores;
+    }
     // A readback remains mandatory for untracked raw guest reads. Only use
     // its GPU source as a texture if the visible BGRA bytes still match RAM.
     // Build the mirror from GPU bytes, never from possibly modified guest RAM.
@@ -716,16 +731,8 @@ struct VulkanCore{
         if(!frame_valid||!readback_valid||!color_serial||!d.linear||d.format!=0x12||d.cube||d.levels!=1||d.depth!=1||
            d.width!=W||d.height!=H||d.pitch<uint64_t(W)*4)return false;
         const auto* guest=gpu::CheckedGuestRange(d.data,uint64_t(d.pitch)*H);
-        if(mirror_serial!=color_serial){
-            const auto* rgba=static_cast<const uint8_t*>(readback.data);
-            packed_guest_mirror.resize(size_t(W)*H*4);
-            for(size_t i=0;i<packed_guest_mirror.size();i+=4){
-                packed_guest_mirror[i]=rgba[i+2];packed_guest_mirror[i+1]=rgba[i+1];
-                packed_guest_mirror[i+2]=rgba[i];packed_guest_mirror[i+3]=rgba[i+3];
-            }
-            mirror_serial=color_serial;
-        }
-        for(unsigned y=0;y<H;++y)if(std::memcmp(guest+size_t(y)*d.pitch,packed_guest_mirror.data()+size_t(y)*W*4,size_t(W)*4)){
+        const auto* mirror=PackedColorMirror();
+        for(unsigned y=0;y<H;++y)if(std::memcmp(guest+size_t(y)*d.pitch,mirror+size_t(y)*W*4,size_t(W)*4)){
             ++gpu_color_guest_mismatches;return false;
         }
         return true;
@@ -1225,10 +1232,7 @@ struct VulkanCore{
         }
         EnsureBuffer(staging,VkDeviceSize(W)*H*4,VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
         auto* dst=static_cast<uint8_t*>(staging.data);
-        for(uint32_t y=0;y<H;++y)for(uint32_t x=0;x<W;++x){
-            auto* p=bgra+size_t(y)*pitch+x*4;auto* q=dst+(size_t(y)*W+x)*4;
-            q[0]=p[2];q[1]=p[1];q[2]=p[0];q[3]=p[3];
-        }
+        for(uint32_t y=0;y<H;++y)SwapColorChannels(dst+size_t(y)*W*4,bgra+size_t(y)*pitch,W);
         // Append the restore after pending clears/draws instead of forcing
         // a separate clear-only submission. Staging is not used by draws.
         if(merge_passes&&HasPendingCommands())EndPass();else Begin();

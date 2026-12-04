@@ -7,6 +7,9 @@
 #include "../xbe_nv2a_texture.h"
 #include <algorithm>
 #include <stdexcept>
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 namespace hulkpocket::vkexp {
 struct TexturePixels {
     uint32_t width=0,height=0;
@@ -46,15 +49,29 @@ inline bool GuestDraw(const gpu::State& state,uint32_t prim,uint32_t first,uint3
     const auto* indices=index_address?gpu::CheckedGuestRange(index_address,uint64_t(count)*2):nullptr;
     return gpu::Assemble(state,prim,first,count,indices,out);
 }
-inline void StoreColor(const gpu::Surface& target,const uint8_t* rgba,uint32_t width,uint32_t height){
+// Separate source/destination storage; preserve alpha and row padding.
+inline void SwapColorChannels(uint8_t* dst,const uint8_t* src,size_t count){
+    size_t i=0;
+#if defined(__ARM_NEON)
+    for(;count-i>=16;i+=16){auto p=vld4q_u8(src+i*4);auto r=p.val[0];p.val[0]=p.val[2];p.val[2]=r;vst4q_u8(dst+i*4,p);}
+#endif
+    for(;i<count;++i){dst[i*4]=src[i*4+2];dst[i*4+1]=src[i*4+1];dst[i*4+2]=src[i*4];dst[i*4+3]=src[i*4+3];}
+}
+inline gpu::TextureDesc CheckedColorSurface(const gpu::Surface& target,const uint8_t* pixels,uint32_t width,uint32_t height){
     gpu::TextureDesc d{};
-    if(!rgba||!width||!height||width>4096||height>4096||!gpu::DescribeSurface(target,d)||!d.linear||d.format!=0x12||
+    if(!pixels||!width||!height||width>4096||height>4096||!gpu::DescribeSurface(target,d)||!d.linear||d.format!=0x12||
        d.width!=width||d.height!=height||d.pitch<width*4)
         throw std::invalid_argument("Unsupported Xbox readback surface");
+    return d;
+}
+inline void StoreColor(const gpu::Surface& target,const uint8_t* rgba,uint32_t width,uint32_t height){
+    const auto d=CheckedColorSurface(target,rgba,width,height);
     auto* dst=gpu::CheckedGuestRange(d.data,uint64_t(d.pitch)*height);
-    for(uint32_t y=0;y<height;++y)for(uint32_t x=0;x<width;++x){
-        const auto* src=rgba+(size_t(y)*width+x)*4;auto* p=dst+size_t(y)*d.pitch+x*4;
-        p[0]=src[2];p[1]=src[1];p[2]=src[0];p[3]=src[3];
-    }
+    for(uint32_t y=0;y<height;++y)SwapColorChannels(dst+size_t(y)*d.pitch,rgba+size_t(y)*width*4,width);
+}
+inline void StorePackedColor(const gpu::Surface& target,const uint8_t* bgra,uint32_t width,uint32_t height){
+    const auto d=CheckedColorSurface(target,bgra,width,height);
+    auto* dst=gpu::CheckedGuestRange(d.data,uint64_t(d.pitch)*height);
+    for(uint32_t y=0;y<height;++y)std::memcpy(dst+size_t(y)*d.pitch,bgra+size_t(y)*width*4,size_t(width)*4);
 }
 }
