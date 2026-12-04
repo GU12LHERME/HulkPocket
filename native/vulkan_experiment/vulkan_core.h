@@ -200,6 +200,10 @@ struct VulkanCore{
         size_t gpu_bytes=0;uint64_t used=0;
     };
     std::vector<std::unique_ptr<CachedTexture>> texture_cache;
+    // Index exact layout/address keys, not pixel hashes. Multiple versions
+    // of one guest address retain the original full byte/palette comparison.
+    std::multimap<std::array<uint32_t,10>,CachedTexture*> texture_index;
+    uint64_t texture_index_lookups=0,texture_index_candidates=0;
     std::array<CachedTexture*,4> stage_cached{};
     // RP6 run of dc41508 evicted 98 entries at 192 MB (decoded RGBA with mips);
     // the device has 12-16 GB of shared memory.
@@ -859,6 +863,10 @@ struct VulkanCore{
                 if(victim==texture_cache.end()||(*it)->used<(*victim)->used)victim=it;
             }
             if(victim==texture_cache.end())break; // everything left is bound
+            auto [first,last]=texture_index.equal_range((*victim)->key);
+            auto entry=std::find_if(first,last,[&](const auto& v){return v.second==victim->get();});
+            if(entry==last)throw std::logic_error("Vulkan texture index lost cached entry");
+            texture_index.erase(entry);
             texture_cache_bytes-=(*victim)->gpu_bytes;Destroy((*victim)->image);
             texture_cache.erase(victim);++texture_cache_evictions;
         }
@@ -925,8 +933,11 @@ struct VulkanCore{
         };
         const bool cacheable=source&&!shadow&&!transient;
         if(cacheable){
-            for(auto& e:texture_cache){
-                if(e->key==raw_key&&e->bytes.size()==source_bytes&&e->has_palette==bool(colors)&&
+            ++texture_index_lookups;
+            auto [first,last]=texture_index.equal_range(raw_key);
+            for(auto it=first;it!=last;++it){
+                auto* e=it->second;++texture_index_candidates;
+                if(e->bytes.size()==source_bytes&&e->has_palette==bool(colors)&&
                    !std::memcmp(e->bytes.data(),source,source_bytes)&&(!colors||!std::memcmp(e->palette.data(),colors,1024))){
                     BindCachedTexture(stage,*e);++texture_cache_hits;remember();return;
                 }
@@ -977,6 +988,7 @@ struct VulkanCore{
             }catch(...){Destroy(entry->image);throw;}
             texture_cache_bytes+=entry->gpu_bytes;
             texture_cache.push_back(std::move(entry));
+            texture_index.emplace(raw_key,texture_cache.back().get());
             BindCachedTexture(stage,*texture_cache.back());
             ++texture_uploads;remember();return;
         }
@@ -1021,6 +1033,8 @@ struct VulkanCore{
         VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};ci.codeSize=data.size()*4;ci.pCode=data.data();
         VkShaderModule out{};Check(vkCreateShaderModule(dev,&ci,nullptr,&out),"shader module");return out;
     }
+    std::vector<uint32_t> pipeline_key_scratch;
+    hulkpocket::vkexp::VertexPlan vertex_plan_scratch;
     void Pipeline(const std::filesystem::path& root,bool packed,bool textured,bool blend,bool multi,const gpu::State* override_state,const gpu::Assembled* guest,const hulkpocket::vkexp::VertexPlan* plan,bool dynamic,const ViewRegion* region=nullptr){
         ScopedUs pipeline_timing{us_pipeline};
         hulkpocket::vkexp::RuntimeShader vertex,fragment;
@@ -1048,18 +1062,22 @@ struct VulkanCore{
         VkPipelineViewportStateCreateInfo vps{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};vps.viewportCount=1;vps.scissorCount=1;
         const VkDynamicState dynamic_states[]={VK_DYNAMIC_STATE_VIEWPORT,VK_DYNAMIC_STATE_SCISSOR,VK_DYNAMIC_STATE_BLEND_CONSTANTS};
         VkPipelineDynamicStateCreateInfo dyn{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};dyn.dynamicStateCount=3;dyn.pDynamicStates=dynamic_states;
-        auto rs=hulkpocket::vkexp::TranslateWinding(override_state?*override_state:gpu::State{},
+        static const gpu::State empty_state{};
+        auto rs=hulkpocket::vkexp::TranslateWinding(override_state?*override_state:empty_state,
             ia.topology==VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST||ia.topology==VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP||ia.topology==VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN,depth_format);
         VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};ms.rasterizationSamples=VK_SAMPLE_COUNT_1_BIT;
-        gpu::State state{};
-        state.simple[gpu::kMColorWriteEnable/4]=0x01010101;
-        state.simple[gpu::kMBlendEnable/4]=blend;
-        state.simple[gpu::kMSrcBlend/4]=0x302;state.simple[gpu::kMDestBlend/4]=0x303;
-        state.simple[gpu::kMBlendOp/4]=0x8006;
-        auto raster=hulkpocket::vkexp::TranslateRaster(override_state?*override_state:state);
+        static const auto synthetic=[](){
+            std::array<gpu::State,2> states{};
+            for(unsigned i=0;i<states.size();++i){auto& s=states[i];
+                s.simple[gpu::kMColorWriteEnable/4]=0x01010101;s.simple[gpu::kMBlendEnable/4]=i;
+                s.simple[gpu::kMSrcBlend/4]=0x302;s.simple[gpu::kMDestBlend/4]=0x303;s.simple[gpu::kMBlendOp/4]=0x8006;
+            }
+            return states;
+        }();
+        auto raster=hulkpocket::vkexp::TranslateRaster(override_state?*override_state:synthetic[blend?1:0]);
         auto& cb=raster.color;
         VkPipelineColorBlendStateCreateInfo bs{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};bs.attachmentCount=1;bs.pAttachments=&cb;
-        std::vector<uint32_t> key;
+        auto& key=pipeline_key_scratch;key.clear();
         auto add=[&](uint32_t n){key.push_back(n);};
         // Runtime shaders: unique ids (no SPIR-V copy per draw). Id 0 marks
         // precompiled shaders, keyed by their words as before.
@@ -1093,7 +1111,7 @@ struct VulkanCore{
             stages[1].stage=VK_SHADER_STAGE_FRAGMENT_BIT;stages[1].module=fs;stages[1].pName="main";
             VkGraphicsPipelineCreateInfo gp{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};gp.stageCount=2;gp.pStages=stages;gp.pVertexInputState=&vi;gp.pInputAssemblyState=&ia;gp.pViewportState=&vps;gp.pRasterizationState=&rs;gp.pMultisampleState=&ms;gp.pColorBlendState=&bs;gp.pDepthStencilState=&raster.depth;gp.pDynamicState=&dyn;gp.layout=pipeline_layout;gp.renderPass=pass;
             Check(vkCreateGraphicsPipelines(dev,pipeline_cache,1,&gp,nullptr,&created),"graphics pipeline");
-            pipelines.emplace(std::move(key),CachedPipeline{created,++pipeline_tick});
+            pipelines.emplace(key,CachedPipeline{created,++pipeline_tick});
         }catch(...){
             if(created)vkDestroyPipeline(dev,created,nullptr);
             if(vs)vkDestroyShaderModule(dev,vs,nullptr);
@@ -1249,13 +1267,13 @@ struct VulkanCore{
     void Draw(const std::filesystem::path& root,bool packed,bool textured,bool blend,bool multi=false,const gpu::State* state=nullptr,bool second=false,const gpu::Assembled* guest=nullptr,bool dynamic=false,bool preserve=false,bool guest_viewport=false){
         ScopedUs draw_timing{us_draw};
         if(preserve&&!frame_valid)throw std::logic_error("Cannot preserve an uninitialized framebuffer");
-        hulkpocket::vkexp::VertexPlan plan;
+        auto& plan=vertex_plan_scratch;
         if(guest){
             // Current precompiled shaders require exactly these register sets.
             // Other declarations must use a matching generated shader later.
             if(second||(!dynamic&&(guest->pretransformed||guest->regs!=(packed?0x205:0x209))))
                 throw std::invalid_argument("No matching probe shader for Xbox declaration");
-            plan=hulkpocket::vkexp::PlanVertices(*guest,limits);
+            hulkpocket::vkexp::PlanVerticesInto(*guest,limits,plan);
             for(const auto& a:plan.attributes){
                 const auto& fp=FormatProperties(a.format);
                 if(!(fp.bufferFeatures&VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT))throw std::invalid_argument("GPU vertex format unavailable");

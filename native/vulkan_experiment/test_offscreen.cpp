@@ -454,6 +454,14 @@ int main(int argc,char** argv){
             Expect("texture cache hit alternates content",f.Pixel(32,32),{0,255,0,255});
             if(f.texture_decodes-decodes!=1||f.texture_uploads-uploads!=1||f.texture_cache_hits-hits!=2)
                 throw std::runtime_error("Texture cache counts");
+            if(f.texture_index.size()!=f.texture_cache.size()||!f.texture_index_candidates||!f.texture_index_lookups)
+                throw std::runtime_error("Texture index and content cache disagree");
+            // Force LRU eviction with a full-budget request, retaining bound
+            // entries only; the index must not keep dangling pointers.
+            f.EvictTexturesFor(Fixture::TextureCacheBytes);
+            if(f.texture_index.size()!=f.texture_cache.size())throw std::runtime_error("Stale texture index after eviction");
+            for(const auto& [key,entry]:f.texture_index)if(!entry||entry->key!=key||std::none_of(f.texture_cache.begin(),f.texture_cache.end(),[&](const auto& p){return p.get()==entry;}))
+                throw std::runtime_error("Dangling texture index after eviction");
             bind(mips_b); // leave the stage as the following tests expect
             // Sampler cache: returning to a known key reuses the sampler.
             const auto creates=f.sampler_creates;

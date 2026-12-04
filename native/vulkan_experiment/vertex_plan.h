@@ -40,8 +40,8 @@ struct VertexPlan {
     std::vector<VkDeviceSize> offsets;
     VkDeviceSize bytes=0;
 };
-inline VertexPlan PlanVertices(const gpu::Assembled& a,const VkPhysicalDeviceLimits& limits){
-    VertexPlan p;
+inline void PlanVerticesInto(const gpu::Assembled& a,const VkPhysicalDeviceLimits& limits,VertexPlan& p){
+    p.bindings.clear();p.attributes.clear();p.offsets.clear();p.bytes=0;
     if(!a.vertex_count||!a.buffer_count||a.buffer_count>16||a.buffer_count>limits.maxVertexInputBindings)
         throw std::invalid_argument("Invalid Xbox stream count");
     for(uint32_t i=0;i<a.buffer_count;++i){
@@ -61,6 +61,8 @@ inline VertexPlan PlanVertices(const gpu::Assembled& a,const VkPhysicalDeviceLim
         p.attributes.push_back({i,e.buffer,f.format,e.offset});
     }
     if(p.attributes.empty())throw std::invalid_argument("Empty Xbox vertex declaration");
-    return p;
+}
+inline VertexPlan PlanVertices(const gpu::Assembled& a,const VkPhysicalDeviceLimits& limits){
+    VertexPlan p;PlanVerticesInto(a,limits,p);return p;
 }
 }
