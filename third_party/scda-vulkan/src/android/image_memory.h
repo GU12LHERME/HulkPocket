@@ -20,8 +20,23 @@ public:
                   bool dedicated, VkImage image, Allocation& out) {
         constexpr VkDeviceSize kBlockSize = 32ull << 20;
         if (!dedicated && req.size <= kBlockSize / 2) {
-            for (auto& b : blocks_)
-                if (!b.dedicated && b.type == type && Take(b, req, out)) return true;
+            // HulkPocket: best fitting aligned free span, not first fit.
+            // Prefer an exact fit to preserve larger contiguous ranges.
+            Block* best=nullptr;size_t best_range=0;VkDeviceSize best_waste=~VkDeviceSize(0);
+            for(auto& b:blocks_){
+                if(b.dedicated||b.type!=type)continue;
+                for(size_t i=0;i<b.free.size();++i){
+                    const auto r=b.free[i];
+                    const auto padding=(req.alignment-r.offset%req.alignment)%req.alignment;
+                    if(padding>r.size||req.size>r.size-padding)continue;
+                    auto waste=r.size-req.size;
+                    if(waste<best_waste){best=&b;best_range=i;best_waste=waste;}
+                }
+                if(!best_waste)break;
+            }
+            if(best&&Take(*best,req,out,best_range)){
+                live_bytes_+=out.size;++allocations_;++reuses_;return true;
+            }
         }
         VkMemoryDedicatedAllocateInfo di{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
         di.image = image;
@@ -38,8 +53,9 @@ public:
         }
         if (r != VK_SUCCESS) return false;
         blocks_.push_back({memory, type, dedicated, 0, {{0, ai.allocationSize}}, ai.allocationSize});
-        reserved_bytes_ += ai.allocationSize;
-        bool ok = Take(blocks_.back(), req, out);
+        reserved_bytes_ += ai.allocationSize;++new_blocks_;
+        bool ok = Take(blocks_.back(), req, out,0);
+        if(ok){live_bytes_+=out.size;++allocations_;}
         assert(ok);
         return ok;
     }
@@ -49,8 +65,9 @@ public:
         if (!a.memory) return;
         auto it = std::find_if(blocks_.begin(), blocks_.end(), [&](const Block& b) { return b.memory == a.memory; });
         assert(it != blocks_.end());
+        assert(live_bytes_>=a.size);live_bytes_-=a.size;++frees_;freed_bytes_+=a.size;
         if (--it->live == 0) {
-            reserved_bytes_ -= it->size;
+            reserved_bytes_ -= it->size;released_bytes_+=it->size;++released_blocks_;
             vkFreeMemory(dev, it->memory, nullptr);
             blocks_.erase(it);
         } else {
@@ -69,6 +86,16 @@ public:
 
     VkDeviceSize ReservedBytes() const { return reserved_bytes_; }
     std::size_t BlockCount() const { return blocks_.size(); }
+    struct Stats{
+        VkDeviceSize live=0,free=0,largest=0,freed=0,released=0;
+        uint64_t ranges=0,allocations=0,frees=0,reuses=0,new_blocks=0,released_blocks=0;
+    };
+    Stats Telemetry()const{
+        Stats s{};s.live=live_bytes_;s.freed=freed_bytes_;s.released=released_bytes_;
+        s.allocations=allocations_;s.frees=frees_;s.reuses=reuses_;s.new_blocks=new_blocks_;s.released_blocks=released_blocks_;
+        for(const auto& b:blocks_)for(auto r:b.free){s.free+=r.size;s.largest=std::max(s.largest,r.size);++s.ranges;}
+        return s;
+    }
 
 private:
     struct Range { VkDeviceSize offset, size; };
@@ -80,11 +107,11 @@ private:
         std::vector<Range> free;
         VkDeviceSize size;
     };
-    static bool Take(Block& b, const VkMemoryRequirements& req, Allocation& out) {
-        for (size_t i = 0; i < b.free.size(); ++i) {
+    static bool Take(Block& b, const VkMemoryRequirements& req, Allocation& out,size_t i) {
+        if(i<b.free.size()){
             Range r = b.free[i];
             VkDeviceSize padding = (req.alignment - r.offset % req.alignment) % req.alignment;
-            if (padding > r.size || req.size > r.size - padding) continue;
+            if (padding > r.size || req.size > r.size - padding) return false;
             VkDeviceSize offset = r.offset + padding, end = offset + req.size;
             b.free.erase(b.free.begin() + i);
             if (padding) b.free.push_back({r.offset, padding});
@@ -96,7 +123,8 @@ private:
         return false;
     }
     std::vector<Block> blocks_;
-    VkDeviceSize reserved_bytes_ = 0;
+    VkDeviceSize reserved_bytes_ = 0,live_bytes_=0,freed_bytes_=0,released_bytes_=0;
+    uint64_t allocations_=0,frees_=0,reuses_=0,new_blocks_=0,released_blocks_=0;
 };
 
 }  // namespace gpu

@@ -43,6 +43,18 @@ int main(int argc,char** argv){
             Fixture aux;aux.Init(32,32,main->context);
             if(main->dev!=aux.dev||main->queue!=aux.queue||main->pipeline_cache!=aux.pipeline_cache||
                main->context.get()!=aux.context.get())throw std::runtime_error("Auxiliary context not shared");
+            auto& allocator=main->context->images;
+            auto before=allocator.Telemetry();
+            Image a{},b{};
+            main->CreateImage(a,64,64,VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+            main->CreateImage(b,128,64,VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+            auto during=allocator.Telemetry();
+            if(during.live!=before.live+a.bytes+b.bytes||during.live+during.free!=allocator.ReservedBytes())
+                throw std::runtime_error("Image pool accounting mismatch");
+            main->Destroy(a);main->Destroy(b);
+            auto after=allocator.Telemetry();
+            if(after.live!=before.live||after.live+after.free!=allocator.ReservedBytes()||after.frees!=before.frees+2)
+                throw std::runtime_error("Image pool release accounting mismatch");
             main->ClearFrame(0xf3,0xff123456,1,0);
             aux.ClearFrame(0xf3,0xffabcdef,1,0);
             Expect("shared main independent color",main->Pixel(0,0),{18,52,86,255});

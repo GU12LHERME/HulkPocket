@@ -150,7 +150,8 @@ private:
         PerfClock::time_point perf_start{},perf_last_end{};
         HulkFrameStats frame_stats;
         HulkSlowFrameWindow slow_frames;
-        uint64_t perf_windows=0;
+        uint64_t perf_windows=0,perf_cpu_start_ns=0;
+        static uint64_t PresentThreadCpuNs(){timespec t{};return clock_gettime(CLOCK_THREAD_CPUTIME_ID,&t)==0?uint64_t(t.tv_sec)*1000000000ull+uint64_t(t.tv_nsec):0;}
         double peak_rss_mb=0,pss_mb=-1,peak_pss_mb=-1;
         uint64_t pss_sample_frame=0;
         uint64_t perf_readback_us=0,perf_window_us=0,perf_diag_us=0;
@@ -178,6 +179,7 @@ private:
             if(perf_start==PerfClock::time_point{}){
                 // Start the first window at this present; startup hook time
                 // before it is not part of any measured frame.
+                perf_cpu_start_ns=PresentThreadCpuNs();
                 perf_start=begin;perf_draw_us=perf_wait_us=perf_vblank_us=perf_geom_us=0;perf_draws=0;
                 perf_tables_us=perf_push_us=perf_targets_us=perf_decl_us=perf_snap_us=perf_replay_us=0;
             }
@@ -193,6 +195,8 @@ private:
             if(++perf_frames==60){
                 const auto elapsed=us(perf_start,end);
                 const double n=perf_frames;
+                const auto cpu_now=PresentThreadCpuNs();
+                const double owner_cpu_ms=cpu_now&&perf_cpu_start_ns&&cpu_now>=perf_cpu_start_ns?(cpu_now-perf_cpu_start_ns)/1000000.0/n:-1.0;
                 const auto hooks=perf_readback_us+perf_window_us+perf_diag_us+perf_draw_us+perf_wait_us+perf_vblank_us;
                 // Resident set of the whole process, from /proc/self/statm.
                 long rss_pages=0;
@@ -211,13 +215,13 @@ private:
                 }
                 char session[900];
                 std::snprintf(session,sizeof(session),
-                    " session_intervals=%llu session_ms=%.3f session_fps=%.3f session_frame_ms=%.3f session_p95_upper_ms=%.3f session_p99_upper_ms=%.3f session_1pct_low_est_fps=%.3f rss_peak_mb=%.1f pss_mb=%.1f pss_peak_mb=%.1f pss_sample_frame=%llu slow_max_ms=%.3f slow_max_interval=%llu slow_draw_ms=%.3f slow_replay_ms=%.3f slow_guest_residual_ms=%.3f slow_draws=%llu slow_readback_ms=%.3f slow_window_ms=%.3f slow_wait_ms=%.3f slow_vblank_ms=%.3f slow_post_ms=%.3f slow_over50=%llu slow_over67=%llu",
+                    " session_intervals=%llu session_ms=%.3f session_fps=%.3f session_frame_ms=%.3f session_p95_upper_ms=%.3f session_p99_upper_ms=%.3f session_1pct_low_est_fps=%.3f rss_peak_mb=%.1f pss_mb=%.1f pss_peak_mb=%.1f pss_sample_frame=%llu slow_max_ms=%.3f slow_max_interval=%llu slow_draw_ms=%.3f slow_replay_ms=%.3f slow_guest_residual_ms=%.3f slow_draws=%llu slow_readback_ms=%.3f slow_window_ms=%.3f slow_wait_ms=%.3f slow_vblank_ms=%.3f slow_post_ms=%.3f slow_over50=%llu slow_over67=%llu present_thread_cpu_ms=%.3f",
                     (unsigned long long)frame_stats.frames,frame_stats.total_us/1000.0,frame_stats.Fps(),frame_stats.MeanMs(),
                     frame_stats.PercentileMs(95),frame_stats.PercentileMs(99),frame_stats.Low1Fps(),peak_rss_mb,pss_mb,peak_pss_mb,(unsigned long long)pss_sample_frame,
                     slow_frames.max_us/1000.0,(unsigned long long)slow_frames.frame,slow_frames.worst.draw/1000.0,
                     slow_frames.worst.replay/1000.0,slow_frames.ResidualUs()/1000.0,(unsigned long long)slow_frames.worst.draws,
                     slow_frames.worst.readback/1000.0,slow_frames.worst.window/1000.0,slow_frames.worst.wait/1000.0,
-                    slow_frames.worst.vblank/1000.0,slow_frames.worst.post/1000.0,(unsigned long long)slow_frames.over50,(unsigned long long)slow_frames.over67);
+                    slow_frames.worst.vblank/1000.0,slow_frames.worst.post/1000.0,(unsigned long long)slow_frames.over50,(unsigned long long)slow_frames.over67,owner_cpu_ms);
                 // Cumulative bridge replay sub-phases (validate, copy, prep, backend).
                 const auto replay_perf=bridge.ReplayPerf();
                 std::fprintf(stderr,"D3D PERF frames=%u elapsed_ms=%.3f fps=%.2f frame_ms=%.3f readback_ms=%.3f window_ms=%.3f post_ms=%.3f"
@@ -232,6 +236,7 @@ private:
                     replay_perf[0]/1000.0,replay_perf[1]/1000.0,replay_perf[2]/1000.0,replay_perf[3]/1000.0,
                     PreviewPerfCounters(backend).c_str(),session);
                 slow_frames={};
+                perf_cpu_start_ns=PresentThreadCpuNs();
                 perf_start=end;perf_frames=0;perf_readback_us=perf_window_us=perf_diag_us=0;
                 perf_draw_us=perf_wait_us=perf_vblank_us=perf_geom_us=0;perf_draws=0;
                 perf_tables_us=perf_push_us=perf_targets_us=perf_decl_us=perf_snap_us=perf_replay_us=0;
