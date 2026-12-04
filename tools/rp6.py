@@ -161,6 +161,38 @@ def pad_trace_frames(data: bytes) -> int:
     return frames
 
 
+def pad_hold(data: bytes, start: int, frames: int) -> bytes:
+    original_frames = pad_trace_frames(data)
+    if not 0 < start <= original_frames or not start < frames <= 10800:
+        raise Rp6Error("pad hold needs a recorded prefix and a bounded neutral tail")
+    return data[:5 + 19 * start] + (b"\x01" + bytes(18)) * (frames - start)
+
+
+def cmd_pad_hold(a) -> int:
+    source, output = map(pathlib.Path, (a.source, a.output))
+    if source.suffix != ".hpad" or output.suffix != ".hpad":
+        raise Rp6Error("controller trace paths must end in .hpad")
+    if output.exists() or output.with_suffix(".json").exists():
+        raise Rp6Error("choose a new output path for the derived trace")
+    if source.stat().st_size > 5 + 19 * 10800:
+        raise Rp6Error("controller trace too large")
+    data = source.read_bytes()
+    meta = json.loads(source.with_suffix(".json").read_text(encoding="utf-8"))
+    digest = hashlib.sha256(data).hexdigest()
+    if meta["sha256"] != digest or meta["frames"] != pad_trace_frames(data):
+        raise Rp6Error("source capture identity mismatch")
+    derived = pad_hold(data, a.from_frame, a.frames)
+    meta.update(frames=a.frames, sha256=hashlib.sha256(derived).hexdigest(),
+                source_sha256=digest, neutral_from_frame=a.from_frame)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with output.open("xb") as file:
+        file.write(derived)
+    with output.with_suffix(".json").open("x", encoding="utf-8") as file:
+        json.dump(meta, file, indent=2)
+    print(f"Derived route: {output} ({a.frames} frames, neutral from {a.from_frame})")
+    return 0
+
+
 def save_fingerprint(serial):
     """Hash save paths and contents on device, without copying or writing saves."""
     listing = shell("run-as "+PKG+" sh -c 'if [ -d files/preview-partition1 ]; then "
@@ -685,6 +717,8 @@ def cmd_pull_xbe(a) -> int:
 
 
 def self_test() -> None:
+    sample = b"\x01" + bytes([23]) * 18
+    assert pad_hold(b"HPAD1" + sample * 2, 1, 3) == b"HPAD1" + sample + (b"\x01" + bytes(18)) * 2
     status = normalize_lines("exit=5\r\r\nstop_source=android_back\r\r\n")
     source = re.search(r"^stop_source=(\w+)$", status, re.M)
     assert source and source[1] == "android_back"
@@ -778,6 +812,11 @@ def main() -> int:
     r.add_argument("--min-free-gb", type=float, default=5)
     r.add_argument("--no-compare", action="store_true")
     s = sub.add_parser("summary"); s.add_argument("run", nargs="?")
+    hold = sub.add_parser("pad-hold", help="derive a new route with a neutral controller tail")
+    hold.add_argument("source")
+    hold.add_argument("output")
+    hold.add_argument("--from-frame", type=int, required=True, help="first neutral frame (zero-based)")
+    hold.add_argument("--frames", type=int, required=True, help="total output frame count")
     report = sub.add_parser("report"); report.add_argument("file")
     profile = sub.add_parser("profile"); profile.add_argument("--simpleperf-dir",required=True); profile.add_argument("--duration",type=int,default=30)
     cp = sub.add_parser("compare"); cp.add_argument("a", nargs="?"); cp.add_argument("b", nargs="?")
@@ -786,7 +825,7 @@ def main() -> int:
     if a.self_test:
         self_test()
         return 0
-    handlers = {"status": cmd_status, "connect": cmd_connect, "install": cmd_install, "run": cmd_run,
+    handlers = {"status": cmd_status, "connect": cmd_connect, "install": cmd_install, "run": cmd_run, "pad-hold": cmd_pad_hold,
                 "summary": cmd_summary, "report": cmd_report, "profile": cmd_profile, "compare": cmd_compare, "pull-xbe": cmd_pull_xbe}
     if a.cmd not in handlers:
         p.print_help()

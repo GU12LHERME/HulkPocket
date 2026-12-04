@@ -22,6 +22,8 @@ Guarde `pad-input.hpad` junto de `pad-input.json`. Para revisão, use `summary.j
 
 ## Replay e benchmark
 
+Para medir uma vista urbana com o Hulk parado, derive uma cópia da gravação com `rp6.py pad-hold ORIGEM.hpad SAIDA.hpad --from-frame N --frames TOTAL`. Os quadros anteriores a `N` permanecem iguais aos da gravação. A partir de `N`, o controle fica conectado, com botões e analógicos em repouso. A cópia conserva a identificação do APK, do módulo e do save. Confira as capturas e escolha um intervalo estável depois de o jogo carregar a cidade. Use os mesmos limites de carga para aprovar ou rejeitar o benchmark.
+
 - Use `run --direct --replay-pad CAMINHO --frames N`, com `N` igual ao campo `frames` de `pad-input.json`. O replay normal verifica o APK instalado, o módulo esperado, as opções de vídeo e a impressão digital dos saves da gravação. O jogo pode gravar normalmente durante a rota. Se o hash inicial mudar, escolha manualmente um estado apropriado antes de gravar outra rota.
 - Para comparar versões, use `rp6_bench.py --replay-pad CAMINHO --gameplay INÍCIO FIM` com os pares APK/módulo de A e, opcionalmente, B. Um par precisa corresponder à gravação. Escolha o trecho depois da captura que mostra a entrada na cidade e antes de qualquer pausa, em múltiplos de 60. Confira as imagens também no primeiro replay normal. Um perfil semelhante de draws ajuda a rejeitar rotas diferentes. As capturas confirmam a cena.
 - As métricas `heavy_*` usam somente janelas completas desse trecho com mais de 450 draws médios por quadro. As métricas `session_*` e os contadores acumulados incluem a sessão toda, inclusive menus.
