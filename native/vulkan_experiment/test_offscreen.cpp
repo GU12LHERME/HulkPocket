@@ -1555,6 +1555,13 @@ int main(int argc,char** argv){
                 Expect("CPU modification of copied surface",backend.ReadPixel(32,32),{160,64,32,255});
                 if(backend.PerfCounters().find("vk_gpu_color_guest_mismatches=1")==std::string::npos)throw std::runtime_error("CPU modification not detected");
                 if(backend.PerfCounters().find("vk_transient_decodes=1")==std::string::npos)throw std::runtime_error("Modified render copy polluted persistent cache");
+                // Reuse the same stage image for another CPU-modified
+                // dynamic color texture; keep the upload ordered with draws.
+                bridge_mem.Write32(0x80116000+(32*64+32)*4,0xff204080);
+                backend.Draw(feedback,5,0,3,nullptr);
+                Expect("second transient texture update",backend.ReadPixel(32,32),{32,64,128,255});
+                if(backend.PerfCounters().find("vk_transient_deferred_uploads=1 ")==std::string::npos)
+                    throw std::runtime_error("Compatible transient upload not deferred");
                 feedback.textures[0]=surface;
                 call("D3DDevice_Clear",{0,0,0xf0,0xff123456,std::bit_cast<uint32_t>(1.f),0});
                 backend.Draw(feedback,5,0,3,nullptr);

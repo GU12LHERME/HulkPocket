@@ -512,7 +512,7 @@ public:
         uint64_t buffer_bytes=0,image_bytes=0,reserved=0,blocks=0,host_tex=0,desc_copies=0,desc_calls=0,entries=0;
         uint64_t gpu_copies=0,gpu_reuses=0,gpu_bytes=0,guest_mismatches=0,mirror_bytes=0;
         uint64_t passes=0,pass_reuses=0,binds=0,fence_us=0,viewport_skips=0,scissor_skips=0,blend_skips=0;
-        uint64_t upload_bytes=0,read_bytes=0,timed=0,time_errors=0,transient_decodes=0;
+        uint64_t upload_bytes=0,read_bytes=0,timed=0,time_errors=0,transient_decodes=0,transient_deferred=0;
         double gpu_ns=0;
         uint64_t desc_reuses=0,desc_misses=0,desc_writes=0,desc_us=0,upload_deferred=0,upload_combined=0,restore_deferred=0,restore_combined=0;
         uint64_t parked_reuses=0,parked_misses=0,parked_cpu_changes=0,restore_noops=0,parked_host_bytes=0;
@@ -539,7 +539,7 @@ public:
             passes+=c.render_pass_begins;pass_reuses+=c.render_pass_reuses;binds+=c.pipeline_binds;fence_us+=c.us_fence_wait;
             viewport_skips+=c.viewport_skips;scissor_skips+=c.scissor_skips;blend_skips+=c.blend_constant_skips;
             upload_bytes+=c.cpu_to_gpu_bytes;read_bytes+=c.gpu_to_cpu_bytes;timed+=c.gpu_timed_submits;time_errors+=c.gpu_timestamp_errors;
-            transient_decodes+=c.transient_texture_decodes;gpu_ns+=c.gpu_execution_ns;
+            transient_decodes+=c.transient_texture_decodes;transient_deferred+=c.transient_deferred_uploads;gpu_ns+=c.gpu_execution_ns;
             parked_reuses+=c.aux_color_reuses;parked_misses+=c.aux_color_misses;parked_cpu_changes+=c.aux_color_cpu_changes;restore_noops+=c.restore_noops;
             parked_host_bytes+=c.parked_color.rgba.capacity()+c.aux_color_scratch.capacity();
             deferred_copies+=c.deferred_color_copies;combined_copy_submits+=c.combined_color_copy_submits;
@@ -599,6 +599,7 @@ public:
         uint64_t live=0,free=0,largest=0,freed=0,released=0,ranges=0,allocs=0,frees=0,reuses=0,new_blocks=0,released_blocks=0;
         for(const auto* device:devices){auto s=device->images.Telemetry();live+=s.live;free+=s.free;largest=std::max(largest,uint64_t(s.largest));freed+=s.freed;released+=s.released;ranges+=s.ranges;allocs+=s.allocations;frees+=s.frees;reuses+=s.reuses;new_blocks+=s.new_blocks;released_blocks+=s.released_blocks;}
         auto add=[&](const char* key,uint64_t value){result+=' ';result+=key;result+='=';result+=std::to_string(value);};
+        add("vk_transient_deferred_uploads",transient_deferred);
         add("vk_viewport_skips",viewport_skips);add("vk_scissor_skips",scissor_skips);add("vk_blend_constant_skips",blend_skips);
         add("vk_copy_full_overwrites",full_copy_overwrites_);add("vk_copy_readbacks_avoided",full_copy_readbacks_avoided_);
         add("vk_copy_readback_bytes_avoided",full_copy_readback_bytes_avoided_);add("vk_copy_bulk_regions",bulk_color_copies_);

@@ -1,0 +1,5 @@
+# Phase 6C — ordered transient color uploads
+
+Known render/copy destinations modified by the guest still decode exact guest bytes. A compatible stage-owned non-depth image can now receive a bounded deferred upload in the existing independent staging slots, instead of an immediate fence per update. Prior draws precede the transfer; the existing shader-read/transfer barriers and render-pass closure preserve ordering. Resource replacement, depth and legacy mode remain synchronous. Preserve the same image view and descriptor revisions when not resizing; explicitly invalidate any sampled GPU color serial after changing content. No changes to guest writeback or raw texture checks.
+
+Regression: two successive guest CPU modifications to a copied surface must yield exact new pixels, with the second upload deferred and no stale snapshot identity. Existing GPU snapshot and depth fixtures remain. New counter measures actual eligible updates; benefit depends on workload. No physical performance claim.

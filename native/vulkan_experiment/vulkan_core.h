@@ -1040,7 +1040,7 @@ struct VulkanCore{
             EraseCachedTexture(victim);
         }
     }
-    uint64_t transient_texture_decodes=0;
+    uint64_t transient_texture_decodes=0,transient_deferred_uploads=0;
     void UploadGuestTexture(uint32_t header,unsigned stage=0,uint32_t palette=0,bool transient=false){
         if(stage>=textures.size())throw std::invalid_argument("Invalid Xbox texture stage");
         gpu::TextureDesc desc{};if(!gpu::Describe(header,desc))throw std::invalid_argument("Invalid Xbox texture header");
@@ -1171,26 +1171,38 @@ struct VulkanCore{
         // own image even if tex_* happen to match the cached texture.
         bool resize=stage_cached[stage]||tex_width[stage]!=desc.width||tex_height[stage]!=desc.height||tex_levels[stage]!=desc.levels||tex_cube[stage]!=desc.cube||tex_depth[stage]!=desc.depth||tex_shadow[stage]!=shadow||tex_depth_snapshot[stage];
         if(!resize&&last_pixels[stage]==pixels){remember();return;}
-        FlushBatch();
-        EnsureBuffer(staging,pixels.size(),VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
-        std::memcpy(staging.data,pixels.data(),pixels.size());
+        // Reuse a compatible stage-owned color image in command order.
+        // Earlier draws keep their descriptors and see the prior contents;
+        // the transfer barrier orders the overwrite after their reads.
+        // Resize/depth/legacy paths retain the synchronous reference path.
+        const bool defer=merge_passes&&transient&&!shadow&&!resize&&pixels.size()<=UploadSlotBytes;
+        if(!defer||pending_texture_uploads==UploadSlotLimit)FlushBatch();
+        auto& upload=defer?upload_staging[pending_texture_uploads]:staging;
+        EnsureBuffer(upload,pixels.size(),VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+        std::memcpy(upload.data,pixels.data(),pixels.size());
         auto& texture=textures[stage];
         if(resize){
             Destroy(texture);
             CreateImage(texture,desc.width,desc.height,VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT,shadow?VK_FORMAT_D32_SFLOAT:Format,aspect,desc.levels,desc.cube,desc.depth);
             tex_width[stage]=desc.width;tex_height[stage]=desc.height;tex_levels[stage]=desc.levels;tex_cube[stage]=desc.cube;tex_depth[stage]=desc.depth;tex_shadow[stage]=shadow;tex_depth_snapshot[stage]=false;
         }
-        Begin();
+        if(HasPendingCommands())EndPass();else Begin();
         Transition(texture.image,resize?VK_IMAGE_LAYOUT_UNDEFINED:VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                    resize?0:VK_ACCESS_SHADER_READ_BIT,VK_ACCESS_TRANSFER_WRITE_BIT,
                    resize?VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT:VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,desc.levels,faces,aspect);
-        vkCmdCopyBufferToImage(cmd,staging.b,texture.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,uint32_t(copies.size()),copies.data());
+        vkCmdCopyBufferToImage(cmd,upload.b,texture.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,uint32_t(copies.size()),copies.data());
         Transition(texture.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,desc.levels,faces,aspect);
-        Submit(SubmitKind::TextureUpload);cpu_to_gpu_bytes+=pixels.size();
-        VkDescriptorImageInfo im{VK_NULL_HANDLE,texture.view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-        VkWriteDescriptorSet wr{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};wr.dstSet=set;wr.dstBinding=2+stage;
-        wr.descriptorCount=1;wr.descriptorType=VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;wr.pImageInfo=&im;
-        WriteDescriptor(wr);
+        if(defer){++pending_texture_uploads;++deferred_texture_uploads;++transient_deferred_uploads;}
+        else Submit(SubmitKind::TextureUpload);
+        cpu_to_gpu_bytes+=pixels.size();
+        if(resize){
+            VkDescriptorImageInfo im{VK_NULL_HANDLE,texture.view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            VkWriteDescriptorSet wr{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};wr.dstSet=set;wr.dstBinding=2+stage;
+            wr.descriptorCount=1;wr.descriptorType=VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;wr.pImageInfo=&im;
+            WriteDescriptor(wr);
+        }
+        // An unchanged view can have different content after this upload.
+        sampled_color_serial[stage]=0;
         stage_cached[stage]=nullptr;
         last_pixels[stage]=std::move(pixels);remember();++texture_uploads;
     }
