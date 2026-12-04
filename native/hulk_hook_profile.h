@@ -33,7 +33,9 @@ class HulkHookProfile {
         ++dropped_;
     }
 public:
-    const bool enabled=[](){const char* value=std::getenv("HULK_GUEST_PROFILE");return value&&std::strcmp(value,"1")==0;}();
+    const bool enabled;
+    explicit HulkHookProfile(bool on=[](){const char* value=std::getenv("HULK_GUEST_PROFILE");return value&&std::strcmp(value,"1")==0;}()):enabled(on){}
+    uint64_t Samples(){std::lock_guard<std::mutex> guard(mutex_);uint64_t total=0;for(const auto& s:stats_)total+=s.samples;return total;}
     struct Scope {
         HulkHookProfile* owner=nullptr;
         uint32_t ordinal=0;uint64_t cpu=0;

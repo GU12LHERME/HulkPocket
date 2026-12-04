@@ -149,6 +149,7 @@ private:
         using PerfClock=std::chrono::steady_clock;
         PerfClock::time_point perf_start{},perf_last_end{};
         HulkFrameStats frame_stats;
+        HulkSlowFrameWindow slow_frames;
         uint64_t perf_windows=0;
         double peak_rss_mb=0,pss_mb=-1,peak_pss_mb=-1;
         uint64_t pss_sample_frame=0;
@@ -181,11 +182,14 @@ private:
                 perf_tables_us=perf_push_us=perf_targets_us=perf_decl_us=perf_snap_us=perf_replay_us=0;
             }
             auto us=[](auto a,auto b){return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(b-a).count());};
-            if(perf_last_end!=PerfClock::time_point{})frame_stats.Add(us(perf_last_end,end));
+            const auto interval=perf_last_end==PerfClock::time_point{}?0:us(perf_last_end,end);
+            if(interval)frame_stats.Add(interval);
             perf_last_end=end;
             perf_readback_us+=us(begin,readback);
             perf_window_us+=us(readback,window);
             perf_diag_us+=us(window,end);
+            slow_frames.Add(frame_stats.frames,interval,{perf_draw_us,perf_replay_us,perf_wait_us,perf_vblank_us,
+                perf_readback_us,perf_window_us,perf_diag_us,perf_draws});
             if(++perf_frames==60){
                 const auto elapsed=us(perf_start,end);
                 const double n=perf_frames;
@@ -205,11 +209,15 @@ private:
                     }
                     peak_pss_mb=std::max(peak_pss_mb,pss_mb);
                 }
-                char session[400];
+                char session[900];
                 std::snprintf(session,sizeof(session),
-                    " session_intervals=%llu session_ms=%.3f session_fps=%.3f session_frame_ms=%.3f session_p95_upper_ms=%.3f session_p99_upper_ms=%.3f session_1pct_low_est_fps=%.3f rss_peak_mb=%.1f pss_mb=%.1f pss_peak_mb=%.1f pss_sample_frame=%llu",
+                    " session_intervals=%llu session_ms=%.3f session_fps=%.3f session_frame_ms=%.3f session_p95_upper_ms=%.3f session_p99_upper_ms=%.3f session_1pct_low_est_fps=%.3f rss_peak_mb=%.1f pss_mb=%.1f pss_peak_mb=%.1f pss_sample_frame=%llu slow_max_ms=%.3f slow_max_interval=%llu slow_draw_ms=%.3f slow_replay_ms=%.3f slow_guest_residual_ms=%.3f slow_draws=%llu slow_readback_ms=%.3f slow_window_ms=%.3f slow_wait_ms=%.3f slow_vblank_ms=%.3f slow_post_ms=%.3f slow_over50=%llu slow_over67=%llu",
                     (unsigned long long)frame_stats.frames,frame_stats.total_us/1000.0,frame_stats.Fps(),frame_stats.MeanMs(),
-                    frame_stats.PercentileMs(95),frame_stats.PercentileMs(99),frame_stats.Low1Fps(),peak_rss_mb,pss_mb,peak_pss_mb,(unsigned long long)pss_sample_frame);
+                    frame_stats.PercentileMs(95),frame_stats.PercentileMs(99),frame_stats.Low1Fps(),peak_rss_mb,pss_mb,peak_pss_mb,(unsigned long long)pss_sample_frame,
+                    slow_frames.max_us/1000.0,(unsigned long long)slow_frames.frame,slow_frames.worst.draw/1000.0,
+                    slow_frames.worst.replay/1000.0,slow_frames.ResidualUs()/1000.0,(unsigned long long)slow_frames.worst.draws,
+                    slow_frames.worst.readback/1000.0,slow_frames.worst.window/1000.0,slow_frames.worst.wait/1000.0,
+                    slow_frames.worst.vblank/1000.0,slow_frames.worst.post/1000.0,(unsigned long long)slow_frames.over50,(unsigned long long)slow_frames.over67);
                 // Cumulative bridge replay sub-phases (validate, copy, prep, backend).
                 const auto replay_perf=bridge.ReplayPerf();
                 std::fprintf(stderr,"D3D PERF frames=%u elapsed_ms=%.3f fps=%.2f frame_ms=%.3f readback_ms=%.3f window_ms=%.3f post_ms=%.3f"
@@ -223,6 +231,7 @@ private:
                     perf_tables_us/1000.0/n,perf_push_us/1000.0/n,perf_targets_us/1000.0/n,perf_decl_us/1000.0/n,perf_snap_us/1000.0/n,perf_replay_us/1000.0/n,rss_mb,
                     replay_perf[0]/1000.0,replay_perf[1]/1000.0,replay_perf[2]/1000.0,replay_perf[3]/1000.0,
                     PreviewPerfCounters(backend).c_str(),session);
+                slow_frames={};
                 perf_start=end;perf_frames=0;perf_readback_us=perf_window_us=perf_diag_us=0;
                 perf_draw_us=perf_wait_us=perf_vblank_us=perf_geom_us=0;perf_draws=0;
                 perf_tables_us=perf_push_us=perf_targets_us=perf_decl_us=perf_snap_us=perf_replay_us=0;

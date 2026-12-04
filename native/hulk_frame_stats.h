@@ -4,6 +4,31 @@
 #include <cstddef>
 #include <cstdint>
 namespace hulkpocket {
+// Per-window cumulative hooks are differenced per frame. Replay is part of
+// draw; residual is intentionally not labeled as recompiled guest CPU time.
+struct HulkFrameBreakdown {
+    uint64_t draw=0,replay=0,wait=0,vblank=0,readback=0,window=0,post=0,draws=0;
+    HulkFrameBreakdown Since(const HulkFrameBreakdown& p)const{
+        return {draw-p.draw,replay-p.replay,wait-p.wait,vblank-p.vblank,
+                readback-p.readback,window-p.window,post-p.post,draws-p.draws};
+    }
+    uint64_t ExclusiveHookUs()const{return draw+wait+vblank+readback+window+post;}
+};
+struct HulkSlowFrameWindow {
+    uint64_t frame=0,max_us=0,over50=0,over67=0;
+    HulkFrameBreakdown previous{},worst{};
+    void Add(uint64_t index,uint64_t interval,const HulkFrameBreakdown& cumulative){
+        const auto delta=cumulative.Since(previous);previous=cumulative;
+        if(!interval)return; // first present has no preceding interval
+        if(interval>50000)++over50;
+        if(interval>66667)++over67;
+        if(interval>max_us){frame=index;max_us=interval;worst=delta;}
+    }
+    uint64_t ResidualUs()const{
+        const auto hooks=worst.ExclusiveHookUs();return max_us>hooks?max_us-hooks:0;
+    }
+};
+
 // Bounded cumulative histogram: 0.5 ms bins up to 2 s, plus overflow.
 // Percentiles return bucket upper edges (-1 for overflow). Slowest-one-
 // percent FPS uses the mean of a partially selected boundary bucket.

@@ -1,6 +1,7 @@
 #include "hulk_frame_stats.h"
 #include <cassert>
 #include <cmath>
+#include "hulk_hook_profile.h"
 int main(){
     hulkpocket::HulkFrameStats s;
     assert(s.PercentileMs(95)==-1&&s.Low1Fps()==0);
@@ -12,4 +13,18 @@ int main(){
     s.Add(3000000);
     assert(s.PercentileMs(100)==-1);
     assert(s.Low1Fps()>0);
+    hulkpocket::HulkSlowFrameWindow w;
+    w.Add(0,0,{100,50,0,0,10,20,0,1});
+    w.Add(1,30000,{10100,5050,0,0,1010,1020,0,11});
+    w.Add(2,70000,{30100,15050,2000,0,3010,4020,1000,31});
+    assert(w.frame==2&&w.max_us==70000&&w.over50==1&&w.over67==1);
+    assert(w.worst.draw==20000&&w.worst.replay==10000&&w.worst.draws==20&&w.ResidualUs()==42000);
+    w={};w.Add(3,33000,{1000,500,0,0,0,0,0,1});
+    assert(w.frame==3&&w.worst.draw==1000&&w.ResidualUs()==32000);
+    hulkpocket::HulkHookProfile disabled(false),enabled(true);
+    for(unsigned i=0;i<4096;++i){
+        hulkpocket::HulkHookProfile::Scope off(disabled,1,1);
+        hulkpocket::HulkHookProfile::Scope on(enabled,i%4,1);
+    }
+    assert(disabled.Samples()==0&&enabled.Samples()>0&&enabled.Samples()<4096);
 }
