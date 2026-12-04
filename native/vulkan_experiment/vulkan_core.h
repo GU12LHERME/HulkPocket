@@ -979,7 +979,7 @@ struct VulkanCore{
         tex_depth[stage]=e.depth;tex_rect[stage]=e.rect;tex_shadow[stage]=0;tex_depth_snapshot[stage]=false;
         // The owned per-stage image is no longer bound; never short-circuit a
         // later non-cached upload against its stale pixels.
-        last_pixels[stage].clear();
+        last_pixels[stage].clear();raw_textures[stage]={};
         stage_cached[stage]=&e;e.used=++texture_cache_tick;
     }
     bool TextureBound(const CachedTexture* entry)const{
@@ -1040,7 +1040,7 @@ struct VulkanCore{
             EraseCachedTexture(victim);
         }
     }
-    uint64_t transient_texture_decodes=0,transient_deferred_uploads=0;
+    uint64_t transient_texture_decodes=0,transient_deferred_uploads=0,cache_snapshot_bytes_avoided=0,packed_color_compares=0;
     void UploadGuestTexture(uint32_t header,unsigned stage=0,uint32_t palette=0,bool transient=false){
         if(stage>=textures.size())throw std::invalid_argument("Invalid Xbox texture stage");
         gpu::TextureDesc desc{};if(!gpu::Describe(header,desc))throw std::invalid_argument("Invalid Xbox texture header");
@@ -1088,7 +1088,16 @@ struct VulkanCore{
                     if(!palette)throw std::invalid_argument("Missing Xbox texture palette");
                     colors=gpu::CheckedGuestRange(palette,1024);
                 }
-                if(raw.key==raw_key&&raw.bytes.size()==source_bytes&&
+                // The bound persistent cache entry already owns exactly
+                // the bytes used to decode its image. No duplicate stage
+                // snapshot is necessary; bound entries cannot be evicted.
+                if(auto* e=stage_cached[stage]){
+                    if(e->key==raw_key&&e->bytes.size()==source_bytes&&e->has_palette==bool(colors)&&
+                       !std::memcmp(e->bytes.data(),source,source_bytes)&&
+                       (!colors||!std::memcmp(e->palette.data(),colors,1024))){
+                        e->used=++texture_cache_tick;++raw_texture_hits;return;
+                    }
+                }else if(raw.key==raw_key&&raw.bytes.size()==source_bytes&&
                    !std::memcmp(raw.bytes.data(),source,source_bytes)&&
                    (!colors||!std::memcmp(raw.palette.data(),colors,1024))){
                     ++raw_texture_hits;return;
@@ -1108,7 +1117,8 @@ struct VulkanCore{
                 auto* e=it->second;++texture_index_candidates;
                 if(e->bytes.size()==source_bytes&&e->has_palette==bool(colors)&&
                    !std::memcmp(e->bytes.data(),source,source_bytes)&&(!colors||!std::memcmp(e->palette.data(),colors,1024))){
-                    BindCachedTexture(stage,*e);++texture_cache_hits;remember();return;
+                    BindCachedTexture(stage,*e);++texture_cache_hits;
+                    cache_snapshot_bytes_avoided+=source_bytes+(colors?1024:0);return;
                 }
             }
         }
@@ -1164,7 +1174,7 @@ struct VulkanCore{
             if(texture_index.find(raw_key)!=texture_index.end())texture_version_dirty.insert(raw_key);
             texture_index.emplace(raw_key,texture_cache.back().get());
             BindCachedTexture(stage,*texture_cache.back());
-            ++texture_uploads;remember();return;
+            ++texture_uploads;cache_snapshot_bytes_avoided+=source_bytes+(colors?1024:0);return;
         }
         tex_rect[stage]=desc.linear;
         // A stage previously bound to a cache entry must rebind (and size) its
@@ -1380,6 +1390,18 @@ struct VulkanCore{
             if(!SameSwappedColorRow(bgra+size_t(y)*pitch,rgba+size_t(y)*w*4,w))return false;
         return true;
     }
+    // Reuse the already-built BGRA mirror when available. No new mirror
+    // construction on this fast path; otherwise compare the RGBA readback.
+    bool SameCurrentColor(const uint8_t* bgra,uint32_t pitch){
+        const size_t row=size_t(W)*4;
+        if(color_serial&&mirror_serial==color_serial&&packed_guest_mirror.size()==row*H){
+            ++packed_color_compares;
+            if(pitch==row)return std::memcmp(bgra,packed_guest_mirror.data(),row*H)==0;
+            for(uint32_t y=0;y<H;++y)if(std::memcmp(bgra+size_t(y)*pitch,packed_guest_mirror.data()+size_t(y)*row,row))return false;
+            return true;
+        }
+        return SameColorBytes(bgra,pitch,static_cast<const uint8_t*>(readback.data),W,H);
+    }
     // Called only for color-only auxiliary cores, after StoreAux has made
     // the previous backing visible to the guest and all draws have finished.
     // An exact byte comparison is mandatory: guest stores are not trapped.
@@ -1414,7 +1436,7 @@ struct VulkanCore{
     // On re-entry to an unchanged logical backing, validate even if it
     // never had to move into the parked slot.
     void VerifyAuxColor(const uint8_t* guest,uint32_t pitch){
-        if(frame_valid&&readback_valid&&!SameColorBytes(guest,pitch,static_cast<const uint8_t*>(readback.data),W,H)){
+        if(frame_valid&&readback_valid&&!SameCurrentColor(guest,pitch)){
             frame_valid=readback_valid=false;color_serial=0;++aux_color_cpu_changes;
         }
     }
@@ -1426,7 +1448,7 @@ struct VulkanCore{
     // Update the color image without discarding existing depth/stencil.
     void ReplaceColor(const uint8_t* bgra,uint32_t pitch,bool defer=false){
         if(!bgra||pitch<uint64_t(W)*4||!frame_valid)throw std::invalid_argument("Invalid Vulkan color replacement");
-        if(merge_passes&&readback_valid&&SameColorBytes(bgra,pitch,static_cast<const uint8_t*>(readback.data),W,H)){
+        if(merge_passes&&readback_valid&&SameCurrentColor(bgra,pitch)){
             FlushBatch();++restore_noops;return;
         }
         // The restore staging buffer is distinct from cached upload slots.

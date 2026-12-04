@@ -1,0 +1,5 @@
+# Phase 6D — eliminate duplicate CPU texture snapshots
+
+Persistent cache entries are immutable and bound entries cannot be evicted. Compare the live source bytes and palette directly against the bound entry, rather than keeping a second stage-local raw snapshot. Update LRU recency on these hits. Clear obsolete stage snapshots on binding; transient/depth paths retain their own exact snapshots. No address-only hits or expanded cache budget. Report cumulative avoided snapshot bytes (CPU copy payload, not RAM saved).
+
+For auxiliary re-entry and no-op color restoration, compare visible guest BGRA bytes to the existing packed mirror only when its generation is current; otherwise use the existing RGBA comparison. Pitched rows exclude padding. No new mirror generation or readback deferral. Tests cover source snapshot elimination, palette edits, exact restore, pitched padding and CPU edits. Correct the Phase 6C test to measure the deferred counter delta instead of assuming the first eligible upload was synchronous. Actual gains remain to be measured.

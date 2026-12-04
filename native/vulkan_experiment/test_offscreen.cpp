@@ -137,7 +137,7 @@ int main(int argc,char** argv){
                 }
             }
             submits=f.queue_submissions;f.ReplaceColor(bytes(a),33*4);
-            if(f.queue_submissions!=submits||f.restore_noops!=1)throw std::runtime_error("Exact restore submitted");
+            if(f.queue_submissions!=submits||f.restore_noops!=1||f.packed_color_compares!=1)throw std::runtime_error("Exact restore submitted or packed mirror not reused");
             f.SwitchAuxColor(1,33*4,2,33*4,bytes(b));
             if(f.frame_valid)throw std::runtime_error("Unknown backing marked valid");
             f.RestoreColor(bytes(b),33*4);
@@ -280,6 +280,8 @@ int main(int argc,char** argv){
         f.UploadGuestTexture(tex);f.UploadGuestTexture(tex);
         if(f.texture_decodes!=raw_decodes_before||f.raw_texture_hits!=raw_hits_before+2||f.texture_uploads!=uploads_before)
             throw std::runtime_error("Identical texture was decoded again");
+        if(!f.stage_cached[0]||!f.raw_textures[0].bytes.empty()||!f.cache_snapshot_bytes_avoided)
+            throw std::runtime_error("Bound cached texture retained redundant source snapshot");
         // A same-address paletted texture must be invalidated on palette
         // changes, even when none of the texture indices change.
         memory.Write32(tex+12,0x01110b20);
@@ -1557,10 +1559,18 @@ int main(int argc,char** argv){
                 if(backend.PerfCounters().find("vk_transient_decodes=1")==std::string::npos)throw std::runtime_error("Modified render copy polluted persistent cache");
                 // Reuse the same stage image for another CPU-modified
                 // dynamic color texture; keep the upload ordered with draws.
+                auto deferred_upload_count=[&]{
+                    const auto perf=backend.PerfCounters();
+                    const std::string key="vk_transient_deferred_uploads=";
+                    const auto at=perf.find(key);
+                    if(at==std::string::npos)throw std::runtime_error("Missing transient upload counter");
+                    return std::stoull(perf.substr(at+key.size()));
+                };
+                const auto deferred_before=deferred_upload_count();
                 bridge_mem.Write32(0x80116000+(32*64+32)*4,0xff204080);
                 backend.Draw(feedback,5,0,3,nullptr);
                 Expect("second transient texture update",backend.ReadPixel(32,32),{32,64,128,255});
-                if(backend.PerfCounters().find("vk_transient_deferred_uploads=1 ")==std::string::npos)
+                if(deferred_upload_count()!=deferred_before+1)
                     throw std::runtime_error("Compatible transient upload not deferred");
                 feedback.textures[0]=surface;
                 call("D3DDevice_Clear",{0,0,0xf0,0xff123456,std::bit_cast<uint32_t>(1.f),0});
