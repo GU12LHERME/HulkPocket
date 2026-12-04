@@ -168,7 +168,7 @@ def summarize(report: str, extra: dict | None = None) -> dict:
             heavy = [w for w in unique.values() if float(w.get("draws", 0)) > 450]
             s["heavy_windows_retained"] = len(heavy)
             if heavy:
-                for name in ("frame_ms","draw_ms","replay_ms","guest_ms","decl_ms","tables_ms","push_ms","window_ms","present_thread_cpu_ms"):
+                for name in ("frame_ms","draw_ms","draws","replay_ms","guest_ms","decl_ms","tables_ms","push_ms","window_ms","present_thread_cpu_ms"):
                     values = [float(w[name]) for w in heavy if name in w]
                     if values:
                         s["heavy_" + name] = sum(values) / len(values)
@@ -230,7 +230,8 @@ def summarize(report: str, extra: dict | None = None) -> dict:
     if m:
         s["audio_underruns"] = int(m.group(1))
     for key, pat in (("renderer", r"^HULK RENDERER (.*)$"), ("observers", r"^HULK OBSERVERS (.*)$"),
-                     ("automation", r"^HULK AUTOMATION (.*)$"), ("vulkan_device", r"^Vulkan device: (.*)$"),
+                     ("automation", r"^HULK AUTOMATION (.*)$"), ("vulkan_options", r"^HULK VULKAN OPTIONS (.*)$"),
+                     ("display", r"^HULK DISPLAY (.*)$"), ("session", r"^HULK SESSION (.*)$"), ("vulkan_device", r"^Vulkan device: (.*)$"),
                      ("vblank", r"^HULK VBLANK SUMMARY (.*)$")):
         m = re.search(pat, report, re.M)
         if m:
@@ -303,13 +304,14 @@ def cmd_run(a) -> int:
     serial = pick_device(a.serial)
     if disk_free_gb(RUNS) < a.min_free_gb:
         raise Rp6Error(f"less than {a.min_free_gb} GB free for run artifacts")
-    prune_runs(a.keep - 1)
+    if not getattr(a, "out_dir", None):
+        prune_runs(a.keep - 1)
     status0 = device_status(serial)
     if status0["battery_c"] is not None and status0["battery_c"] >= a.max_temp:
         raise Rp6Error(f"device already at {status0['battery_c']} C (limit {a.max_temp}); let it cool")
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     rev = git_revision()
-    out = RUNS / f"{stamp}-{rev[:8]}"
+    out = pathlib.Path(a.out_dir) if getattr(a, "out_dir", None) else RUNS / f"{stamp}-{rev[:8]}"
     out.mkdir(parents=True)
     if a.install:
         cmd_install(argparse.Namespace(serial=serial, apk=a.apk))
@@ -317,6 +319,10 @@ def cmd_run(a) -> int:
     shell(f"mkdir -p {EXT}", serial)
     shell(f"rm -f {EXT}/run-status.txt {EXT}/last-report.txt {EXT}/launcher-status.txt", serial)
     extras = ["--ez", "hulk_autoplay", "true", "--ez", "hulk_vulkan", "false" if a.gles else "true"]
+    if getattr(a, "direct", False):
+        if a.gles:
+            raise Rp6Error("direct presentation requires Vulkan")
+        extras += ["--ez", "hulk_vulkan_swapchain", "true"]
     if a.module:
         module = pathlib.Path(a.module)
         if not module.is_file():
@@ -376,7 +382,9 @@ def cmd_run(a) -> int:
     (out / "launcher-status.txt").write_text(launcher, encoding="utf-8")
     crash_log = adb("logcat", "-d", "-b", "crash", serial=serial, check=False)
     (out / "logcat-crash.txt").write_text(crash_log, encoding="utf-8")
-    exit_code = re.search(r"exit=(-?\d+)", shell(f"cat {EXT}/run-status.txt 2>/dev/null", serial))
+    run_status = shell(f"cat {EXT}/run-status.txt 2>/dev/null", serial)
+    (out / "run-status.txt").write_text(run_status, encoding="utf-8")
+    exit_code = re.search(r"exit=(-?\d+)", run_status)
     summary = summarize(report, {
         "revision": rev, "started": stamp, "duration_s": round(time.monotonic() - started, 1),
         "exit": int(exit_code.group(1)) if exit_code else None, "screenshots": shots,
@@ -394,7 +402,7 @@ def cmd_run(a) -> int:
     runs = run_dirs()
     if len(runs) >= 2 and not a.no_compare:
         print("\n".join(compare(load_run(None, -2), summary)))
-    bad = summary["crashed"] or summary["native_crash"] or "result=error" in launcher
+    bad = any(outcome.values()) or summary["native_crash"] or "result=error" in launcher or exit_code is None
     return 2 if bad else 0
 
 
@@ -561,6 +569,7 @@ def main() -> int:
     r.add_argument("--script", help="input script, e.g. 600:START,900:A (12-frame pulses, max 64)")
     r.add_argument("--frames", type=int, default=0, help="guest frame limit (default: app's 10800)")
     r.add_argument("--gles", action="store_true")
+    r.add_argument("--direct", action="store_true", help="enable direct Vulkan presentation")
     r.add_argument("--timeout", type=float, default=900)
     r.add_argument("--stall", type=float, default=120, help="seconds without report growth")
     r.add_argument("--max-temp", type=float, default=45.0, help="battery temperature ceiling (C)")

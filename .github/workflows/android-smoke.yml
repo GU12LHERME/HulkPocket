@@ -24,6 +24,7 @@ jobs:
       - name: Test device automation report parsing and API coverage tool
         run: |
           python3 tools/rp6.py --self-test
+          python3 tools/rp6_bench.py --self-test
           python3 tools/thunderclap_gap.py --self-test
       - name: Test XISO extraction
         run: python3 -m unittest discover -s tools -p 'test_xiso.py' -v
