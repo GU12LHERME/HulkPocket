@@ -7,6 +7,7 @@
 #include "../xbe_nv2a_texture.h"
 #include <algorithm>
 #include <stdexcept>
+#include <cstring>
 #if defined(__ARM_NEON)
 #include <arm_neon.h>
 #endif
