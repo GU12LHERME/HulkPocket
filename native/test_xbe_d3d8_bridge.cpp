@@ -273,10 +273,14 @@ int main(){
     assert(synced.rs[gpu::kRsFogEnable]==1&&synced.tss[2][gpu::kTssColorOp]==4);
     assert(synced.streams[3].vb==0x15000&&synced.streams[3].stride==20);
     mem.Write32(0x14000+12*3,0);
+    mem.Write32(0x12000+4*gpu::kRsFogEnable,0);
+    mem.Write32(0x13000+4*(2*gpu::kTssCount+gpu::kTssColorOp),7);
     bool invalid_stream=false;
     try{bridge.SyncGuestDrawTables(0x14000,0x12000,0x13000);}
     catch(const std::invalid_argument&){invalid_stream=true;}
     assert(invalid_stream&&bridge.Snapshot().streams[3].stride==20);
+    assert(bridge.Snapshot().rs==synced.rs&&bridge.Snapshot().tss==synced.tss);
+    assert(bridge.Snapshot().transforms==synced.transforms&&bridge.Snapshot().simple==synced.simple);
     mem.Write32(0x14000+12*3+8,0);
     mem.Write32(0x12000+4*gpu::kRsFogEnable,0);
     mem.Write32(0x13000+4*(2*gpu::kTssCount+gpu::kTssColorOp),0);

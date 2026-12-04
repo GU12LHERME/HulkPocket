@@ -386,32 +386,31 @@ public:
         std::lock_guard guard(lock_);gpu::ScopedGuestMemory scope(mem_);
         if(!initialized_||!streams||!render||!texture)
             throw std::invalid_argument("Missing generated draw tables");
-        gpu::CheckedGuestRange(streams,16*12);
-        gpu::CheckedGuestRange(render,(gpu::kRsPsTextureModes+1)*4);
-        gpu::CheckedGuestRange(texture,4*gpu::kTssCount*4);
-        auto next=state_;
-        for(uint32_t i=gpu::kRsDeferredFirst;i<gpu::kRsComplexFirst;++i)
-            next.rs[i]=Read(uint64_t(render)+i*4);
-        // D3DRS_PSTEXTUREMODES (136): the recompiled SetPixelShader copies the
-        // definition's PSTextureModes here and the hooked setter mirrors the
-        // title's own overrides into the same slot, so the guest table holds
-        // what the replaced draw path would push to 0x1E70 (Cxbx-Reloaded
-        // CxbxImpl_SetPixelShader notes the same copy; RP6 1cb2f07).
-        next.rs[gpu::kRsPsTextureModes]=Read(uint64_t(render)+gpu::kRsPsTextureModes*4);
-        ps_texture_modes_synced_=true;
+        const auto* stream_bytes=gpu::CheckedGuestRange(streams,16*12);
+        const auto* render_bytes=gpu::CheckedGuestRange(render,(gpu::kRsPsTextureModes+1)*4);
+        const auto* texture_bytes=gpu::CheckedGuestRange(texture,4*gpu::kTssCount*4);
+        // Validate the complete source spans once and stage only fields
+        // changed by this operation. Avoid copying the entire 40+ KiB State
+        // (including 512 matrices) for every draw. No state is committed
+        // until all stream references and strides have passed validation.
+        auto rs=state_.rs;auto tss=state_.tss;auto bindings=state_.streams;
+        static_assert(std::endian::native==std::endian::little);
+        std::memcpy(rs.data()+gpu::kRsDeferredFirst,render_bytes+4*gpu::kRsDeferredFirst,
+                    4*(gpu::kRsComplexFirst-gpu::kRsDeferredFirst));
+        std::memcpy(&rs[gpu::kRsPsTextureModes],render_bytes+4*gpu::kRsPsTextureModes,4);
         for(unsigned st=0;st<4;++st)
-            for(unsigned i=0;i<gpu::kTssBumpEnvMat00;++i)
-                next.tss[st][i]=Read(uint64_t(texture)+(st*gpu::kTssCount+i)*4);
+            std::memcpy(tss[st].data(),texture_bytes+4*st*gpu::kTssCount,4*gpu::kTssBumpEnvMat00);
         for(unsigned i=0;i<16;++i){
-            auto base=uint64_t(streams)+12*i;
-            next.streams[i]={Read(base+8),Read(base)};
-            if(next.streams[i].vb){
-                gpu::CheckedGuestRange(next.streams[i].vb,12);
-                if(!next.streams[i].stride||next.streams[i].stride>65536)
+            uint32_t words[3];std::memcpy(words,stream_bytes+12*i,sizeof(words));
+            bindings[i]={words[2],words[0]};
+            if(bindings[i].vb){
+                gpu::CheckedGuestRange(bindings[i].vb,12);
+                if(!bindings[i].stride||bindings[i].stride>65536)
                     throw std::invalid_argument("Invalid guest stream stride");
             }
         }
-        state_=std::move(next);
+        state_.rs=rs;state_.tss=tss;state_.streams=bindings;
+        ps_texture_modes_synced_=true;
     }
     // XDK 5849 shader object layout corroborated by Cxbx-Reloaded
     // X_D3DVertexShader / X_VERTEXSHADERINPUT. Accept only a declaration
@@ -422,10 +421,11 @@ public:
         gpu::CheckedGuestRange(device,0x24a0);
         auto ptr=Read(uint64_t(device)+0x794);
         if(!ptr||ptr%4)throw std::invalid_argument("Missing guest vertex shader object");
-        gpu::CheckedGuestRange(ptr,0x14+16*16);
-        const auto flags=Read(uint64_t(ptr)+4);
+        std::array<uint32_t,5+16*4> declaration{};
+        std::memcpy(declaration.data(),gpu::CheckedGuestRange(ptr,sizeof(declaration)),sizeof(declaration));
+        const auto flags=declaration[1];
         auto pixel=Read(uint64_t(device)+0x784);
-        const auto program_size=Read(uint64_t(ptr)+8),program_slots=Read(uint64_t(ptr)+12);
+        const auto program_size=declaration[2],program_slots=declaration[3];
         const bool programmable=capture_pixel&&(flags&0x10u);
         // X_VERTEXSHADER_FLAG_PASSTHROUGH (0x0002, Cxbx-Reloaded XbD3D8Types.h
         // 585c49a5): pretransformed vertices through the XDK's own program,
@@ -517,7 +517,7 @@ public:
         if(capture_pixel&&flags==0x400){
             uint32_t sizes=0;
             for(unsigned st=0;st<4;++st){
-                const auto type=Read(uint64_t(ptr)+0x14+16*(9+st)+8);
+                const auto type=declaration[5+4*(9+st)+2];
                 const unsigned code=type==0x32?1:type==0x42?2:type==0x12?3:0;
                 sizes|=code<<(16+2*st);
                 if(sizes)for(uint32_t pos:{2u,4u})candidates.push_back(sizes|0x40u|pos|((st+1)<<8));
@@ -527,7 +527,7 @@ public:
             // Derive the FVF from the real register declaration rather than
             // assuming every mesh has a diffuse color and UV. The exact
             // per-slot and stride comparison below remains mandatory.
-            auto type=[&](unsigned r){return Read(uint64_t(ptr)+0x14+16*r+8);};
+            auto type=[&](unsigned r){return declaration[5+4*r+2];};
             auto present=[&](unsigned r){return type(r)!=0&&type(r)!=2;};
             uint32_t f=type(0)==0x32?2u:type(0)==0x42?4u:0u;
             if(present(2))f|=0x10;
@@ -553,13 +553,13 @@ public:
             gpu::FvfInputs(candidate,layout);
             bool match=true;
             for(unsigned i=0;i<16;++i){
-                auto slot=uint64_t(ptr)+0x14+16*i;
-                auto type=Read(slot+8);
+                const auto* slot=declaration.data()+5+4*i;
+                auto type=slot[2];
                 const auto& want=layout.inputs[i];
                 if(want.stream<0){
                     if(type!=0&&type!=2)match=false;
-                }else if(type!=want.type||Read(slot)!=uint32_t(want.stream)||
-                    Read(slot+4)!=want.offset||Read(slot+12)&0xffffu)match=false;
+                }else if(type!=want.type||slot[0]!=uint32_t(want.stream)||
+                    slot[1]!=want.offset||slot[3]&0xffffu)match=false;
             }
             if(match&&state_.streams[0].vb&&state_.streams[0].stride==layout.stream_stride[0]){
                 fvf=candidate;break;
@@ -579,13 +579,13 @@ public:
             layout->stream_stride[0]=24;
             bool match=true;
             for(unsigned i=0;i<16;++i){
-                auto slot=uint64_t(ptr)+0x14+16*i;
+                const auto* slot=declaration.data()+5+4*i;
                 const auto& want=layout->inputs[i];
-                auto type=Read(slot+8);
+                auto type=slot[2];
                 if(want.stream<0){
                     if(type!=0&&type!=2)match=false;
-                }else if(type!=want.type||Read(slot)!=uint32_t(want.stream)||
-                         Read(slot+4)!=want.offset||Read(slot+12))match=false;
+                }else if(type!=want.type||slot[0]!=uint32_t(want.stream)||
+                         slot[1]!=want.offset||slot[3])match=false;
             }
             if(match){packed=std::move(layout);fvf=ptr|1u;}
         }
@@ -596,20 +596,20 @@ public:
         // XDK FVF-tagged declarations can retain a packed normal rather than
         // the float3 normal implied by the canonical FVF. Preserve the actual
         // slots instead of forcing an incompatible canonical layout.
-        const bool packed_fvf=flags==0x400&&Read(uint64_t(ptr)+0x14+16*2+8)==0x16;
+        const bool packed_fvf=flags==0x400&&declaration[5+4*2+2]==0x16;
         if(capture_pixel&&!programmable&&!fvf&&(flags==0||packed_fvf)){
             auto layout=std::make_shared<gpu::VertexShader>();
             layout->handle=ptr|1u;
             for(unsigned i=0;i<16;++i){
-                auto slot=uint64_t(ptr)+0x14+16*i;
-                auto stream=Read(slot),offset=Read(slot+4),type=Read(slot+8);
+                const auto* slot=declaration.data()+5+4*i;
+                auto stream=slot[0],offset=slot[1],type=slot[2];
                 if(!type||type==2)continue;
                 unsigned bytes=0;
                 if(i==0&&type==0x32)bytes=12;
                 else if(i==2&&(type==0x32||type==0x16))bytes=type==0x32?12:4;
                 else if((i==3||i==4)&&type==0x40)bytes=4;
                 else if(i>=9&&i<=12&&(type==0x12||type==0x22||type==0x32||type==0x42))bytes=(type>>4)*4;
-                if(!bytes||stream>=16||!state_.streams[stream].vb||Read(slot+12)||
+                if(!bytes||stream>=16||!state_.streams[stream].vb||slot[3]||
                    uint64_t(offset)+bytes>state_.streams[stream].stride)
                     throw std::logic_error("Unsupported fixed Xbox vertex declaration input");
                 layout->inputs[i]={int(stream),offset,type};
@@ -624,8 +624,8 @@ public:
             layout->program=CaptureNv2aVertexProgram(push_constants_,
                 passthrough?CapturedNv2aProgramLength(push_constants_):program_size);
             for(unsigned i=0;i<16;++i){
-                auto slot=uint64_t(ptr)+0x14+16*i;
-                auto stream=Read(slot),offset=Read(slot+4),type=Read(slot+8);
+                const auto* slot=declaration.data()+5+4*i;
+                auto stream=slot[0],offset=slot[1],type=slot[2];
                 if(!type||type==2)continue;
                 // Explicit supported formats only; no tessellation or implicit
                 // vertex inputs. Bounds are checked again by the assembler.
@@ -643,7 +643,7 @@ public:
                     case 0x34:bytes=3;break;case 0x44:bytes=4;break;
                     default:throw std::logic_error("Unsupported NV2A program vertex format");
                 }
-                if(stream>=16||!state_.streams[stream].vb||Read(slot+12)&0xffffu||
+                if(stream>=16||!state_.streams[stream].vb||slot[3]&0xffffu||
                    uint64_t(offset)+bytes>state_.streams[stream].stride)
                     throw std::logic_error("Unsupported NV2A program vertex input");
                 layout->inputs[i]={int(stream),offset,type};
