@@ -18,7 +18,22 @@ int main(int argc,char** argv){
             VkSurfaceCapabilitiesKHR caps{};caps.supportedTransforms=VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR;caps.currentTransform=VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR;
             if(ChooseSurfaceTransform(caps)!=caps.currentTransform||!QuarterTurn(caps.currentTransform))throw std::runtime_error("WSI rotation selection");
             caps.supportedTransforms|=VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
-            if(ChooseSurfaceTransform(caps)!=VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)throw std::runtime_error("WSI identity selection");
+            if(ChooseSurfaceTransform(caps)!=caps.currentTransform)throw std::runtime_error("WSI current transform must win over identity");
+            caps.currentExtent={1920,1080};caps.minImageExtent={1,1};caps.maxImageExtent={4096,4096};
+            caps.supportedCompositeAlpha=VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;caps.supportedUsageFlags=VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+            const auto extent=ChooseSurfaceExtent(caps,caps.currentTransform,1920,1080);
+            if(extent.width!=1080||extent.height!=1920)throw std::runtime_error("WSI pre-rotated extent");
+            const auto transform=caps.currentTransform;
+            if(SurfaceConfigurationChanged(caps,transform,extent,VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR,VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,1920,1080))throw std::runtime_error("WSI unchanged surface");
+            caps.currentExtent={1600,900};
+            if(!SurfaceConfigurationChanged(caps,transform,extent,VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR,VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,1600,900))throw std::runtime_error("WSI resized surface");
+            caps.currentExtent={1920,1080};caps.currentTransform=VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+            if(!SurfaceConfigurationChanged(caps,transform,extent,VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR,VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,1920,1080))throw std::runtime_error("WSI rotated surface");
+            WsiRecoveryBudget budget{};
+            for(unsigned i=0;i<4;++i){if(!budget.TryRebuild())throw std::runtime_error("WSI recovery denied early");budget.Presented();}
+            if(budget.TryRebuild())throw std::runtime_error("WSI unbounded recovery");
+            for(unsigned i=0;i<60;++i)budget.Presented();
+            if(!budget.TryRebuild())throw std::runtime_error("WSI recovery not renewed");
             auto alpha=ChooseCompositeAlpha(VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR);
             if(alpha!=VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR||!RequiresComposition(VK_IMAGE_USAGE_TRANSFER_DST_BIT,alpha,VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)||!RequiresComposition(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR))throw std::runtime_error("WSI composition selection");
         }

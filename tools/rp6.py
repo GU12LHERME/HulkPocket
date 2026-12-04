@@ -188,6 +188,8 @@ def summarize(report: str, extra: dict | None = None) -> dict:
                     "vk_read_hit_aux_guest", "vk_read_hit_aux_entry", "vk_read_hit_target_switch", "vk_read_hit_copyrects",
                     "vk_read_hit_present", "vk_read_hit_sync", "vk_present_frames", "vk_present_submits", "vk_present_rebuilds",
                     "vk_present_fallbacks", "vk_present_unavailable", "vk_present_acquire_us", "vk_present_queue_us", "vk_present_wait_us", "vk_present_composed", "present_thread_cpu_ms",
+                    "vk_present_suboptimal_acquire", "vk_present_suboptimal_present", "vk_present_caps_probes", "vk_present_caps_changes",
+                    "vk_present_out_of_date", "vk_present_surface_lost", "vk_present_recovery_exhausted", "vk_present_generation_changes",
                     "vk_image_live_bytes", "vk_image_free_bytes", "vk_image_largest_free_bytes", "vk_image_freed_bytes",
                     "vk_image_released_bytes", "vk_image_free_ranges", "vk_image_allocations", "vk_image_frees",
                     "vk_image_pool_reuses", "vk_image_blocks_created", "vk_image_blocks_released", "vk_texture_version_groups",

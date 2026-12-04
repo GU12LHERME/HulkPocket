@@ -15,6 +15,14 @@ class AndroidSwapchain {
     ANativeWindow* window_=nullptr;
     uint64_t generation_=UINT64_MAX;
     bool disabled_=false,recreate_=false,inflight_=false;
+    const char* rebuild_reason_="initial";
+    VkCompositeAlphaFlagBitsKHR alpha_{};
+    VkImageUsageFlags usage_{};
+    WsiRecoveryBudget recovery_{};
+    uint64_t next_caps_probe_=0;
+    bool suboptimal_seen_=false;
+    uint64_t suboptimal_acquire_=0,suboptimal_present_=0,caps_probes_=0,caps_changes_=0;
+    uint64_t out_of_date_=0,surface_lost_=0,recovery_exhausted_=0,generation_changes_=0;
     VkSurfaceKHR surface_{};
     VkSwapchainKHR swapchain_{};
     VkExtent2D extent_{};
@@ -40,7 +48,7 @@ class AndroidSwapchain {
         if(surface_)vkDestroySurfaceKHR(c_.instance,surface_,nullptr);
         if(window_)ANativeWindow_release(window_);
         acquired_={};fence_={};pool_={};cmd_={};swapchain_={};surface_={};window_=nullptr;
-        inflight_=false;recreate_=false;
+        inflight_=false;recreate_=false;suboptimal_seen_=false;next_caps_probe_=0;
     }
     bool Build(ANativeWindow* window,VulkanCore& core){
         ANativeWindow_acquire(window);window_=window;
@@ -66,14 +74,7 @@ class AndroidSwapchain {
         Check(vkGetPhysicalDeviceSurfacePresentModesKHR(c_.physical,surface_,&modes_count,modes.data()),"present modes");
         for(auto mode:modes)std::fprintf(stderr,"HULK SWAPCHAIN present_mode=%d\n",int(mode));
         if(std::find(modes.begin(),modes.end(),VK_PRESENT_MODE_FIFO_KHR)==modes.end())throw std::runtime_error("FIFO present unavailable");
-        extent_=caps.currentExtent;
-        if(extent_.width==UINT32_MAX){
-            int w=ANativeWindow_getWidth(window),h=ANativeWindow_getHeight(window);
-            if(w<=0||h<=0)return false;
-            extent_={std::clamp(uint32_t(w),caps.minImageExtent.width,caps.maxImageExtent.width),
-                     std::clamp(uint32_t(h),caps.minImageExtent.height,caps.maxImageExtent.height)};
-        }
-        if(QuarterTurn(transform_))std::swap(extent_.width,extent_.height);
+        extent_=ChooseSurfaceExtent(caps,transform_,ANativeWindow_getWidth(window),ANativeWindow_getHeight(window));
         if(!extent_.width||!extent_.height)return false;
         if(extent_.width<caps.minImageExtent.width||extent_.height<caps.minImageExtent.height||extent_.width>caps.maxImageExtent.width||extent_.height>caps.maxImageExtent.height)throw std::runtime_error("Pre-rotated extent outside advertised bounds");
         uint32_t count=0;Check(vkGetPhysicalDeviceSurfaceFormatsKHR(c_.physical,surface_,&count,nullptr),"surface format count");
@@ -111,6 +112,7 @@ class AndroidSwapchain {
         ci.imageExtent=extent_;ci.imageArrayLayers=1;ci.imageUsage=composition_?VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT:VK_IMAGE_USAGE_TRANSFER_DST_BIT;
         ci.imageSharingMode=VK_SHARING_MODE_EXCLUSIVE;ci.preTransform=transform;
         ci.compositeAlpha=alpha;ci.presentMode=VK_PRESENT_MODE_FIFO_KHR;ci.clipped=VK_TRUE;
+        alpha_=alpha;usage_=ci.imageUsage;
         Check(vkCreateSwapchainKHR(c_.dev,&ci,nullptr,&swapchain_),"swapchain");
         count=0;Check(vkGetSwapchainImagesKHR(c_.dev,swapchain_,&count,nullptr),"swapchain image count");
         if(!count||count>32)throw std::runtime_error("Unexpected swapchain image count");
@@ -125,9 +127,30 @@ class AndroidSwapchain {
         VkCommandBufferAllocateInfo ca{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};ca.commandPool=pool_;ca.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY;ca.commandBufferCount=1;
         Check(vkAllocateCommandBuffers(c_.dev,&ca,&cmd_),"present command buffer");
         if(composition_){composer_=std::make_unique<PresentationComposer>(c_,extent_,format_,transform_,images_);composer_->Init(core);}
-        ++rebuilds;
-        std::fprintf(stderr,"HULK SWAPCHAIN ready width=%u height=%u images=%u format=%d composition=%u\n",extent_.width,extent_.height,count,int(format_),unsigned(composition_));
+        ++rebuilds;next_caps_probe_=frames+120;
+        std::fprintf(stderr,"HULK SWAPCHAIN ready width=%u height=%u images=%u format=%d composition=%u reason=%s generation=%llu\n",extent_.width,extent_.height,count,int(format_),unsigned(composition_),rebuild_reason_,(unsigned long long)generation_);
         return true;
+    }
+    void Recover(VkResult result,const char* reason){
+        if(result==VK_ERROR_OUT_OF_DATE_KHR)++out_of_date_;else ++surface_lost_;
+        rebuild_reason_=reason;recreate_=true;++unavailable;
+    }
+    void ProbeSurface(ANativeWindow* window){
+        ++caps_probes_;
+        VkSurfaceCapabilitiesKHR caps{};
+        const auto result=vkGetPhysicalDeviceSurfaceCapabilitiesKHR(c_.physical,surface_,&caps);
+        if(result==VK_ERROR_OUT_OF_DATE_KHR||result==VK_ERROR_SURFACE_LOST_KHR){Recover(result,"capabilities-lost");return;}
+        Check(result,"surface capability recheck");
+        if(SurfaceConfigurationChanged(caps,transform_,extent_,alpha_,usage_,ANativeWindow_getWidth(window),ANativeWindow_getHeight(window))){
+            ++caps_changes_;rebuild_reason_="capabilities-changed";recreate_=true;
+        }
+        next_caps_probe_=frames+(suboptimal_seen_?60:120);
+    }
+    void NoteSuboptimal(bool acquire){
+        if(acquire)++suboptimal_acquire_;else ++suboptimal_present_;
+        // First occurrence triggers a check next frame, persistent unchanged
+        // SUBOPTIMAL is allowed by WSI and rechecked at a bounded cadence.
+        if(!suboptimal_seen_){suboptimal_seen_=true;next_caps_probe_=frames;}
     }
     void Barrier(VkImage image,VkImageLayout old,VkImageLayout next,VkAccessFlags src,VkAccessFlags dst,VkPipelineStageFlags before,VkPipelineStageFlags after){
         VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};b.image=image;b.oldLayout=old;b.newLayout=next;
@@ -142,11 +165,18 @@ public:
     ~AndroidSwapchain(){Reset();}
     AndroidSwapchain(const AndroidSwapchain&)=delete;
     bool Present(ANativeWindow* window,uint64_t generation,VulkanCore& source){
-        if(generation!=generation_){Reset();generation_=generation;disabled_=false;}
+        if(generation!=generation_||(window_&&window&&window_!=window)){
+            Reset();generation_=generation;disabled_=false;recovery_={};
+            ++generation_changes_;rebuild_reason_="window-generation";
+        }
         if(!window){Reset();++unavailable;return true;}
         if(disabled_)return false;
         try{
-            if(recreate_)Reset();
+            if(swapchain_&&!recreate_&&frames>=next_caps_probe_)ProbeSurface(window);
+            if(recreate_){
+                if(!recovery_.TryRebuild()){++recovery_exhausted_;throw std::runtime_error("WSI recovery budget exhausted");}
+                Reset();
+            }
             if(!swapchain_&&!Build(window,source)){Reset();++unavailable;return true;}
             source.FlushBatch();
             if(!source.frame_valid||!source.readback_valid)throw std::runtime_error("Presentation source not settled");
@@ -158,8 +188,8 @@ public:
             uint32_t index=0;VkResult result;
             {VulkanCore::ScopedUs timing{acquire_us};result=vkAcquireNextImageKHR(c_.dev,swapchain_,16000000,acquired_,VK_NULL_HANDLE,&index);}
             if(result==VK_TIMEOUT||result==VK_NOT_READY){++unavailable;return true;}
-            if(result==VK_ERROR_OUT_OF_DATE_KHR||result==VK_ERROR_SURFACE_LOST_KHR){Reset();++unavailable;return true;}
-            if(result==VK_SUBOPTIMAL_KHR)recreate_=true;else Check(result,"acquire image");
+            if(result==VK_ERROR_OUT_OF_DATE_KHR||result==VK_ERROR_SURFACE_LOST_KHR){Recover(result,"acquire-lost");return true;}
+            if(result==VK_SUBOPTIMAL_KHR)NoteSuboptimal(true);else Check(result,"acquire image");
             Check(vkResetFences(c_.dev,1,&fence_),"reset present fence");
             Check(vkResetCommandBuffer(cmd_,0),"reset present command buffer");
             VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};bi.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -194,9 +224,9 @@ public:
             Check(vkQueueSubmit(c_.queue,1,&si,fence_),"present submit");inflight_=true;++submits;
             VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};pi.waitSemaphoreCount=1;pi.pWaitSemaphores=&rendered_[index];pi.swapchainCount=1;pi.pSwapchains=&swapchain_;pi.pImageIndices=&index;
             {VulkanCore::ScopedUs timing{present_us};result=vkQueuePresentKHR(c_.queue,&pi);}
-            if(result==VK_ERROR_OUT_OF_DATE_KHR||result==VK_ERROR_SURFACE_LOST_KHR){Reset();++unavailable;return true;}
-            if(result==VK_SUBOPTIMAL_KHR)recreate_=true;else Check(result,"queue present");
-            ++frames;if(composition_)++composed;return true;
+            if(result==VK_ERROR_OUT_OF_DATE_KHR||result==VK_ERROR_SURFACE_LOST_KHR){Recover(result,"present-lost");return true;}
+            if(result==VK_SUBOPTIMAL_KHR)NoteSuboptimal(false);else Check(result,"queue present");
+            ++frames;recovery_.Presented();if(composition_)++composed;return true;
         }catch(const std::exception& ex){
             Reset();disabled_=true;++fallbacks;
             std::fprintf(stderr,"HULK SWAPCHAIN fallback reason=%s\n",ex.what());return false;
@@ -205,6 +235,10 @@ public:
     std::string Counters()const{
         return " vk_present_composed="+std::to_string(composed)+" vk_present_frames="+std::to_string(frames)+" vk_present_submits="+std::to_string(submits)+
             " vk_present_rebuilds="+std::to_string(rebuilds)+" vk_present_fallbacks="+std::to_string(fallbacks)+
+            " vk_present_suboptimal_acquire="+std::to_string(suboptimal_acquire_)+" vk_present_suboptimal_present="+std::to_string(suboptimal_present_)+
+            " vk_present_caps_probes="+std::to_string(caps_probes_)+" vk_present_caps_changes="+std::to_string(caps_changes_)+
+            " vk_present_out_of_date="+std::to_string(out_of_date_)+" vk_present_surface_lost="+std::to_string(surface_lost_)+
+            " vk_present_recovery_exhausted="+std::to_string(recovery_exhausted_)+" vk_present_generation_changes="+std::to_string(generation_changes_)+
             " vk_present_unavailable="+std::to_string(unavailable)+" vk_present_acquire_us="+std::to_string(acquire_us)+
             " vk_present_queue_us="+std::to_string(present_us)+" vk_present_wait_us="+std::to_string(wait_us);
     }
