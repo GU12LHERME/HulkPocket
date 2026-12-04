@@ -76,7 +76,9 @@ def validate(s, v, script, frames, status):
         errors.append("input or frame limit mismatch")
     if s.get("vulkan_options")!="profile=0 legacy=0 guest_profile=0 swapchain=1" or s.get("display")!="widescreen=0 fps60=0":
         errors.append("unexpected graphics options")
-    if s.get("stop","").split(";")[0]!="D3D diagnostic frame budget reached (offscreen; no gameplay claim)":
+    expected_stop="D3D diagnostic frame budget reached (offscreen; no gameplay claim)"
+    stop=s.get("stop","")
+    if stop!=expected_stop and not stop.startswith(expected_stop+"; last indirect target="):
         errors.append("unexpected stop (expected bounded frame-budget termination)")
     if s.get("session_intervals")!=frames-1 or s.get("vk_present_frames")!=frames or s.get("vk_present_composed")!=frames or s.get("vk_present_fallbacks")!=0:
         errors.append("incomplete direct-present run")
