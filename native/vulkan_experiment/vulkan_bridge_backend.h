@@ -1,5 +1,6 @@
 #pragma once
 #include "vulkan_core.h"
+#include "android_swapchain.h"
 #include "gpu/backend.h"
 #include "gpu/guest_memory.h"
 #include <set>
@@ -19,6 +20,9 @@ inline std::string SurfaceText(const gpu::Surface& s){
 }
 class VulkanBridgeBackend final:public gpu::Backend {
     VulkanCore core_;
+#ifdef __ANDROID__
+    std::unique_ptr<AndroidSwapchain> window_presenter_;
+#endif
     bool shared_device_=true;
     gpu::Surface target_{};
     uint32_t address_=0,pitch_=0,presented_frames_=0;
@@ -562,8 +566,18 @@ public:
             result+=" vk_read_";result+=names[i];result+='=';result+=std::to_string(read_reasons[i]);
             result+=" vk_read_hit_";result+=names[i];result+='=';result+=std::to_string(hit_reasons[i]);
         }
+        #ifdef __ANDROID__
+        if(window_presenter_)result+=window_presenter_->Counters();
+        #endif
         return result;
     }
+#ifdef __ANDROID__
+    bool PresentWindow(ANativeWindow* window,uint64_t generation){
+        if(!shared_device_||!core_.context||!core_.context->window_swapchain)return false;
+        if(!window_presenter_)window_presenter_=std::make_unique<AndroidSwapchain>(*core_.context);
+        return window_presenter_->Present(window,generation,core_);
+    }
+#endif
     std::array<uint8_t,4> ReadPixel(uint32_t x,uint32_t y){if(!core_.frame_valid||x>=core_.W||y>=core_.H)throw std::out_of_range("Invalid Vulkan pixel read");return core_.Pixel(x,y);}
     void ReadbackColor(const gpu::Surface& s){Target(s);Writeback(VulkanCore::ReadReason::Present);}
     void BeginRotatedFrame(const gpu::Surface& s){

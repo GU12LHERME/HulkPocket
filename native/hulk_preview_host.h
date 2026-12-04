@@ -16,6 +16,7 @@ class HulkPreviewHost {
     bool connected_=false;
 #ifdef __ANDROID__
     ANativeWindow* window_=nullptr;
+    uint64_t window_generation_=0;
     // Geometry last applied to window_; reset whenever the window changes so
     // setBuffersGeometry runs only on a new surface or a size change.
     unsigned geometry_w_=0,geometry_h_=0;
@@ -34,8 +35,14 @@ public:
         std::lock_guard lock(mutex_);
         if(w)ANativeWindow_acquire(w);
         if(window_)ANativeWindow_release(window_);
-        window_=w;
+        window_=w;++window_generation_;
         geometry_w_=geometry_h_=0;
+    }
+    // Retained snapshot for WSI; the caller must release its own reference.
+    std::pair<ANativeWindow*,uint64_t> AcquireWindow(){
+        std::lock_guard lock(mutex_);
+        if(window_)ANativeWindow_acquire(window_);
+        return {window_,window_generation_};
     }
     void Present(const uint8_t* bgra,unsigned w,unsigned h,unsigned pitch){
         if(!bgra||!w||!h||w>4096||h>4096||pitch<uint64_t(w)*4)return;

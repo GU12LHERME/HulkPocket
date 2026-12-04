@@ -2,6 +2,7 @@
 #include "xbe_gles_backend.h"
 #ifdef HULK_ENABLE_VULKAN_PREVIEW
 #include "vulkan_experiment/vulkan_bridge_backend.h"
+#include "hulk_preview_host.h"
 #include <cstdlib>
 #include <cstring>
 #include <cstdio>
@@ -46,14 +47,26 @@ public:
     void ReadbackColor(const gpu::Surface& s){if(vk_)vk_->ReadbackColor(s);else gl_->ReadbackColor(s);}
     void BeginRotatedFrame(const gpu::Surface& s){if(vk_)vk_->BeginRotatedFrame(s);else gl_->BeginRotatedFrame(s);}
     void RestoreRotatedColor(const gpu::Surface& s){if(vk_)vk_->RestoreRotatedColor(s);else gl_->RestoreRotatedColor(s);}
+    bool PresentWindow(){
+#ifdef __ANDROID__
+        if(vk_){
+            auto [window,generation]=preview_host.AcquireWindow();
+            struct Ref{ANativeWindow* w;~Ref(){if(w)ANativeWindow_release(w);}} ref{window};
+            return vk_->PresentWindow(window,generation);
+        }
+#endif
+        return false;
+    }
     std::string PerfCounters()const{return vk_?vk_->PerfCounters():std::string();}
 };
+inline bool PreviewGpuPresent(XbePreviewBackend& b){return b.PresentWindow();}
 inline std::string PreviewPerfCounters(const XbePreviewBackend& b){return b.PerfCounters();}
 }
 #else
 #include <string>
 namespace hulkpocket {
 using XbePreviewBackend=XbeGlesBackend;
+inline bool PreviewGpuPresent(XbeGlesBackend&){return false;}
 inline std::string PreviewPerfCounters(const XbeGlesBackend&){return {};}
 }
 #endif

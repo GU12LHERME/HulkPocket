@@ -47,6 +47,7 @@ public final class PreviewLauncherActivity extends Activity {
         fps60.setChecked(getPreferences(0).getBoolean("fps60",false));panel.addView(fps60);
         CheckBox profile=new CheckBox(this);profile.setText("Profiling Vulkan (mede GPU; pode reduzir FPS)");profile.setEnabled(BuildConfig.VULKAN_PREVIEW);panel.addView(profile);
         CheckBox guestProfile=new CheckBox(this);guestProfile.setText("Profiling guest (amostra chamadas do runtime)");panel.addView(guestProfile);
+        CheckBox swapchain=new CheckBox(this);swapchain.setText("Apresentação Vulkan direta (experimental)");swapchain.setEnabled(BuildConfig.VULKAN_PREVIEW);panel.addView(swapchain);
         CheckBox legacy=new CheckBox(this);legacy.setText("Vulkan anterior (comparação / fallback)");legacy.setEnabled(BuildConfig.VULKAN_PREVIEW);panel.addView(legacy);
         playButton=new Button(this);playButton.setText("Jogar");panel.addView(playButton);
         Button report=new Button(this);report.setText("Exportar último relatório");panel.addView(report);
@@ -77,7 +78,7 @@ public final class PreviewLauncherActivity extends Activity {
             i.putExtra("guest_opt",getPreferences(0).getString("moduleGuestOpt","unknown"));i.putExtra("module_sha",getPreferences(0).getString("moduleSha",""));
             i.putExtra("fvf",getPreferences(0).getString("moduleFvf",""));i.putExtra("vulkan",vulkan.isChecked());
             i.putExtra("collect",collect.isChecked()&&vulkan.isChecked());
-            i.putExtra("vulkan_profile",profile.isChecked()&&vulkan.isChecked());i.putExtra("vulkan_legacy",legacy.isChecked()&&vulkan.isChecked());i.putExtra("guest_profile",guestProfile.isChecked());
+            i.putExtra("vulkan_profile",profile.isChecked()&&vulkan.isChecked());i.putExtra("vulkan_legacy",legacy.isChecked()&&vulkan.isChecked());i.putExtra("guest_profile",guestProfile.isChecked());i.putExtra("vulkan_swapchain",swapchain.isChecked()&&vulkan.isChecked()&&!legacy.isChecked());
             getPreferences(0).edit().putBoolean("widescreen",widescreen.isChecked()).putBoolean("fps60",fps60.isChecked()).apply();
             i.putExtra("widescreen",widescreen.isChecked());i.putExtra("fps60",fps60.isChecked());startActivity(i);
         });
@@ -324,7 +325,7 @@ public final class PreviewLauncherActivity extends Activity {
                     g.putExtra("guest_opt",getPreferences(0).getString("moduleGuestOpt","unknown"));g.putExtra("module_sha",getPreferences(0).getString("moduleSha",""));
                     g.putExtra("fvf",getPreferences(0).getString("moduleFvf",""));g.putExtra("vulkan",vk&&BuildConfig.VULKAN_PREVIEW);
                     if(script!=null)g.putExtra("input_script",script);if(frames>0)g.putExtra("frame_limit",frames);
-                    g.putExtra("vulkan_profile",i.getBooleanExtra("hulk_vulkan_profile",false));g.putExtra("vulkan_legacy",i.getBooleanExtra("hulk_vulkan_legacy",false));g.putExtra("guest_profile",i.getBooleanExtra("hulk_guest_profile",false));
+                    g.putExtra("vulkan_profile",i.getBooleanExtra("hulk_vulkan_profile",false));g.putExtra("vulkan_legacy",i.getBooleanExtra("hulk_vulkan_legacy",false));g.putExtra("guest_profile",i.getBooleanExtra("hulk_guest_profile",false));g.putExtra("vulkan_swapchain",i.getBooleanExtra("hulk_vulkan_swapchain",false));
                     g.putExtra("diagnostic",true);g.putExtra("collect",collectRun&&vk&&BuildConfig.VULKAN_PREVIEW);
                     startActivity(g);
                 }

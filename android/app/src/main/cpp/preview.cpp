@@ -104,7 +104,7 @@ public:
                         if(line.starts_with("HULK INPUT ")){
                             input_events.push_back(line);if(input_events.size()>256)input_events.pop_front();
                         }
-                        if(line.starts_with("HULK PIPELINE CACHE ")||line.starts_with("HULK REVISION ")||line.starts_with("HULK GUEST PROFILE ")||line.starts_with("HULK SESSION ")||line.starts_with("HULK VULKAN OPTIONS ")||line.starts_with("HULK RENDERER ")||line.starts_with("HULK OBSERVERS ")||line.starts_with("HULK AUTOMATION ")||line.starts_with("HULK VBLANK ")||line.starts_with("D3D TEXTURE DECODE ")||line.starts_with("Guest stopped:")||
+                        if(line.starts_with("HULK SWAPCHAIN ")||line.starts_with("HULK PIPELINE CACHE ")||line.starts_with("HULK REVISION ")||line.starts_with("HULK GUEST PROFILE ")||line.starts_with("HULK SESSION ")||line.starts_with("HULK VULKAN OPTIONS ")||line.starts_with("HULK RENDERER ")||line.starts_with("HULK OBSERVERS ")||line.starts_with("HULK AUTOMATION ")||line.starts_with("HULK VBLANK ")||line.starts_with("D3D TEXTURE DECODE ")||line.starts_with("Guest stopped:")||
                            line.starts_with("D3D VULKAN DRAW FAILURE")||line.starts_with("D3D LIVE PUSH FAILURE")||
                            line.starts_with("D3D DECLARATION ")||line.starts_with("D3D TWO-SIDED PROGRAM ")||line.starts_with("D3D COPYRECTS ")||line.starts_with("D3D PIXEL SHADER ")||line.starts_with("D3D SAMPLER ")||line.starts_with("D3D FIXED STAGE ")||line.starts_with("HULK DISPLAY ")||line.starts_with("HULK FPS60 ")||
                            line.starts_with("HULK AAUDIO SUMMARY")||line.starts_with("HULK AUDIO SUMMARY")||
@@ -150,7 +150,7 @@ extern "C" JNIEXPORT void JNICALL Java_com_hulkpocket_diagnostic_GameActivity_na
 extern "C" JNIEXPORT void JNICALL Java_com_hulkpocket_diagnostic_GameActivity_nativeStop(JNIEnv*,jclass){hulkpocket::preview_host.stop.store(true);}
 // Automated runs (debug launcher extras): bounded input script and frame limit.
 // Empty script / non-positive limit keep the interactive defaults.
-static std::string automation_script;static int automation_frames=0;static bool automation_diagnostic=false;static bool vulkan_profile=false,vulkan_legacy=false,guest_profile=false;
+static std::string automation_script;static int automation_frames=0;static bool automation_diagnostic=false;static bool vulkan_profile=false,vulkan_legacy=false,guest_profile=false,vulkan_swapchain=false;
 static std::string apk_revision,guest_opt,module_sha;
 // Opt-in collect mode (launcher checkbox / hulk_collect extra): skip
 // unsupported draws and drop rejected NV2A methods, list every reason.
@@ -164,8 +164,8 @@ static bool display_widescreen=false,display_fps60=false;
 extern "C" JNIEXPORT void JNICALL Java_com_hulkpocket_diagnostic_GameActivity_nativeDisplay(JNIEnv*,jclass,jboolean widescreen,jboolean fps60){
     display_widescreen=widescreen;display_fps60=fps60;
 }
-extern "C" JNIEXPORT void JNICALL Java_com_hulkpocket_diagnostic_GameActivity_nativeConfigure(JNIEnv* e,jclass,jstring script,jint frames,jboolean diagnostic,jboolean profile,jboolean legacy,jboolean guest,jstring revision,jstring opt,jstring sha){
-    automation_diagnostic=diagnostic;vulkan_profile=profile;vulkan_legacy=legacy;guest_profile=guest;apk_revision=revision?Str(e,revision):std::string();guest_opt=opt?Str(e,opt):"unknown";module_sha=sha?Str(e,sha):"";
+extern "C" JNIEXPORT void JNICALL Java_com_hulkpocket_diagnostic_GameActivity_nativeConfigure(JNIEnv* e,jclass,jstring script,jint frames,jboolean diagnostic,jboolean profile,jboolean legacy,jboolean guest,jstring revision,jstring opt,jstring sha,jboolean swapchain){
+    automation_diagnostic=diagnostic;vulkan_profile=profile;vulkan_legacy=legacy;guest_profile=guest;apk_revision=revision?Str(e,revision):std::string();guest_opt=opt?Str(e,opt):"unknown";module_sha=sha?Str(e,sha):"";vulkan_swapchain=swapchain;
     automation_script=script?Str(e,script):std::string();
     automation_frames=frames>0&&frames<=10800?frames:0;
 }
@@ -188,7 +188,8 @@ extern "C" JNIEXPORT jint JNICALL Java_com_hulkpocket_diagnostic_GameActivity_na
         if(vulkan_profile)setenv("HULK_VULKAN_PROFILE","1",1);else unsetenv("HULK_VULKAN_PROFILE");
         if(vulkan_legacy)setenv("HULK_VULKAN_LEGACY","1",1);else unsetenv("HULK_VULKAN_LEGACY");
         if(guest_profile)setenv("HULK_GUEST_PROFILE","1",1);else unsetenv("HULK_GUEST_PROFILE");
-        std::fprintf(stderr,"HULK VULKAN OPTIONS profile=%u legacy=%u guest_profile=%u\n",unsigned(vulkan_profile),unsigned(vulkan_legacy),unsigned(guest_profile));
+        if(vulkan&&vulkan_swapchain&&!vulkan_legacy)setenv("HULK_VULKAN_SWAPCHAIN","1",1);else unsetenv("HULK_VULKAN_SWAPCHAIN");
+        std::fprintf(stderr,"HULK VULKAN OPTIONS profile=%u legacy=%u guest_profile=%u swapchain=%u\n",unsigned(vulkan_profile),unsigned(vulkan_legacy),unsigned(guest_profile),unsigned(vulkan&&vulkan_swapchain&&!vulkan_legacy));
         setenv("HULK_FVF_SHADER",f.c_str(),1);
         setenv("HULK_ISOLATE_INVALID_XYZ","1",1);
         setenv("HULK_CONTINUE_CREATE","1",1);setenv("HULK_CONTINUE_DRAW","1",1);setenv("HULK_CONTINUE_SWAP","1",1);

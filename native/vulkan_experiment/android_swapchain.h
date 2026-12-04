@@ -1,0 +1,177 @@
+#pragma once
+#ifdef __ANDROID__
+#include "vulkan_core.h"
+#include <android/native_window.h>
+#include <vulkan/vulkan_android.h>
+namespace hulkpocket::vkexp {
+// Experimental window-only transfer path. Guest framebuffer coherency is
+// unchanged. All WSI calls occur on the D3D owner thread and the same queue.
+// The separate command buffer is retired by its fence before reuse. Present
+// semaphores are indexed by acquired image, not by frame-in-flight.
+class AndroidSwapchain {
+    VulkanDeviceContext& c_;
+    ANativeWindow* window_=nullptr;
+    uint64_t generation_=UINT64_MAX;
+    bool disabled_=false,recreate_=false,inflight_=false;
+    VkSurfaceKHR surface_{};
+    VkSwapchainKHR swapchain_{};
+    VkExtent2D extent_{};
+    VkFormat format_=VK_FORMAT_UNDEFINED;
+    VkCommandPool pool_{};
+    VkCommandBuffer cmd_{};
+    VkFence fence_{};
+    VkSemaphore acquired_{};
+    std::vector<VkImage> images_;
+    std::vector<VkSemaphore> rendered_;
+    void Reset() noexcept {
+        if(swapchain_||pool_||acquired_)vkDeviceWaitIdle(c_.dev);
+        for(auto s:rendered_)if(s)vkDestroySemaphore(c_.dev,s,nullptr);
+        rendered_.clear();images_.clear();
+        if(acquired_)vkDestroySemaphore(c_.dev,acquired_,nullptr);
+        if(fence_)vkDestroyFence(c_.dev,fence_,nullptr);
+        if(pool_)vkDestroyCommandPool(c_.dev,pool_,nullptr);
+        if(swapchain_)vkDestroySwapchainKHR(c_.dev,swapchain_,nullptr);
+        if(surface_)vkDestroySurfaceKHR(c_.instance,surface_,nullptr);
+        if(window_)ANativeWindow_release(window_);
+        acquired_={};fence_={};pool_={};cmd_={};swapchain_={};surface_={};window_=nullptr;
+        inflight_=false;recreate_=false;
+    }
+    bool Build(ANativeWindow* window){
+        ANativeWindow_acquire(window);window_=window;
+        VkAndroidSurfaceCreateInfoKHR ai{VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR};ai.window=window;
+        Check(vkCreateAndroidSurfaceKHR(c_.instance,&ai,nullptr,&surface_),"Android surface");
+        VkBool32 supported=VK_FALSE;Check(vkGetPhysicalDeviceSurfaceSupportKHR(c_.physical,c_.family,surface_,&supported),"present queue support");
+        if(!supported)throw std::runtime_error("Graphics queue cannot present");
+        VkSurfaceCapabilitiesKHR caps{};
+        Check(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(c_.physical,surface_,&caps),"surface caps");
+        if(!(caps.supportedUsageFlags&VK_IMAGE_USAGE_TRANSFER_DST_BIT)||
+           !(caps.supportedCompositeAlpha&VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR)||
+           !(caps.supportedTransforms&VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR))
+            throw std::runtime_error("Surface lacks transfer, opaque alpha or identity transform");
+        extent_=caps.currentExtent;
+        if(extent_.width==UINT32_MAX){
+            int w=ANativeWindow_getWidth(window),h=ANativeWindow_getHeight(window);
+            if(w<=0||h<=0)return false;
+            extent_={std::clamp(uint32_t(w),caps.minImageExtent.width,caps.maxImageExtent.width),
+                     std::clamp(uint32_t(h),caps.minImageExtent.height,caps.maxImageExtent.height)};
+        }
+        if(!extent_.width||!extent_.height)return false;
+        uint32_t count=0;Check(vkGetPhysicalDeviceSurfaceFormatsKHR(c_.physical,surface_,&count,nullptr),"surface format count");
+        std::vector<VkSurfaceFormatKHR> formats(count);
+        Check(vkGetPhysicalDeviceSurfaceFormatsKHR(c_.physical,surface_,&count,formats.data()),"surface formats");
+        VkSurfaceFormatKHR chosen{};
+        for(auto candidate:formats){
+            if(candidate.colorSpace!=VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)continue;
+            if(candidate.format==VK_FORMAT_UNDEFINED)candidate.format=Format;
+            if(candidate.format!=Format&&candidate.format!=VK_FORMAT_B8G8R8A8_UNORM)continue;
+            VkFormatProperties fp{};vkGetPhysicalDeviceFormatProperties(c_.physical,candidate.format,&fp);
+            if(!(fp.optimalTilingFeatures&VK_FORMAT_FEATURE_BLIT_DST_BIT))continue;
+            chosen=candidate;if(chosen.format==Format)break;
+        }
+        VkFormatProperties source{};vkGetPhysicalDeviceFormatProperties(c_.physical,Format,&source);
+        if(chosen.format==VK_FORMAT_UNDEFINED||!(source.optimalTilingFeatures&VK_FORMAT_FEATURE_BLIT_SRC_BIT)||
+           !(source.optimalTilingFeatures&VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT))
+            throw std::runtime_error("No compatible UNORM linear-blit surface");
+        format_=chosen.format;
+        uint32_t image_count=caps.minImageCount+1;
+        if(caps.maxImageCount)image_count=std::min(image_count,caps.maxImageCount);
+        VkSwapchainCreateInfoKHR ci{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
+        ci.surface=surface_;ci.minImageCount=image_count;ci.imageFormat=format_;ci.imageColorSpace=chosen.colorSpace;
+        ci.imageExtent=extent_;ci.imageArrayLayers=1;ci.imageUsage=VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        ci.imageSharingMode=VK_SHARING_MODE_EXCLUSIVE;ci.preTransform=VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+        ci.compositeAlpha=VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;ci.presentMode=VK_PRESENT_MODE_FIFO_KHR;ci.clipped=VK_TRUE;
+        Check(vkCreateSwapchainKHR(c_.dev,&ci,nullptr,&swapchain_),"swapchain");
+        count=0;Check(vkGetSwapchainImagesKHR(c_.dev,swapchain_,&count,nullptr),"swapchain image count");
+        if(!count||count>32)throw std::runtime_error("Unexpected swapchain image count");
+        images_.resize(count);Check(vkGetSwapchainImagesKHR(c_.dev,swapchain_,&count,images_.data()),"swapchain images");
+        images_.resize(count);rendered_.resize(count);
+        VkSemaphoreCreateInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        Check(vkCreateSemaphore(c_.dev,&si,nullptr,&acquired_),"acquire semaphore");
+        for(auto& s:rendered_)Check(vkCreateSemaphore(c_.dev,&si,nullptr,&s),"present semaphore");
+        VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};Check(vkCreateFence(c_.dev,&fi,nullptr,&fence_),"present fence");
+        VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};pi.queueFamilyIndex=c_.family;pi.flags=VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        Check(vkCreateCommandPool(c_.dev,&pi,nullptr,&pool_),"present pool");
+        VkCommandBufferAllocateInfo ca{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};ca.commandPool=pool_;ca.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY;ca.commandBufferCount=1;
+        Check(vkAllocateCommandBuffers(c_.dev,&ca,&cmd_),"present command buffer");
+        ++rebuilds;
+        std::fprintf(stderr,"HULK SWAPCHAIN ready width=%u height=%u images=%u format=%d\n",extent_.width,extent_.height,count,int(format_));
+        return true;
+    }
+    void Barrier(VkImage image,VkImageLayout old,VkImageLayout next,VkAccessFlags src,VkAccessFlags dst,VkPipelineStageFlags before,VkPipelineStageFlags after){
+        VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};b.image=image;b.oldLayout=old;b.newLayout=next;
+        b.srcAccessMask=src;b.dstAccessMask=dst;b.srcQueueFamilyIndex=b.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;
+        b.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
+        vkCmdPipelineBarrier(cmd_,before,after,0,0,nullptr,0,nullptr,1,&b);
+    }
+public:
+    uint64_t frames=0,submits=0,rebuilds=0,fallbacks=0,unavailable=0,acquire_us=0,present_us=0,wait_us=0;
+    explicit AndroidSwapchain(VulkanDeviceContext& c):c_(c){}
+    ~AndroidSwapchain(){Reset();}
+    AndroidSwapchain(const AndroidSwapchain&)=delete;
+    bool Present(ANativeWindow* window,uint64_t generation,VulkanCore& source){
+        if(generation!=generation_){Reset();generation_=generation;disabled_=false;}
+        if(!window){Reset();++unavailable;return true;}
+        if(disabled_)return false;
+        try{
+            if(recreate_)Reset();
+            if(!swapchain_&&!Build(window)){Reset();++unavailable;return true;}
+            source.FlushBatch();
+            if(!source.frame_valid||!source.readback_valid)throw std::runtime_error("Presentation source not settled");
+            if(inflight_){
+                VulkanCore::ScopedUs timing{wait_us};
+                Check(vkWaitForFences(c_.dev,1,&fence_,VK_TRUE,UINT64_MAX),"present fence wait");
+                inflight_=false;
+            }
+            uint32_t index=0;VkResult result;
+            {VulkanCore::ScopedUs timing{acquire_us};result=vkAcquireNextImageKHR(c_.dev,swapchain_,16000000,acquired_,VK_NULL_HANDLE,&index);}
+            if(result==VK_TIMEOUT||result==VK_NOT_READY){++unavailable;return true;}
+            if(result==VK_ERROR_OUT_OF_DATE_KHR){Reset();++unavailable;return true;}
+            if(result==VK_SUBOPTIMAL_KHR)recreate_=true;else Check(result,"acquire image");
+            Check(vkResetFences(c_.dev,1,&fence_),"reset present fence");
+            Check(vkResetCommandBuffer(cmd_,0),"reset present command buffer");
+            VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};bi.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            Check(vkBeginCommandBuffer(cmd_,&bi),"begin present commands");
+            auto dst=images_.at(index);
+            // The whole acquired image is overwritten. Discard previous
+            // contents, use acquire semaphore at TRANSFER before first access.
+            Barrier(dst,VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,0,VK_ACCESS_TRANSFER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT);
+            if(format_==Format&&extent_.width==source.W&&extent_.height==source.H){
+                VkImageCopy region{};region.srcSubresource=region.dstSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};
+                region.extent={source.W,source.H,1};
+                vkCmdCopyImage(cmd_,source.target.image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,dst,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&region);
+            }else{
+                VkImageBlit region{};region.srcSubresource=region.dstSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};
+                region.srcOffsets[1]={int32_t(source.W),int32_t(source.H),1};
+                region.dstOffsets[1]={int32_t(extent_.width),int32_t(extent_.height),1};
+                vkCmdBlitImage(cmd_,source.target.image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,dst,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&region,VK_FILTER_LINEAR);
+            }
+            Barrier(source.target.image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    VK_ACCESS_TRANSFER_READ_BIT,VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT|VK_ACCESS_TRANSFER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT|VK_PIPELINE_STAGE_TRANSFER_BIT);
+            Barrier(dst,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,VK_ACCESS_TRANSFER_WRITE_BIT,0,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+            Check(vkEndCommandBuffer(cmd_),"end present commands");
+            const VkPipelineStageFlags wait_stage=VK_PIPELINE_STAGE_TRANSFER_BIT;
+            VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};si.waitSemaphoreCount=1;si.pWaitSemaphores=&acquired_;si.pWaitDstStageMask=&wait_stage;
+            si.commandBufferCount=1;si.pCommandBuffers=&cmd_;si.signalSemaphoreCount=1;si.pSignalSemaphores=&rendered_.at(index);
+            Check(vkQueueSubmit(c_.queue,1,&si,fence_),"present submit");inflight_=true;++submits;
+            VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};pi.waitSemaphoreCount=1;pi.pWaitSemaphores=&rendered_[index];pi.swapchainCount=1;pi.pSwapchains=&swapchain_;pi.pImageIndices=&index;
+            {VulkanCore::ScopedUs timing{present_us};result=vkQueuePresentKHR(c_.queue,&pi);}
+            if(result==VK_ERROR_OUT_OF_DATE_KHR){Reset();++unavailable;return true;}
+            if(result==VK_SUBOPTIMAL_KHR)recreate_=true;else Check(result,"queue present");
+            ++frames;return true;
+        }catch(const std::exception& ex){
+            Reset();disabled_=true;++fallbacks;
+            std::fprintf(stderr,"HULK SWAPCHAIN fallback reason=%s\n",ex.what());return false;
+        }
+    }
+    std::string Counters()const{
+        return " vk_present_frames="+std::to_string(frames)+" vk_present_submits="+std::to_string(submits)+
+            " vk_present_rebuilds="+std::to_string(rebuilds)+" vk_present_fallbacks="+std::to_string(fallbacks)+
+            " vk_present_unavailable="+std::to_string(unavailable)+" vk_present_acquire_us="+std::to_string(acquire_us)+
+            " vk_present_queue_us="+std::to_string(present_us)+" vk_present_wait_us="+std::to_string(wait_us);
+    }
+};
+}
+#endif

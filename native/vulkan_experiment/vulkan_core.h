@@ -27,6 +27,9 @@
 #include <map>
 #include <stdexcept>
 #include <vector>
+#ifdef __ANDROID__
+#include <vulkan/vulkan_android.h>
+#endif
 namespace hulkpocket::vkexp {
 constexpr VkFormat Format=VK_FORMAT_R8G8B8A8_UNORM;
 inline void Check(VkResult r,const char* what){
@@ -75,6 +78,7 @@ struct VulkanDeviceContext{
     gpu::ImageMemory images;
     VkPipelineCache pipeline_cache{};
     VkPhysicalDeviceProperties cache_properties{};
+    bool window_swapchain=false;
     std::string pipeline_cache_path;
     std::map<VkFormat,VkFormatProperties> format_properties;
     VulkanDeviceContext()=default;
@@ -106,6 +110,22 @@ struct VulkanDeviceContext{
     void Init(){
         VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};app.pApplicationName="HulkPocket offscreen regression";app.apiVersion=VK_API_VERSION_1_1;
         VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};ici.pApplicationInfo=&app;
+#ifdef __ANDROID__
+        const char* requested=std::getenv("HULK_VULKAN_SWAPCHAIN");
+        bool surface_extensions=false;
+        const char* instance_extensions[]={VK_KHR_SURFACE_EXTENSION_NAME,VK_KHR_ANDROID_SURFACE_EXTENSION_NAME};
+        if(requested&&!std::strcmp(requested,"1")){
+            uint32_t count=0;
+            if(vkEnumerateInstanceExtensionProperties(nullptr,&count,nullptr)==VK_SUCCESS){
+                std::vector<VkExtensionProperties> available(count);
+                if(vkEnumerateInstanceExtensionProperties(nullptr,&count,available.data())==VK_SUCCESS){
+                    surface_extensions=std::all_of(std::begin(instance_extensions),std::end(instance_extensions),[&](const char* name){
+                        return std::any_of(available.begin(),available.end(),[&](const auto& p){return !std::strcmp(p.extensionName,name);});});
+                }
+            }
+            if(surface_extensions){ici.enabledExtensionCount=2;ici.ppEnabledExtensionNames=instance_extensions;}
+        }
+#endif
         Check(vkCreateInstance(&ici,nullptr,&instance),"instance");
         uint32_t n=0;Check(vkEnumeratePhysicalDevices(instance,&n,nullptr),"enumerate devices");
         if(!n)throw std::runtime_error("No Vulkan device");
@@ -130,6 +150,19 @@ struct VulkanDeviceContext{
         enabled.occlusionQueryPrecise=supported.occlusionQueryPrecise;
         VkDeviceCreateInfo di{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};di.queueCreateInfoCount=1;di.pQueueCreateInfos=&qi;
         di.pEnabledFeatures=&enabled;
+#ifdef __ANDROID__
+        const char* device_extensions[]={VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+        if(surface_extensions){
+            uint32_t count=0;
+            if(vkEnumerateDeviceExtensionProperties(physical,nullptr,&count,nullptr)==VK_SUCCESS){
+                std::vector<VkExtensionProperties> available(count);
+                if(vkEnumerateDeviceExtensionProperties(physical,nullptr,&count,available.data())==VK_SUCCESS)
+                    window_swapchain=std::any_of(available.begin(),available.end(),[&](const auto& p){return !std::strcmp(p.extensionName,device_extensions[0]);});
+            }
+            if(window_swapchain){di.enabledExtensionCount=1;di.ppEnabledExtensionNames=device_extensions;}
+        }
+        if(requested&&!std::strcmp(requested,"1"))std::fprintf(stderr,"HULK SWAPCHAIN extension_support=%u\n",unsigned(window_swapchain));
+#endif
         Check(vkCreateDevice(physical,&di,nullptr,&dev),"device");vkGetDeviceQueue(dev,family,0,&queue);
         VkPipelineCacheCreateInfo pci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
         cache_properties=props;

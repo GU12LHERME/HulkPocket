@@ -1818,7 +1818,7 @@ private:
                 else live.backend.ReadbackColor(state.rt);
                 auto* pixels=gpu::CheckedGuestRange(desc.data,uint64_t(desc.pitch)*desc.height);
                 const auto perf_readback=LiveD3dDevice::PerfClock::now();
-                if(preview_host.enabled.load())preview_host.Present(pixels,desc.width,desc.height,desc.pitch);
+                if(preview_host.enabled.load()&&!(vk&&PreviewGpuPresent(live.backend)))preview_host.Present(pixels,desc.width,desc.height,desc.pitch);
                 const auto perf_window=LiveD3dDevice::PerfClock::now();
                 if(live.expanded_preview)PumpPreviewAudio();
                 RefreshPreviewPorts();
