@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import tomllib
 from build_xbe_android import generated_sources
+from guest_compile_variant import compile_flags, variant_fingerprint, VARIANTS
 from prepare_xbe_elf import prepare
 from recompile_hulk_local import inspect_xbe, config_for_region
 
@@ -86,7 +87,7 @@ def compatible_headers(old,new):
         if x.exists()!=y.exists() or (x.exists() and x.read_bytes()!=y.read_bytes()):return False
     return True
 
-def fingerprint(folder,compiler):
+def fingerprint(folder,compiler,opt="O2"):
     h=hashlib.sha256()
     h.update(subprocess.check_output([str(compiler),"--version"]))
     h.update(str(compiler.resolve()).encode())
@@ -95,7 +96,7 @@ def fingerprint(folder,compiler):
             h.update(str(f.relative_to(folder)).encode())
             h.update(hashlib.sha256(f.read_bytes()).digest())
     h.update(pathlib.Path(__file__).with_name("build_xbe_android.py").read_bytes())
-    return h.hexdigest()
+    return variant_fingerprint(h,opt)
 
 def seed_config(config, seeds):
     original=tomllib.loads(config)
@@ -132,6 +133,7 @@ def main():
     p.add_argument("--xbe",type=pathlib.Path,default=home/"default.xbe")
     p.add_argument("--cache",type=pathlib.Path,default=home/"hulk-object-cache")
     p.add_argument("--ndk-bin",type=pathlib.Path,default=pathlib.Path(os.environ.get("PREFIX","/usr"))/"bin")
+    p.add_argument("--guest-opt",choices=VARIANTS,default="O2")
     a=p.parse_args()
     if a.output.resolve()==a.base.resolve():raise ValueError("Output must differ from baseline")
     _,_,region=inspect_xbe(a.xbe)
@@ -146,7 +148,7 @@ def main():
         work=pathlib.Path(tmp)
         original=work/"old"
         prepare(a.base,a.sdk,original)
-        old_cache=a.cache/fingerprint(original,compiler)
+        old_cache=a.cache/fingerprint(original,compiler,a.guest_opt)
         if not all((old_cache/(s.stem+".o")).is_file() for s in generated_sources(original)):
             raise RuntimeError("Baseline compiled cache incomplete; refusing unnecessary full rebuild")
         if a.output.exists():
@@ -171,7 +173,7 @@ def main():
         prepare(a.output,a.sdk,revised)
         if not compatible_headers(original,revised):
             raise RuntimeError("Shared headers changed beyond added declarations; refusing unsafe cache reuse")
-        new_cache=a.cache/fingerprint(revised,compiler)
+        new_cache=a.cache/fingerprint(revised,compiler,a.guest_opt)
         new_cache.mkdir(parents=True,exist_ok=True)
         reuse=0;todo=[]
         for source in generated_sources(revised):
@@ -191,9 +193,7 @@ def main():
         for i,(source,dest) in enumerate(todo,1):
             print(f"[{i}/{len(todo)}] compiling {source.name}",flush=True)
             pending=dest.with_suffix(".partial")
-            subprocess.run([str(compiler),"-std=c++20","-O2","-fPIC",
-                            "-fno-strict-aliasing","-Wall","-Wextra",
-                            "-Wno-unused-parameter","-Wno-unused-variable","-Wno-unused-but-set-variable",
+            subprocess.run([str(compiler),*compile_flags(a.guest_opt),
                             "-I",str(revised),"-c",str(source),"-o",str(pending)],check=True)
             pending.replace(dest)
     print("Incremental generated source and object cache ready:",a.output,flush=True)

@@ -7,6 +7,7 @@ import tempfile
 import hashlib
 from prepare_xbe_elf import prepare
 from build_xbe_android import generated_sources
+from guest_compile_variant import variant_fingerprint, VARIANTS
 from ndk_tools import tool
 from supplemental_guest_mapping import generate
 from discover_hulk_viewport_writer import generate_writer
@@ -20,6 +21,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     for name in ("sdk", "generated", "cache", "ndk-bin", "output"):
         p.add_argument("--"+name, required=True, type=pathlib.Path)
+    p.add_argument("--guest-opt", choices=VARIANTS, default="O2")
     a = p.parse_args()
     root = pathlib.Path(__file__).resolve().parent.parent
     compiler = tool(a.ndk_bin, "clang++")
@@ -38,7 +40,7 @@ def main():
                 fingerprint.update(str(file.relative_to(prepared)).encode())
                 fingerprint.update(hashlib.sha256(file.read_bytes()).digest())
         fingerprint.update((root / "tools/build_xbe_android.py").read_bytes())
-        cache = a.cache / fingerprint.hexdigest()
+        cache = a.cache / variant_fingerprint(fingerprint, a.guest_opt)
         objects = [cache / (s.stem + ".o") for s in generated_sources(prepared)]
         if not all(o.is_file() for o in objects):
             raise RuntimeError("Matching complete cache not found; no recompilation attempted")

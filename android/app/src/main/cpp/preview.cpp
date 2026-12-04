@@ -104,7 +104,7 @@ public:
                         if(line.starts_with("HULK INPUT ")){
                             input_events.push_back(line);if(input_events.size()>256)input_events.pop_front();
                         }
-                        if(line.starts_with("HULK GUEST PROFILE ")||line.starts_with("HULK SESSION ")||line.starts_with("HULK VULKAN OPTIONS ")||line.starts_with("HULK RENDERER ")||line.starts_with("HULK OBSERVERS ")||line.starts_with("HULK AUTOMATION ")||line.starts_with("HULK VBLANK ")||line.starts_with("D3D TEXTURE DECODE ")||line.starts_with("Guest stopped:")||
+                        if(line.starts_with("HULK REVISION ")||line.starts_with("HULK GUEST PROFILE ")||line.starts_with("HULK SESSION ")||line.starts_with("HULK VULKAN OPTIONS ")||line.starts_with("HULK RENDERER ")||line.starts_with("HULK OBSERVERS ")||line.starts_with("HULK AUTOMATION ")||line.starts_with("HULK VBLANK ")||line.starts_with("D3D TEXTURE DECODE ")||line.starts_with("Guest stopped:")||
                            line.starts_with("D3D VULKAN DRAW FAILURE")||line.starts_with("D3D LIVE PUSH FAILURE")||
                            line.starts_with("D3D DECLARATION ")||line.starts_with("D3D TWO-SIDED PROGRAM ")||line.starts_with("D3D COPYRECTS ")||line.starts_with("D3D PIXEL SHADER ")||line.starts_with("D3D SAMPLER ")||line.starts_with("D3D FIXED STAGE ")||line.starts_with("HULK DISPLAY ")||line.starts_with("HULK FPS60 ")||
                            line.starts_with("HULK AAUDIO SUMMARY")||line.starts_with("HULK AUDIO SUMMARY")||
@@ -151,6 +151,7 @@ extern "C" JNIEXPORT void JNICALL Java_com_hulkpocket_diagnostic_GameActivity_na
 // Automated runs (debug launcher extras): bounded input script and frame limit.
 // Empty script / non-positive limit keep the interactive defaults.
 static std::string automation_script;static int automation_frames=0;static bool automation_diagnostic=false;static bool vulkan_profile=false,vulkan_legacy=false,guest_profile=false;
+static std::string apk_revision;
 // Opt-in collect mode (launcher checkbox / hulk_collect extra): skip
 // unsupported draws and drop rejected NV2A methods, list every reason.
 static bool collect_failures=false;
@@ -163,8 +164,8 @@ static bool display_widescreen=false,display_fps60=false;
 extern "C" JNIEXPORT void JNICALL Java_com_hulkpocket_diagnostic_GameActivity_nativeDisplay(JNIEnv*,jclass,jboolean widescreen,jboolean fps60){
     display_widescreen=widescreen;display_fps60=fps60;
 }
-extern "C" JNIEXPORT void JNICALL Java_com_hulkpocket_diagnostic_GameActivity_nativeConfigure(JNIEnv* e,jclass,jstring script,jint frames,jboolean diagnostic,jboolean profile,jboolean legacy,jboolean guest){
-    automation_diagnostic=diagnostic;vulkan_profile=profile;vulkan_legacy=legacy;guest_profile=guest;
+extern "C" JNIEXPORT void JNICALL Java_com_hulkpocket_diagnostic_GameActivity_nativeConfigure(JNIEnv* e,jclass,jstring script,jint frames,jboolean diagnostic,jboolean profile,jboolean legacy,jboolean guest,jstring revision){
+    automation_diagnostic=diagnostic;vulkan_profile=profile;vulkan_legacy=legacy;guest_profile=guest;apk_revision=revision?Str(e,revision):std::string();
     automation_script=script?Str(e,script):std::string();
     automation_frames=frames>0&&frames<=10800?frames:0;
 }
@@ -174,6 +175,7 @@ extern "C" JNIEXPORT jint JNICALL Java_com_hulkpocket_diagnostic_GameActivity_na
     try{
         auto d=Str(e,disc),m=Str(e,module),p=Str(e,partition),l=Str(e,log);
         Report report(l);
+        std::fprintf(stderr,"HULK REVISION apk=%s\n",apk_revision.c_str());
         auto f=Str(e,fvf);
         if(f.size()!=8||f.find_first_not_of("0123456789abcdefABCDEF")!=std::string::npos)
             throw std::runtime_error("Invalid FVF in local preview package");

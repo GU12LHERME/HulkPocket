@@ -35,6 +35,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 from prepare_xbe_elf import prepare  # noqa: E402
 from build_xbe_android import generated_sources  # noqa: E402
+from guest_compile_variant import compile_flags, variant_fingerprint, VARIANTS  # noqa: E402
 
 # Pinned external revisions (also used by .github/workflows/xbe-recomp-arm64.yml).
 SDK_URL, SDK_REV = "https://github.com/TGP482/XboxXBERecomp.git", "27b9d7951e64a75967e41dd5c067dc3aa9ca28c1"
@@ -42,8 +43,7 @@ HULK_URL, HULK_REV = ("https://github.com/lookingcoding/hulk-ultimate-destructio
                       "2ab4b5ec0edb414cf19baf457a8d603768536d86")
 THUNDERCLAP_URL, THUNDERCLAP_REV = "https://github.com/matthewfcarlson/thunderclap.git", "f6ead5c8ad63fde00786aad0aeaacba0e8000f9a"
 NDK_VERSION = "28.2.13676358"
-COMPILE_FLAGS = ["-std=c++20", "-O2", "-fPIC", "-fno-strict-aliasing", "-Wall", "-Wextra",
-                 "-Wno-unused-parameter", "-Wno-unused-variable", "-Wno-unused-but-set-variable"]
+COMPILE_FLAGS = compile_flags()
 
 
 def log(msg: str) -> None:
@@ -93,7 +93,7 @@ def ndk_wrapper(work: pathlib.Path) -> pathlib.Path:
     return out
 
 
-def fingerprint(prepared: pathlib.Path, compiler: pathlib.Path) -> str:
+def fingerprint(prepared: pathlib.Path, compiler: pathlib.Path, opt: str = "O2") -> str:
     """Byte-for-byte the algorithm of build_xbe_android.py / link_hulk_cached.py."""
     h = hashlib.sha256()
     h.update(subprocess.check_output([str(compiler), "--version"]))
@@ -103,16 +103,16 @@ def fingerprint(prepared: pathlib.Path, compiler: pathlib.Path) -> str:
             h.update(str(f.relative_to(prepared)).encode())
             h.update(hashlib.sha256(f.read_bytes()).digest())
     h.update((ROOT / "tools/build_xbe_android.py").read_bytes())
-    return h.hexdigest()
+    return variant_fingerprint(h, opt)
 
 
 def compile_cache(generated: pathlib.Path, sdk: pathlib.Path, cache: pathlib.Path, ndk_bin: pathlib.Path,
-                  jobs: int) -> tuple[pathlib.Path, int, int]:
+                  jobs: int, opt: str = "O2") -> tuple[pathlib.Path, int, int]:
     compiler = ndk_bin / "clang++"
     with tempfile.TemporaryDirectory(prefix="hulk-pc-prep-") as tmp:
         prepared = pathlib.Path(tmp) / "prepared"
         prepare(generated, sdk, prepared)
-        target = cache / fingerprint(prepared, compiler)
+        target = cache / fingerprint(prepared, compiler, opt)
         target.mkdir(parents=True, exist_ok=True)
         todo = [s for s in generated_sources(prepared) if not (target / (s.stem + ".o")).is_file()]
         total = len(generated_sources(prepared))
@@ -120,7 +120,7 @@ def compile_cache(generated: pathlib.Path, sdk: pathlib.Path, cache: pathlib.Pat
         def build(source: pathlib.Path) -> str:
             obj = target / (source.stem + ".o")
             pending = obj.with_suffix(".partial")
-            subprocess.run([str(compiler), *COMPILE_FLAGS, "-I", str(prepared), "-c", str(source), "-o", str(pending)],
+            subprocess.run([str(compiler), *compile_flags(opt), "-I", str(prepared), "-c", str(source), "-o", str(pending)],
                            check=True, capture_output=True)
             pending.replace(obj)
             return source.name
@@ -139,6 +139,12 @@ def stamp_ok(path: pathlib.Path, data: dict) -> bool:
 
 
 def build_module(a) -> int:
+    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    if a.expected_revision:
+        expected = subprocess.check_output(["git", "rev-parse", "--verify", a.expected_revision + "^{commit}"], cwd=ROOT, text=True).strip()
+        if expected != revision:
+            raise SystemExit(f"APK revision mismatch: expected {expected}, current {revision}")
+    log(f"guest optimization {a.guest_opt}, revision {revision}")
     work = pathlib.Path(a.work).expanduser()
     work.mkdir(parents=True, exist_ok=True)
     xbe_src = pathlib.Path(a.xbe)
@@ -174,8 +180,8 @@ def build_module(a) -> int:
              "--recompiler", recompiler, "--generated", base])
         (work / "generated.stamp").write_text(json.dumps(base_stamp))
         log("game recompiled to C++ (local, never committed)")
-    cache = work / "object-cache"
-    _, reused, built = compile_cache(base, sdk, cache, ndk_bin, a.jobs)
+    cache = work / ("object-cache" if a.guest_opt == "O2" else "object-cache-" + a.guest_opt.lower())
+    _, reused, built = compile_cache(base, sdk, cache, ndk_bin, a.jobs, a.guest_opt)
     log(f"base objects: {reused} reused, {built} compiled with {a.jobs} jobs")
     seeds = subprocess.run([sys.executable, ROOT / "tools/discover_hulk_xpp.py", xbe, base], check=True,
                            capture_output=True, text=True).stdout.split()
@@ -185,22 +191,24 @@ def build_module(a) -> int:
         generated = work / f"generated-xpp-{key}"
         args = [a for s in seeds for a in ("--seed", s)]
         run([sys.executable, ROOT / "tools/extend_hulk_generated.py", *args, "--recompiler", recompiler, "--base", base,
-             "--output", generated, "--sdk", sdk, "--upstream", hulk, "--xbe", xbe, "--cache", cache, "--ndk-bin", ndk_bin])
+             "--output", generated, "--sdk", sdk, "--upstream", hulk, "--xbe", xbe, "--cache", cache, "--ndk-bin", ndk_bin,
+             "--guest-opt", a.guest_opt])
         log(f"XPP seeds {' '.join(seeds)}")
     fvf = subprocess.run([sys.executable, ROOT / "tools/discover_hulk_fvf.py", xbe, generated], check=True,
                          capture_output=True, text=True).stdout.strip()
     if not re.fullmatch(r"[0-9A-Fa-f]{8}", fvf):
         raise SystemExit(f"FVF pointer unresolved: {fvf!r}")
-    module = work / "libhulk-code-current.so"
+    module = work / ("libhulk-code-current.so" if a.guest_opt == "O2" else "libhulk-code-" + a.guest_opt.lower() + ".so")
     env = dict(os.environ, HULK_FVF_SHADER=fvf)
     run([sys.executable, ROOT / "tools/link_hulk_cached.py", "--sdk", sdk, "--generated", generated, "--cache", cache,
-         "--ndk-bin", ndk_bin, "--output", module], env=env)
-    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
-    out = ROOT / "build" / "pc-module" / "HulkPocket-module.zip"
+         "--ndk-bin", ndk_bin, "--output", module, "--guest-opt", a.guest_opt], env=env)
+    if subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip() != revision:
+        raise SystemExit("Git revision changed during build; refusing to export a mislabeled module")
+    out = ROOT / "build" / ("pc-module" if a.guest_opt == "O2" else "pc-module-" + a.guest_opt.lower()) / "HulkPocket-module.zip"
     out.parent.mkdir(parents=True, exist_ok=True)
     run([sys.executable, ROOT / "tools/export_hulk_preview.py", "--module", module, "--xbe", xbe, "--fvf", fvf,
          "--revision", revision, "--readelf", ndk_bin / "llvm-readelf", "--output", out])
-    meta = {"revision": revision, "xbe_sha256": xbe_sha, "fvf": fvf, "sdk": SDK_REV, "hulk_config": HULK_REV,
+    meta = {"revision": revision, "guest_opt": a.guest_opt, "xbe_sha256": xbe_sha, "fvf": fvf, "sdk": SDK_REV, "hulk_config": HULK_REV,
             "module_sha256": hashlib.sha256(module.read_bytes()).hexdigest(), "seconds": round(time.monotonic() - t0, 1)}
     (out.parent / "module.json").write_text(json.dumps(meta, indent=1))
     log(f"module ready: {out.relative_to(ROOT)} in {meta['seconds']} s (revision {revision[:8]}, fvf {fvf})")
@@ -253,6 +261,8 @@ def main() -> int:
     p.add_argument("--work", default="~/hulk-pc")
     p.add_argument("--jobs", type=int, default=os.cpu_count() or 4)
     p.add_argument("--min-free-gb", type=float, default=10)
+    p.add_argument("--guest-opt", choices=VARIANTS, default="O2", help="generated guest optimization (O3 experimental; isolated cache/output)")
+    p.add_argument("--expected-revision", help="APK git revision; refuse a mismatched module build")
     p.add_argument("--self-test", action="store_true")
     p.add_argument("--references", action="store_true", help="clone pinned Thunderclap into WORK/thunderclap (docs reference)")
     a = p.parse_args()
