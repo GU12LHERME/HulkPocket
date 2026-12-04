@@ -207,10 +207,20 @@ struct VulkanCore{
     // latency), 7 of them forced by a full 64-draw batch. Slot resources
     // scale with this (uniform/constant buffers, descriptor sets; extra
     // vertex/index buffers grow lazily).
-    static constexpr unsigned BatchLimit=256;
+    static constexpr unsigned BatchLimit=256,MaxBatchLimit=512;
+    // Only the main shared-device core opts into the extension. Bound
+    // additional requested geometry capacity independently of the old slots.
+    static constexpr VkDeviceSize ExtendedGeometryBudget=8ull*1024*1024;
+    unsigned draw_batch_limit=BatchLimit;
+    VkDeviceSize extended_geometry_capacity=0;
+    uint64_t extended_budget_flushes=0,extended_draws=0;
+    unsigned peak_pending_draws=0;
+    static constexpr VkDeviceSize GeometryGrowth(VkDeviceSize capacity,VkDeviceSize needed){
+        return needed>capacity?needed-capacity:0;
+    }
     static constexpr VkDeviceSize ExtraSlotLimit=2*1024*1024;
     Buffer verts,indices,uniform,vertex_constants,readback,staging,depth_readback,stencil_readback;
-    std::array<Buffer,BatchLimit-1> extra_verts{},extra_indices{};
+    std::array<Buffer,MaxBatchLimit-1> extra_verts{},extra_indices{};
     uint32_t uniform_stride=4096,constant_stride=3072;
     unsigned pending_draws=0,pending_clears=0,pending_color_copies=0;
     uint64_t deferred_color_copies=0,combined_color_copy_submits=0;
@@ -294,19 +304,19 @@ struct VulkanCore{
     size_t texture_cache_bytes=0;uint64_t texture_cache_tick=0,texture_cache_hits=0,texture_cache_evictions=0;
     // One descriptor set per batch slot; `set` holds the current bindings and
     // is copied into the slot's set when a draw is recorded.
-    std::array<VkDescriptorSet,BatchLimit> slot_sets{};
+    std::array<VkDescriptorSet,MaxBatchLimit> slot_sets{};
     // Slots are reused only after synchronous FlushBatch; revision equality
     // means that this binding still denotes the same live descriptor. Every
     // base-set write advances its binding, including replacement after eviction.
     std::array<uint64_t,10> descriptor_revisions{};
-    std::array<std::array<uint64_t,10>,BatchLimit> slot_descriptor_revisions{};
+    std::array<std::array<uint64_t,10>,MaxBatchLimit> slot_descriptor_revisions{};
     uint64_t descriptor_copies=0,descriptor_copy_calls=0;
     // Dynamic uniform offsets are independent of the descriptor set. Reuse
     // exact image/sampler combinations within the current synchronous batch.
     // Resource destruction always drains pending draws before recycling handles.
-    using DescriptorKey=DescriptorBatchCache<BatchLimit>::Key;
+    using DescriptorKey=DescriptorBatchCache<MaxBatchLimit>::Key;
     DescriptorKey descriptor_key{};
-    DescriptorBatchCache<BatchLimit> batch_descriptor_sets;
+    DescriptorBatchCache<MaxBatchLimit> batch_descriptor_sets;
     uint64_t descriptor_set_reuses=0,descriptor_set_misses=0,descriptor_base_writes=0,us_descriptor=0;
     template<class Handle> static uint64_t DescriptorHandle(Handle handle){
         static_assert(sizeof(Handle)<=sizeof(uint64_t));
@@ -532,7 +542,9 @@ struct VulkanCore{
         b.subresourceRange={aspect,0,levels,0,layers};
         vkCmdPipelineBarrier(cmd,before,after,0,0,nullptr,0,nullptr,1,&b);
     }
-    void Init(uint32_t width=64,uint32_t height=64,std::shared_ptr<VulkanDeviceContext> shared={}){
+    void Init(uint32_t width=64,uint32_t height=64,std::shared_ptr<VulkanDeviceContext> shared={},unsigned draw_limit=BatchLimit){
+        if(draw_limit!=BatchLimit&&draw_limit!=MaxBatchLimit)throw std::invalid_argument("Invalid Vulkan draw batch limit");
+        draw_batch_limit=draw_limit;
         if(!width||!height||width>4096||height>4096)throw std::invalid_argument("Invalid Vulkan target extent");
         W=width;H=height;
         if(context)throw std::logic_error("Vulkan core already initialized");
@@ -566,8 +578,8 @@ struct VulkanCore{
         const auto alignment=std::max<VkDeviceSize>(1,limits.minUniformBufferOffsetAlignment);
         auto aligned=[&](VkDeviceSize n){return uint32_t((n+alignment-1)/alignment*alignment);};
         uniform_stride=aligned(4096);constant_stride=aligned(192*16);
-        CreateBuffer(uniform,VkDeviceSize(uniform_stride)*BatchLimit,VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
-        CreateBuffer(vertex_constants,VkDeviceSize(constant_stride)*BatchLimit,VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+        CreateBuffer(uniform,VkDeviceSize(uniform_stride)*draw_batch_limit,VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+        CreateBuffer(vertex_constants,VkDeviceSize(constant_stride)*draw_batch_limit,VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
         CreateBuffer(readback,VkDeviceSize(W)*H*4,VK_BUFFER_USAGE_TRANSFER_DST_BIT);
         CreateBuffer(staging,16,VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
         VkImageUsageFlags target_usage=VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT;
@@ -640,16 +652,16 @@ struct VulkanCore{
         Check(vkCreateDescriptorSetLayout(dev,&dl,nullptr,&set_layout),"descriptor layout");
         VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};pl.setLayoutCount=1;pl.pSetLayouts=&set_layout;
         Check(vkCreatePipelineLayout(dev,&pl,nullptr,&pipeline_layout),"pipeline layout");
-        constexpr uint32_t set_count=1+BatchLimit;
+        const uint32_t set_count=1+draw_batch_limit;
         VkDescriptorPoolSize sizes[]={{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,2*set_count},{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,4*set_count},{VK_DESCRIPTOR_TYPE_SAMPLER,4*set_count}};
         VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};dp.maxSets=set_count;dp.poolSizeCount=3;dp.pPoolSizes=sizes;
         Check(vkCreateDescriptorPool(dev,&dp,nullptr,&descriptors),"descriptor pool");
-        std::array<VkDescriptorSetLayout,set_count> layouts;layouts.fill(set_layout);
-        std::array<VkDescriptorSet,set_count> allocated{};
+        std::array<VkDescriptorSetLayout,1+MaxBatchLimit> layouts;layouts.fill(set_layout);
+        std::array<VkDescriptorSet,1+MaxBatchLimit> allocated{};
         VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};da.descriptorPool=descriptors;da.descriptorSetCount=set_count;da.pSetLayouts=layouts.data();
         Check(vkAllocateDescriptorSets(dev,&da,allocated.data()),"descriptor sets");
         set=allocated[0];
-        for(unsigned i=0;i<BatchLimit;++i)slot_sets[i]=allocated[1+i];
+        for(unsigned i=0;i<draw_batch_limit;++i)slot_sets[i]=allocated[1+i];
         VkDescriptorBufferInfo ub[2]={{vertex_constants.b,0,192*16},{uniform.b,0,4096}};
         std::array<VkDescriptorImageInfo,4> im{};
         for(unsigned i=0;i<4;++i)im[i]={VK_NULL_HANDLE,textures[i].view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
@@ -1510,6 +1522,14 @@ struct VulkanCore{
         const VkDeviceSize vb_bytes=guest?plan.bytes:6*sizeof(Vertex);
         const VkDeviceSize ib_bytes=guest?uint64_t(guest->index_count)*(guest->index16?2:4):3*sizeof(uint16_t);
         if(vb_bytes>ExtraSlotLimit||ib_bytes>ExtraSlotLimit)FlushBatch();
+        if(pending_draws>=BatchLimit){
+            const unsigned next=pending_draws-1;
+            const auto growth=GeometryGrowth(extra_verts[next].capacity,vb_bytes)+
+                              GeometryGrowth(extra_indices[next].capacity,ib_bytes);
+            if(growth>ExtendedGeometryBudget-extended_geometry_capacity){
+                ++extended_budget_flushes;FlushBatch();
+            }else extended_geometry_capacity+=growth;
+        }
         const unsigned slot=pending_draws;
         auto& draw_verts=slot?extra_verts[slot-1]:verts;
         auto& draw_indices=slot?extra_indices[slot-1]:indices;
@@ -1633,8 +1653,10 @@ struct VulkanCore{
         if(counted)vkCmdEndQuery(cmd,visibility_query,0);
         if(!merge_passes||counted)EndPass();
         ++pending_draws;frame_valid=true;++draw_submissions;
-        if(counted)++query_flushes;else if(pending_draws==BatchLimit)++batch_full;
-        if(counted||pending_draws==BatchLimit||vb_bytes>ExtraSlotLimit||ib_bytes>ExtraSlotLimit)FlushBatch();
+        if(slot>=BatchLimit)++extended_draws;
+        peak_pending_draws=std::max(peak_pending_draws,pending_draws);
+        if(counted)++query_flushes;else if(pending_draws==draw_batch_limit)++batch_full;
+        if(counted||pending_draws==draw_batch_limit||vb_bytes>ExtraSlotLimit||ib_bytes>ExtraSlotLimit)FlushBatch();
         if(counted){
             uint64_t pixels=0;
             Check(vkGetQueryPoolResults(dev,visibility_query,0,1,sizeof(pixels),&pixels,sizeof(pixels),

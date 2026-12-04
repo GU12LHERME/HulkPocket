@@ -316,7 +316,7 @@ class VulkanBridgeBackend final:public gpu::Backend {
 public:
     // Legacy independent-device mode remains available for reference tests.
     explicit VulkanBridgeBackend(bool shared_device=true):shared_device_(shared_device){}
-    bool Init(uint32_t w,uint32_t h)override{core_.merge_passes=shared_device_;core_.Init(w,h);return true;}
+    bool Init(uint32_t w,uint32_t h)override{core_.merge_passes=shared_device_;core_.Init(w,h,{},shared_device_?VulkanCore::MaxBatchLimit:VulkanCore::BatchLimit);return true;}
     void Clear(const gpu::State& s,uint32_t count,const uint8_t* rects,uint32_t flags,uint32_t color,float z,uint32_t stencil)override{
         if(count>4096||(count&&!rects))throw std::invalid_argument("Invalid Vulkan clear rectangles");
         if(gpu::TextureDesc aux{};AuxExtent(s.rt,aux)){ClearAux(aux,s,count,rects,flags,color);return;}
@@ -602,6 +602,11 @@ public:
         auto add=[&](const char* key,uint64_t value){result+=' ';result+=key;result+='=';result+=std::to_string(value);};
         add("vk_transient_deferred_uploads",transient_deferred);
         add("vk_shader_local_hits",shader_local_hits);
+        add("vk_main_draw_batch_limit",core_.draw_batch_limit);
+        add("vk_main_peak_pending_draws",core_.peak_pending_draws);
+        add("vk_main_extended_draws",core_.extended_draws);
+        add("vk_main_extended_geometry_capacity",core_.extended_geometry_capacity);
+        add("vk_main_extended_budget_flushes",core_.extended_budget_flushes);
         add("vk_cache_snapshot_bytes_avoided",snapshot_bytes);add("vk_packed_color_compares",packed_compares);
         add("vk_viewport_skips",viewport_skips);add("vk_scissor_skips",scissor_skips);add("vk_blend_constant_skips",blend_skips);
         add("vk_copy_full_overwrites",full_copy_overwrites_);add("vk_copy_readbacks_avoided",full_copy_readbacks_avoided_);

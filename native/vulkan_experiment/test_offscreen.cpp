@@ -175,7 +175,7 @@ int main(int argc,char** argv){
             f.FlushBatch();
             if(f.queue_submissions!=submits+1||!f.combined_color_copy_submits)throw std::runtime_error("Snapshot not batched with draw");
         }
-        { Fixture f;f.Init();
+        { Fixture f;f.Init(64,64,{},VulkanCore::MaxBatchLimit);
         f.Draw(argv[1],false,false,false);Expect("diffuse center",f.Pixel(32,32),{0,255,0,255});Expect("outside triangle",f.Pixel(0,0),{0,0,0,255});
         f.Draw(argv[1],false,false,true);Expect("alpha blend",f.Pixel(32,32),{128,0,127,191});
         f.Draw(argv[1],true,true,false);Expect("packed directional modulate",f.Pixel(32,32),{0,0,64,255});
@@ -992,9 +992,17 @@ int main(int argc,char** argv){
         Expect("batched distinct vertex colors",f.Pixel(32,32),{128,127,0,191});
         submits=f.queue_submissions;
         for(unsigned i=0;i<VulkanCore::BatchLimit;++i)f.Draw(argv[1],false,false,false);
+        if(f.pending_draws!=VulkanCore::BatchLimit||f.queue_submissions!=submits)
+            throw std::runtime_error("Extended batch flushed at old boundary");
+        for(unsigned i=VulkanCore::BatchLimit;i<VulkanCore::MaxBatchLimit;++i)f.Draw(argv[1],false,false,false);
+        if(f.peak_pending_draws!=VulkanCore::MaxBatchLimit||f.extended_draws!=VulkanCore::BatchLimit||
+           f.extended_geometry_capacity>VulkanCore::ExtendedGeometryBudget||f.extended_budget_flushes)
+            throw std::runtime_error("Extended batch telemetry mismatch");
         if(f.pending_draws||f.queue_submissions!=submits+1)
             throw std::runtime_error("Vulkan batch limit failed");
         Expect("bounded batch final color",f.Pixel(32,32),{0,255,0,255});
+        static_assert(VulkanCore::GeometryGrowth(64,32)==0);
+        static_assert(VulkanCore::GeometryGrowth(32,64)==32);
         // Every slot now contains the current base descriptors. Reusing
         // them after the fence with identical bindings needs no copies.
         const auto descriptor_copies=f.descriptor_copies,descriptor_calls=f.descriptor_copy_calls;
