@@ -25,6 +25,7 @@
 #include <chrono>
 #include <algorithm>
 #include <map>
+#include <set>
 #include <stdexcept>
 #include <vector>
 #ifdef __ANDROID__
@@ -278,6 +279,13 @@ struct VulkanCore{
     // of one guest address retain the original full byte/palette comparison.
     std::multimap<std::array<uint32_t,10>,CachedTexture*> texture_index;
     uint64_t texture_index_lookups=0,texture_index_candidates=0;
+    // Only keys with a new content version need inspection at frame end.
+    // Keep a small working set even for large alternating textures; the
+    // existing global budget still applies to all keys and bound images.
+    static constexpr size_t TextureVersionLimit=16,TextureVersionFloor=4;
+    static constexpr size_t TextureVersionExtraBytes=8ull*1024*1024;
+    std::set<std::array<uint32_t,10>> texture_version_dirty;
+    uint64_t texture_version_evictions=0,texture_version_evicted_bytes=0,texture_version_prune_flushes=0;
     std::array<CachedTexture*,4> stage_cached{};
     // RP6 run of dc41508 evicted 98 entries at 192 MB (decoded RGBA with mips);
     // the device has 12-16 GB of shared memory.
@@ -966,6 +974,50 @@ struct VulkanCore{
         last_pixels[stage].clear();
         stage_cached[stage]=&e;e.used=++texture_cache_tick;
     }
+    bool TextureBound(const CachedTexture* entry)const{
+        return std::find(stage_cached.begin(),stage_cached.end(),entry)!=stage_cached.end();
+    }
+    void EraseCachedTexture(std::vector<std::unique_ptr<CachedTexture>>::iterator victim){
+        auto [first,last]=texture_index.equal_range((*victim)->key);
+        auto entry=std::find_if(first,last,[&](const auto& v){return v.second==victim->get();});
+        if(entry==last)throw std::logic_error("Vulkan texture index lost cached entry");
+        texture_index.erase(entry);
+        texture_cache_bytes-=(*victim)->gpu_bytes;Destroy((*victim)->image);
+        texture_cache.erase(victim);++texture_cache_evictions;
+    }
+    // Frame-boundary pruning avoids forcing a GPU submit on each dynamic
+    // texture miss. Content checks and the global LRU remain unchanged.
+    void PruneTextureVersions(){
+        if(texture_version_dirty.empty())return;
+        bool retired=false;
+        for(const auto& key:texture_version_dirty){
+            const auto [first,last]=texture_index.equal_range(key);
+            size_t count=0,bytes=0,largest=0;
+            std::vector<CachedTexture*> candidates;
+            for(auto it=first;it!=last;++it){
+                auto* e=it->second;++count;bytes+=e->gpu_bytes;largest=std::max(largest,e->gpu_bytes);
+                if(!TextureBound(e))candidates.push_back(e);
+            }
+            auto over=[&]{return count>TextureVersionLimit||
+                (count>TextureVersionFloor&&bytes-largest>TextureVersionExtraBytes);};
+            if(!over())continue;
+            std::sort(candidates.begin(),candidates.end(),[](const auto* a,const auto* b){return a->used<b->used;});
+            // All entries of a raw layout key decode to the same byte size;
+            // keep largest conservatively as the original group maximum.
+            for(auto* e:candidates){
+                if(!over())break;
+                if(!retired){
+                    if(HasPendingCommands())++texture_version_prune_flushes;
+                    FlushBatch();retired=true;
+                }
+                auto victim=std::find_if(texture_cache.begin(),texture_cache.end(),[&](const auto& p){return p.get()==e;});
+                if(victim==texture_cache.end())throw std::logic_error("Vulkan texture version lost cached entry");
+                bytes-=e->gpu_bytes;--count;++texture_version_evictions;texture_version_evicted_bytes+=e->gpu_bytes;
+                EraseCachedTexture(victim);
+            }
+        }
+        texture_version_dirty.clear();
+    }
     void EvictTexturesFor(size_t incoming){
         auto over=[&]{return texture_cache.size()>=TextureCacheLimit||texture_cache_bytes+incoming>TextureCacheBytes;};
         if(!over())return;
@@ -973,16 +1025,11 @@ struct VulkanCore{
         while(over()){
             auto victim=texture_cache.end();
             for(auto it=texture_cache.begin();it!=texture_cache.end();++it){
-                if(std::find(stage_cached.begin(),stage_cached.end(),it->get())!=stage_cached.end())continue;
+                if(TextureBound(it->get()))continue;
                 if(victim==texture_cache.end()||(*it)->used<(*victim)->used)victim=it;
             }
             if(victim==texture_cache.end())break; // everything left is bound
-            auto [first,last]=texture_index.equal_range((*victim)->key);
-            auto entry=std::find_if(first,last,[&](const auto& v){return v.second==victim->get();});
-            if(entry==last)throw std::logic_error("Vulkan texture index lost cached entry");
-            texture_index.erase(entry);
-            texture_cache_bytes-=(*victim)->gpu_bytes;Destroy((*victim)->image);
-            texture_cache.erase(victim);++texture_cache_evictions;
+            EraseCachedTexture(victim);
         }
     }
     uint64_t transient_texture_decodes=0;
@@ -1106,6 +1153,7 @@ struct VulkanCore{
             }catch(...){Destroy(entry->image);throw;}
             texture_cache_bytes+=entry->gpu_bytes;
             texture_cache.push_back(std::move(entry));
+            if(texture_index.find(raw_key)!=texture_index.end())texture_version_dirty.insert(raw_key);
             texture_index.emplace(raw_key,texture_cache.back().get());
             BindCachedTexture(stage,*texture_cache.back());
             ++texture_uploads;remember();return;

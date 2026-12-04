@@ -570,6 +570,31 @@ int main(int argc,char** argv){
                 throw std::runtime_error("Texture cache counts");
             if(f.texture_index.size()!=f.texture_cache.size()||!f.texture_index_candidates||!f.texture_index_lookups)
                 throw std::runtime_error("Texture index and content cache disagree");
+            // Keep A/B hits, then exercise a high-churn key while one older
+            // version remains bound to another stage.
+            f.PruneTextureVersions();
+            bind(mips_b);f.UploadGuestTexture(tex,1);
+            auto* protected_version=f.stage_cached[1];
+            const auto key=protected_version->key;
+            const auto evictions=f.texture_version_evictions;
+            for(unsigned i=0;i<Fixture::TextureVersionLimit+4;++i){
+                auto changed=mips_a;
+                std::fill(changed.begin(),changed.end(),0xff000000u|(i+1)*0x00010101u);
+                bind(changed);
+            }
+            auto* newest=f.stage_cached[0];
+            f.Draw(argv[1],false,false,false,false,&guest_state,false,&assembled,true);
+            f.PruneTextureVersions();
+            if(f.texture_index.count(key)>Fixture::TextureVersionLimit||f.texture_version_evictions<=evictions||
+               f.stage_cached[0]!=newest||f.stage_cached[1]!=protected_version||f.texture_index.size()!=f.texture_cache.size())
+                throw std::runtime_error("Texture version prune or bound entry lifetime");
+            const auto color=unsigned(Fixture::TextureVersionLimit+4);
+            Expect("version pruning preserves newest draw",f.Pixel(32,32),{int(color),int(color),int(color),255});
+            const auto before_rebind=f.texture_decodes;
+            bind(mips_b);
+            if(f.texture_decodes!=before_rebind)throw std::runtime_error("Bound older version was not retained");
+            f.Draw(argv[1],false,false,false,false,&guest_state,false,&assembled,true);
+            Expect("version pruning preserves older bound content",f.Pixel(32,32),{0,0,255,255});
             // Force LRU eviction with a full-budget request, retaining bound
             // entries only; the index must not keep dangling pointers.
             f.EvictTexturesFor(Fixture::TextureCacheBytes);

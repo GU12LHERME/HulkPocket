@@ -493,8 +493,9 @@ public:
         std::array<uint64_t,size_t(VulkanCore::SubmitKind::Count)> kinds{};
         std::array<uint64_t,size_t(VulkanCore::ReadReason::Count)> read_reasons{},hit_reasons{};
         std::set<const VulkanDeviceContext*> devices;
-        uint64_t version_groups=0,max_versions=0,extra_version_bytes=0;
+        uint64_t version_groups=0,max_versions=0,extra_version_bytes=0,version_evictions=0,version_evicted_bytes=0,version_flushes=0;
         auto collect=[&](const VulkanCore& c){
+            version_evictions+=c.texture_version_evictions;version_evicted_bytes+=c.texture_version_evicted_bytes;version_flushes+=c.texture_version_prune_flushes;
             for(auto i=c.texture_index.begin();i!=c.texture_index.end();){
                 const auto last=c.texture_index.upper_bound(i->first);uint64_t count=0,bytes=0,largest=0;
                 for(;i!=last;++i){++count;bytes+=i->second->gpu_bytes;largest=std::max(largest,uint64_t(i->second->gpu_bytes));}
@@ -571,6 +572,7 @@ public:
         for(const auto* device:devices){auto s=device->images.Telemetry();live+=s.live;free+=s.free;largest=std::max(largest,uint64_t(s.largest));freed+=s.freed;released+=s.released;ranges+=s.ranges;allocs+=s.allocations;frees+=s.frees;reuses+=s.reuses;new_blocks+=s.new_blocks;released_blocks+=s.released_blocks;}
         auto add=[&](const char* key,uint64_t value){result+=' ';result+=key;result+='=';result+=std::to_string(value);};
         add("vk_texture_version_groups",version_groups);add("vk_texture_max_versions",max_versions);add("vk_texture_extra_version_bytes",extra_version_bytes);
+        add("vk_texture_version_evictions",version_evictions);add("vk_texture_version_evicted_bytes",version_evicted_bytes);add("vk_texture_version_prune_flushes",version_flushes);
         add("vk_image_live_bytes",live);add("vk_image_free_bytes",free);add("vk_image_largest_free_bytes",largest);add("vk_image_freed_bytes",freed);add("vk_image_released_bytes",released);add("vk_image_free_ranges",ranges);add("vk_image_allocations",allocs);add("vk_image_frees",frees);add("vk_image_pool_reuses",reuses);add("vk_image_blocks_created",new_blocks);add("vk_image_blocks_released",released_blocks);
         constexpr const char* names[]={"other","aux_guest","aux_entry","target_switch","copyrects","present","sync"};
         static_assert(std::size(names)==size_t(VulkanCore::ReadReason::Count));
@@ -603,7 +605,12 @@ public:
     void RestoreRotatedColor(const gpu::Surface& s){
         Target(s);EnsureColor();
     }
-    void Present(const gpu::Surface& front)override{VerifyAllDepthMirrors();ReadbackColor(front);++presented_frames_;}
+    void Present(const gpu::Surface& front)override{
+        VerifyAllDepthMirrors();ReadbackColor(front);
+        core_.PruneTextureVersions();
+        for(auto& [extent,a]:aux_)if(a.core)a.core->PruneTextureVersions();
+        ++presented_frames_;
+    }
     void Sync(uint32_t data,uint32_t size)override{
         if(!size)return;
         if(active_aux_&&Overlap(data,size,active_aux_->address,uint64_t(active_aux_->pitch)*active_aux_->core->H))SettleAux();
