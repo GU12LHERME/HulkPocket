@@ -194,7 +194,8 @@ def summarize(report: str, extra: dict | None = None) -> dict:
                     "vk_image_released_bytes", "vk_image_free_ranges", "vk_image_allocations", "vk_image_frees",
                     "vk_image_pool_reuses", "vk_image_blocks_created", "vk_image_blocks_released", "vk_texture_version_groups",
                     "vk_texture_max_versions", "vk_texture_extra_version_bytes", "vk_texture_version_evictions",
-                    "vk_texture_version_evicted_bytes", "vk_texture_version_prune_flushes"):
+                    "vk_texture_version_evicted_bytes", "vk_texture_version_prune_flushes", "vk_copy_full_overwrites",
+                    "vk_copy_readbacks_avoided", "vk_copy_readback_bytes_avoided", "vk_copy_bulk_regions"):
             if key in fields:
                 try:
                     s[key] = float(fields[key])

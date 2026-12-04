@@ -50,6 +50,7 @@ class VulkanBridgeBackend final:public gpu::Backend {
     std::map<std::pair<uint32_t,uint32_t>,AuxTarget> aux_;
     AuxTarget* active_aux_=nullptr;
     uint64_t aux_entries_=0;
+    uint64_t full_copy_overwrites_=0,full_copy_readbacks_avoided_=0,full_copy_readback_bytes_avoided_=0,bulk_color_copies_=0;
     struct CopiedColor {uint32_t address=0,pitch=0,width=0,height=0;uint64_t serial=0;};
     std::array<CopiedColor,16> copied_colors_{};unsigned copied_next_=0;
     bool DynamicColor(const gpu::TextureDesc& d)const{
@@ -298,16 +299,19 @@ class VulkanBridgeBackend final:public gpu::Backend {
         catch(...){core_.frame_valid=false;throw;}
         rotated_=false;
     }
-    void Writeback(VulkanCore::ReadReason reason=VulkanCore::ReadReason::Other){
-        if(!target_.header)throw std::logic_error("No initialized Vulkan target");
-        EnsureColor();
-        core_.StoreGuestColor(target_,reason);
+    void RememberSavedColor(){
         if(!Saved(address_,pitch_)){
             // Invalidate overlapping older layouts; never restore a
             // differently pitched or partially aliased saved backing.
             for(auto& e:saved_)if(e.pitch&&Overlap(e.address,uint64_t(e.pitch)*core_.H,address_,uint64_t(pitch_)*core_.H))e={};
             saved_[saved_next_++%saved_.size()]={address_,pitch_};
         }
+    }
+    void Writeback(VulkanCore::ReadReason reason=VulkanCore::ReadReason::Other){
+        if(!target_.header)throw std::logic_error("No initialized Vulkan target");
+        EnsureColor();
+        core_.StoreGuestColor(target_,reason);
+        RememberSavedColor();
     }
 public:
     // Legacy independent-device mode remains available for reference tests.
@@ -454,21 +458,44 @@ public:
         if(DepthOverlap(a.data,uint64_t(a.pitch)*a.height)||DepthOverlap(b.data,uint64_t(b.pitch)*b.height))
             throw std::logic_error("Vulkan copy aliases depth");
         bool from_target=active(a),to_target=active(b);
-        if(from_target||to_target)Writeback(VulkanCore::ReadReason::CopyRects);
+        const bool spans_overlap=overlap(a.data,uint64_t(a.pitch)*a.height,b.data,uint64_t(b.pitch)*b.height);
+        // A single complete overwrite from independent checked guest RAM
+        // cannot observe any previous destination color. The destination
+        // padding is untouched, just as with StoreGuestColor. Preserve all
+        // partial/overlapping paths, depth/stencil and guest publication.
+        const bool full_overwrite=shared_device_&&to_target&&!from_target&&!spans_overlap&&regions.size()==1&&
+            !regions.front().dx&&!regions.front().dy&&regions.front().w==b.width&&regions.front().h==b.height;
+        if(full_overwrite){
+            core_.FlushBatch();
+            ++full_copy_overwrites_;
+            if(!core_.readback_valid){
+                ++full_copy_readbacks_avoided_;
+                full_copy_readback_bytes_avoided_+=uint64_t(core_.W)*core_.H*4;
+            }
+        }else if(from_target||to_target)Writeback(VulkanCore::ReadReason::CopyRects);
         const auto* source=gpu::CheckedGuestRange(a.data,uint64_t(a.pitch)*a.height);
         auto* dest=gpu::CheckedGuestRange(b.data,uint64_t(b.pitch)*b.height);
         // Snapshot before any write only when the complete backing spans
         // overlap. Otherwise the checked source remains unchanged for every
         // rectangle. Keep destination pitch padding untouched in both cases.
         std::vector<uint8_t> snapshot;
-        if(overlap(a.data,uint64_t(a.pitch)*a.height,b.data,uint64_t(b.pitch)*b.height)){
+        if(spans_overlap){
             snapshot.assign(source,source+size_t(a.pitch)*a.height);
             source=snapshot.data();
         }
-        for(auto r:regions)for(unsigned y=0;y<r.h;++y)
-            std::memcpy(dest+size_t(r.dy+y)*b.pitch+size_t(r.dx)*4,
-                        source+size_t(r.y+y)*a.pitch+size_t(r.x)*4,size_t(r.w)*4);
-        if(to_target)core_.ReplaceColor(dest,b.pitch);
+        for(auto r:regions){
+            const size_t row_bytes=size_t(r.w)*4;
+            if(!r.x&&!r.dx&&a.pitch==row_bytes&&b.pitch==row_bytes){
+                std::memcpy(dest+size_t(r.dy)*b.pitch,source+size_t(r.y)*a.pitch,row_bytes*r.h);
+                ++bulk_color_copies_;
+            }else for(unsigned y=0;y<r.h;++y)
+                std::memcpy(dest+size_t(r.dy+y)*b.pitch+size_t(r.dx)*4,
+                            source+size_t(r.y+y)*a.pitch+size_t(r.x)*4,row_bytes);
+        }
+        if(to_target){
+            core_.ReplaceColor(dest,b.pitch);
+            if(full_overwrite)RememberSavedColor();
+        }
         if(shared_device_&&from_target&&!to_target&&regions.size()==1&&a.width==b.width&&a.height==b.height){
             const auto& r=regions.front();
             if(!r.x&&!r.y&&!r.dx&&!r.dy&&r.w==a.width&&r.h==a.height)
@@ -571,6 +598,8 @@ public:
         uint64_t live=0,free=0,largest=0,freed=0,released=0,ranges=0,allocs=0,frees=0,reuses=0,new_blocks=0,released_blocks=0;
         for(const auto* device:devices){auto s=device->images.Telemetry();live+=s.live;free+=s.free;largest=std::max(largest,uint64_t(s.largest));freed+=s.freed;released+=s.released;ranges+=s.ranges;allocs+=s.allocations;frees+=s.frees;reuses+=s.reuses;new_blocks+=s.new_blocks;released_blocks+=s.released_blocks;}
         auto add=[&](const char* key,uint64_t value){result+=' ';result+=key;result+='=';result+=std::to_string(value);};
+        add("vk_copy_full_overwrites",full_copy_overwrites_);add("vk_copy_readbacks_avoided",full_copy_readbacks_avoided_);
+        add("vk_copy_readback_bytes_avoided",full_copy_readback_bytes_avoided_);add("vk_copy_bulk_regions",bulk_color_copies_);
         add("vk_texture_version_groups",version_groups);add("vk_texture_max_versions",max_versions);add("vk_texture_extra_version_bytes",extra_version_bytes);
         add("vk_texture_version_evictions",version_evictions);add("vk_texture_version_evicted_bytes",version_evicted_bytes);add("vk_texture_version_prune_flushes",version_flushes);
         add("vk_image_live_bytes",live);add("vk_image_free_bytes",free);add("vk_image_largest_free_bytes",largest);add("vk_image_freed_bytes",freed);add("vk_image_released_bytes",released);add("vk_image_free_ranges",ranges);add("vk_image_allocations",allocs);add("vk_image_frees",frees);add("vk_image_pool_reuses",reuses);add("vk_image_blocks_created",new_blocks);add("vk_image_blocks_released",released_blocks);

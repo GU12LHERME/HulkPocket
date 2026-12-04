@@ -1488,6 +1488,19 @@ int main(int argc,char** argv){
                 bridge.ReplayCapturedShaderDiagnostic(5,0,3);
                 Expect("copy preserves stencil",backend.ReadPixel(32,32),{128,128,64,255});
                 Expect("copy stencil outside",backend.ReadPixel(4,4),{0,0,255,255});
+                // A complete independent copy must not read back the old
+                // dirty framebuffer. Preserve guest visibility and stencil.
+                call("D3DDevice_Clear",{0,0,0xf0,0xff445566,std::bit_cast<uint32_t>(1.f),0});
+                call("D3DDevice_CopyRects",{copy_surface,0,0,surface,0});
+                if(backend.PerfCounters().find("vk_copy_readbacks_avoided=1 ")==std::string::npos||
+                   backend.PerfCounters().find("vk_copy_readback_bytes_avoided=16384 ")==std::string::npos)
+                    throw std::runtime_error("Full overwrite performed obsolete color readback");
+                if(bridge_mem.Read32(0x80110000+(32*64+32)*4)!=0xff808040||
+                   bridge_mem.Read32(0x80110000)!=0xff0000ff)
+                    throw std::runtime_error("Full overwrite guest visibility");
+                Expect("full overwrite exact pixels",backend.ReadPixel(32,32),{128,128,64,255});
+                bridge.ReplayCapturedShaderDiagnostic(5,0,3);
+                Expect("full overwrite preserves stencil",backend.ReadPixel(4,4),{0,0,255,255});
                 // Overlap must read the original source even when writing
                 // across its own rows, not cascade newly written pixels.
                 bridge_mem.Write32(0x80116000,0xff010203);bridge_mem.Write32(0x80116004,0xff040506);
