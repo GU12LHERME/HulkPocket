@@ -4,7 +4,7 @@
 #include <stdexcept>
 namespace hulkpocket::vkexp {
 inline constexpr const char* PresentVertexHlsl=R"(
-struct Output { float4 pos : SV_Position; [[vk::location(0)]] float2 uv : TEXCOORD0; };
+struct Output { float4 pos : SV_Position; [[vk::location(0)]] float2 uv:TEXCOORD0; };
 Output main(uint id : SV_VertexID) {
     Output o;
     o.uv=float2((id << 1) & 2,id & 2);

@@ -928,8 +928,11 @@ public:
             Capture(pcm);
             if(output_)output_->Push(pcm.data(),frames);
 #ifdef HULK_HAS_AAUDIO_OUTPUT
-            if(android_audio_&&!android_audio_->Attempted()&&android_audio_->queue.Queued()>=1440){
-                if(!android_audio_->Start())output_=nullptr;
+            if(android_audio_&&output_==&android_audio_->queue){
+                if(android_audio_->Failed())output_=nullptr;
+                else if(!android_audio_->Attempted()&&android_audio_->queue.Queued()>=1440){
+                    if(!android_audio_->StartAsync())output_=nullptr;
+                }
             }
 #endif
         }

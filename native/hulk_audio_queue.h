@@ -45,6 +45,13 @@ public:
         auto r=read_.load(std::memory_order_acquire);
         return std::size_t(w-r);
     }
+    // Observer-side approximate snapshot: read first so concurrent
+    // consumption cannot underflow an older producer cursor.
+    std::size_t SnapshotQueued()const{
+        const auto r=read_.load(std::memory_order_acquire);
+        const auto w=write_.load(std::memory_order_acquire);
+        return std::min(N,std::size_t(w-r));
+    }
     uint32_t Overrun()const{return overrun_.load(std::memory_order_relaxed);}
     uint32_t Underrun()const{return underrun_.load(std::memory_order_relaxed);}
 };
