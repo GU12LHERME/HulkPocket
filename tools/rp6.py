@@ -191,7 +191,7 @@ def summarize(report: str, extra: dict | None = None) -> dict:
                     "vk_total_descriptor_copy_calls", "vk_devices", "vk_gpu_color_copies", "vk_gpu_color_reuses",
                     "vk_gpu_color_bytes", "vk_gpu_color_guest_mismatches", "vk_total_render_passes", "vk_total_pass_reuses",
                     "vk_total_pipeline_binds", "vk_viewport_skips", "vk_scissor_skips", "vk_blend_constant_skips", "t_total_fence_wait_ms", "vk_cpu_to_gpu_bytes", "vk_gpu_to_cpu_bytes",
-                    "vk_transient_decodes", "vk_transient_deferred_uploads", "vk_cache_snapshot_bytes_avoided", "vk_packed_color_compares", "vk_gpu_timed_submits", "vk_gpu_timestamp_errors", "t_gpu_execution_ms",
+                    "vk_transient_decodes", "vk_transient_deferred_uploads", "vk_cache_snapshot_bytes_avoided", "vk_packed_color_compares", "vk_shader_local_hits", "vk_gpu_timed_submits", "vk_gpu_timestamp_errors", "t_gpu_execution_ms",
                     "vk_submit_batch", "vk_submit_color_read", "vk_submit_depth_read", "vk_submit_texture",
                     "vk_submit_color_copy", "vk_submit_depth_copy", "vk_submit_restore", "vk_submit_init",
                     "vk_aux_color_reuses", "vk_aux_color_misses", "vk_aux_color_cpu_changes", "vk_restore_noops",

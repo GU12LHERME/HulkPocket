@@ -361,9 +361,10 @@ int main(int argc,char** argv){
         f.Draw(argv[1],false,false,false,false,&guest_state,false,&assembled,true);
         Expect("runtime compiled compact declaration",f.Pixel(32,32),{255,0,255,128});
         if(f.shaders.Compiled()!=before+2)throw std::runtime_error("Runtime shader compilation missing");
-        auto hits=f.shaders.Hits();
+        auto hits=f.shaders.Hits(),local_hits=f.shaders.LocalHits();
         f.Draw(argv[1],false,false,false,false,&guest_state,false,&assembled,true);
-        if(f.shaders.Compiled()!=before+2||f.shaders.Hits()!=hits+2)throw std::runtime_error("Runtime shader cache miss");
+        if(f.shaders.Compiled()!=before+2||f.shaders.Hits()!=hits+2||f.shaders.LocalHits()!=local_hits+2)
+            throw std::runtime_error("Runtime shader cache miss");
         guest_state.simple[kMAlphaTestEnable/4]=1;guest_state.simple[kMAlphaFunc/4]=0x204;
         guest_state.simple[kMAlphaRef/4]=200;
         f.Draw(argv[1],false,false,false,false,&guest_state,false,&assembled,true);
@@ -738,6 +739,14 @@ int main(int argc,char** argv){
         f.Draw(argv[1],false,false,false,false,&guest_state,false,&assembled,true);
         Expect("updated vertex constant",f.Pixel(32,32),{0,64,255,255});
         if(f.shaders.Compiled()!=shader_count)throw std::runtime_error("Vertex constant update recompiled shader");
+        const auto valid_word=guest_state.vs->program[1];
+        guest_state.vs->program[1]=(valid_word&~(15u<<21))|(15u<<21);
+        bool invalid_opcode=false;
+        try{(void)f.shaders.Vertex(guest_state,assembled);}catch(const std::invalid_argument&){invalid_opcode=true;}
+        guest_state.vs->program[1]=valid_word;
+        if(!invalid_opcode||f.shaders.Compiled()!=shader_count)
+            throw std::runtime_error("Mutated vertex program bypassed validation");
+        (void)f.shaders.Vertex(guest_state,assembled);
         if(f.pipeline_creates!=pipeline_count||f.pipeline_hits!=cache_hits+1)
             throw std::runtime_error("Constant-only draw failed to reuse pipeline");
         guest_state.viewport={0,0,64,64,0,1};

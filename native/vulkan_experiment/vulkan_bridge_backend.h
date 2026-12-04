@@ -520,9 +520,9 @@ public:
         std::array<uint64_t,size_t(VulkanCore::SubmitKind::Count)> kinds{};
         std::array<uint64_t,size_t(VulkanCore::ReadReason::Count)> read_reasons{},hit_reasons{};
         std::set<const VulkanDeviceContext*> devices;
-        uint64_t version_groups=0,max_versions=0,extra_version_bytes=0,version_evictions=0,version_evicted_bytes=0,version_flushes=0,snapshot_bytes=0,packed_compares=0;
+        uint64_t version_groups=0,max_versions=0,extra_version_bytes=0,version_evictions=0,version_evicted_bytes=0,version_flushes=0,snapshot_bytes=0,packed_compares=0,shader_local_hits=0;
         auto collect=[&](const VulkanCore& c){
-            snapshot_bytes+=c.cache_snapshot_bytes_avoided;packed_compares+=c.packed_color_compares;
+            snapshot_bytes+=c.cache_snapshot_bytes_avoided;packed_compares+=c.packed_color_compares;shader_local_hits+=c.shaders.LocalHits();
             version_evictions+=c.texture_version_evictions;version_evicted_bytes+=c.texture_version_evicted_bytes;version_flushes+=c.texture_version_prune_flushes;
             for(auto i=c.texture_index.begin();i!=c.texture_index.end();){
                 const auto last=c.texture_index.upper_bound(i->first);uint64_t count=0,bytes=0,largest=0;
@@ -601,6 +601,7 @@ public:
         for(const auto* device:devices){auto s=device->images.Telemetry();live+=s.live;free+=s.free;largest=std::max(largest,uint64_t(s.largest));freed+=s.freed;released+=s.released;ranges+=s.ranges;allocs+=s.allocations;frees+=s.frees;reuses+=s.reuses;new_blocks+=s.new_blocks;released_blocks+=s.released_blocks;}
         auto add=[&](const char* key,uint64_t value){result+=' ';result+=key;result+='=';result+=std::to_string(value);};
         add("vk_transient_deferred_uploads",transient_deferred);
+        add("vk_shader_local_hits",shader_local_hits);
         add("vk_cache_snapshot_bytes_avoided",snapshot_bytes);add("vk_packed_color_compares",packed_compares);
         add("vk_viewport_skips",viewport_skips);add("vk_scissor_skips",scissor_skips);add("vk_blend_constant_skips",blend_skips);
         add("vk_copy_full_overwrites",full_copy_overwrites_);add("vk_copy_readbacks_avoided",full_copy_readbacks_avoided_);
