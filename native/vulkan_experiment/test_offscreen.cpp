@@ -945,13 +945,17 @@ int main(int argc,char** argv){
         // for multiple ordered draws. Explicit flush does not read color.
         auto submits=f.queue_submissions,batches=f.draw_batches;
         const auto passes=f.render_pass_begins,reuses=f.render_pass_reuses;
+        const auto vp_skips=f.viewport_skips,sc_skips=f.scissor_skips,bc_skips=f.blend_constant_skips;
         f.Draw(argv[1],false,false,false);
         f.Draw(argv[1],false,false,true,false,nullptr,false,nullptr,false,true);
         if(f.queue_submissions!=submits||f.pending_draws!=2)
             throw std::runtime_error("Vulkan draw batch submitted too early");
         if(f.render_pass_begins!=passes+1||f.render_pass_reuses!=reuses+1||!f.pass_open)
             throw std::runtime_error("Compatible draws did not share one pass");
+        if(f.viewport_skips!=vp_skips+1||f.scissor_skips!=sc_skips+1||f.blend_constant_skips!=bc_skips+1)
+            throw std::runtime_error("Redundant dynamic state was not suppressed");
         f.FlushBatch();
+        if(f.dynamic_state_valid)throw std::runtime_error("Dynamic state survived command retirement");
         if(f.queue_submissions!=submits+1||f.draw_batches!=batches+1||f.pending_draws)
             throw std::runtime_error("Vulkan batch did not submit exactly once");
         Expect("batched distinct vertex colors",f.Pixel(32,32),{128,127,0,191});

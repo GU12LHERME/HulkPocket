@@ -347,6 +347,13 @@ struct VulkanCore{
     VkRenderPass pass{},load_pass{};bool frame_valid=false;VkFramebuffer fb{};VkSampler sampler{};
     bool merge_passes=true,pass_open=false;
     VkPipeline bound_pipeline{};
+    // All graphics pipelines in this core declare these three states dynamic.
+    // Cache only inside the same render pass; never across command resets.
+    bool dynamic_state_valid=false;
+    VkViewport last_draw_viewport{};
+    VkRect2D last_draw_scissor{};
+    uint32_t last_draw_blend=0;
+    uint64_t viewport_skips=0,scissor_skips=0,blend_constant_skips=0;
     uint64_t render_pass_begins=0,render_pass_reuses=0,pipeline_binds=0,us_fence_wait=0;
     enum class SubmitKind:size_t{Batch,ColorRead,DepthRead,TextureUpload,ColorCopy,DepthCopy,Restore,Init,Count};
     std::array<uint64_t,size_t(SubmitKind::Count)> submit_kinds{};
@@ -358,7 +365,7 @@ struct VulkanCore{
     void EndPass(){
         if(!pass_open)return;
         vkCmdEndRenderPass(cmd);gpu::RenderPassBarrier(cmd);
-        pass_open=false;bound_pipeline=VK_NULL_HANDLE;
+        pass_open=false;bound_pipeline=VK_NULL_HANDLE;dynamic_state_valid=false;
     }
     void BeginPass(const VkRenderPassBeginInfo& ri,bool preserve){
         if(pass_open&&preserve&&merge_passes){++render_pass_reuses;return;}
@@ -490,6 +497,7 @@ struct VulkanCore{
         FlushBatch();
         if(!fence->Begin(0))throw std::runtime_error("Vulkan frame wait/reset failed");
         Check(vkResetCommandBuffer(cmd,0),"reset command buffer");
+        dynamic_state_valid=false;
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};bi.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         Check(vkBeginCommandBuffer(cmd,&bi),"begin commands");
         if(timestamp_queries){
@@ -1514,9 +1522,11 @@ struct VulkanCore{
         uint32_t offsets[2]={slot*constant_stride,slot*uniform_stride};
         auto* vc=static_cast<uint8_t*>(vertex_constants.data)+offsets[0];
         auto* uc=static_cast<uint8_t*>(uniform.data)+offsets[1];
-        std::memset(vc,0,192*16);
         if(dynamic)std::memcpy(vc,state->vsc.data(),192*16);
-        std::memset(uc,0,4096);std::memcpy(uc,&dc,sizeof(dc));
+        else std::memset(vc,0,192*16);
+        static_assert(sizeof(dc)<=4096);
+        std::memcpy(uc,&dc,sizeof(dc));
+        std::memset(uc+sizeof(dc),0,4096-sizeof(dc));
         if(!HasPendingCommands())Begin();
         if(counted)vkCmdResetQueryPool(cmd,visibility_query,0,1);
         VkClearValue clear[2]{};clear[0].color.float32[2]=blend?1:0;clear[0].color.float32[3]=1;clear[1].depthStencil={1.0f,0};
@@ -1526,11 +1536,22 @@ struct VulkanCore{
         if(bound_pipeline!=pipeline){vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,pipeline);bound_pipeline=pipeline;++pipeline_binds;}
         VkViewport draw_vp{0,float(H),float(W),-float(H),0,1};VkRect2D draw_sc{{0,0},{W,H}};
         if(guest_viewport){draw_vp=region.viewport;draw_sc=region.scissor;}
-        vkCmdSetViewport(cmd,0,1,&draw_vp);vkCmdSetScissor(cmd,0,1,&draw_sc);
+        const auto& vp=last_draw_viewport;const auto& sc=last_draw_scissor;
+        if(!merge_passes||!dynamic_state_valid||vp.x!=draw_vp.x||vp.y!=draw_vp.y||vp.width!=draw_vp.width||
+           vp.height!=draw_vp.height||vp.minDepth!=draw_vp.minDepth||vp.maxDepth!=draw_vp.maxDepth){
+            vkCmdSetViewport(cmd,0,1,&draw_vp);last_draw_viewport=draw_vp;
+        }else ++viewport_skips;
+        if(!merge_passes||!dynamic_state_valid||sc.offset.x!=draw_sc.offset.x||sc.offset.y!=draw_sc.offset.y||
+           sc.extent.width!=draw_sc.extent.width||sc.extent.height!=draw_sc.extent.height){
+            vkCmdSetScissor(cmd,0,1,&draw_sc);last_draw_scissor=draw_sc;
+        }else ++scissor_skips;
         const uint32_t argb=state?state->simple[gpu::kMBlendColor/4]:0;
-        const float blend_constants[]={float((argb>>16)&255)/255.f,float((argb>>8)&255)/255.f,
-                                       float(argb&255)/255.f,float(argb>>24)/255.f};
-        vkCmdSetBlendConstants(cmd,blend_constants);
+        if(!merge_passes||!dynamic_state_valid||last_draw_blend!=argb){
+            const float blend_constants[]={float((argb>>16)&255)/255.f,float((argb>>8)&255)/255.f,
+                                           float(argb&255)/255.f,float(argb>>24)/255.f};
+            vkCmdSetBlendConstants(cmd,blend_constants);last_draw_blend=argb;
+        }else ++blend_constant_skips;
+        dynamic_state_valid=true;
         // A recorded set is immutable until the fence. Equal combinations
         // can share it, while each draw retains its own dynamic offsets.
         unsigned descriptor_slot=slot;

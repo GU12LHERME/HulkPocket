@@ -59,6 +59,12 @@ class XbeD3d8Bridge {
     std::set<uint32_t> pixel_def_reports_,texture_mode_reports_; // reported once each, bounded
     std::set<uint64_t> unused_texture_reports_;
     std::set<uint32_t> current_input_reports_;
+    // Keep only the last analyzed program, with an exact owned word snapshot.
+    // Stream bindings and latched values remain live per draw.
+    std::vector<uint32_t> analyzed_program_;
+    uint16_t analyzed_inputs_=0;
+    bool analyzed_back_color_=false,analyzed_valid_=false;
+    std::array<std::vector<uint32_t>,16> current_values_scratch_;
     bool ps_texture_modes_synced_=false;
     uint32_t light_defined_=0,light_enable_seen_=0;
     uint32_t presents_=0,framebuffer_w_=0,framebuffer_h_=0;
@@ -959,6 +965,16 @@ public:
         }
         return false;
     }
+    void AnalyzeReplayProgram(const std::vector<uint32_t>& words){
+        if(analyzed_valid_&&analyzed_program_==words)return;
+        analyzed_valid_=false;
+        analyzed_program_=words;analyzed_inputs_=0;
+        for(size_t n=0;n+4<=words.size();n+=4){
+            if(((words[n+2]>>26)&3)==2||((words[n+2]>>11)&3)==2||((words[n+3]>>28)&3)==2)
+                analyzed_inputs_|=uint16_t(1u<<((words[n+1]>>9)&15));
+        }
+        analyzed_back_color_=ProgramWritesBackColor(words);analyzed_valid_=true;
+    }
     static void ValidateFixedStages(const gpu::State& s){
         using namespace gpu;
         // A stage that reads a texture it lacks (argument TEXTURE, or the
@@ -1097,11 +1113,12 @@ public:
         if(program){
             constexpr uint16_t kLegacy=(1u<<3)|(1u<<4)|(1u<<7)|(1u<<8);
             // Operand mux 2 = vertex input; shared input selector word1[12:9].
-            const auto& words=state_.vs->program;
-            for(size_t n=0;n+4<=words.size();n+=4){
-                const unsigned r=(words[n+1]>>9)&15;
-                if(state_.vs->inputs[r].stream>=0||!(push_constants_.current_4ub_seen&(1u<<r)))continue;
-                if(((words[n+2]>>26)&3)!=2&&((words[n+2]>>11)&3)!=2&&((words[n+3]>>28)&3)!=2)continue;
+            AnalyzeReplayProgram(state_.vs->program);
+            uint16_t candidates=analyzed_inputs_&push_constants_.current_4ub_seen;
+            while(candidates){
+                const unsigned r=std::countr_zero(candidates);
+                candidates&=uint16_t(candidates-1);
+                if(state_.vs->inputs[r].stream>=0)continue;
                 if(kLegacy&(1u<<r)){
                     if(current_input_reports_.insert(0x100u|r).second)
                         std::fprintf(stderr,"D3D CURRENT ATTRIBUTE v%u read without a stream: current value %08X not synthesized (earlier behaviour kept)\n",
@@ -1168,7 +1185,7 @@ public:
             // program that writes neither is unverified (Thunderclap leaves its
             // 11 lit two-sided refract chunks on front colours too), so such a
             // draw keeps the front colours, reported once per program.
-            if(ProgramWritesBackColor(state_.vs->program))replay.rs[gpu::kRsTwoSidedLighting]=1;
+            if(analyzed_back_color_)replay.rs[gpu::kRsTwoSidedLighting]=1;
             else if(two_sided_front_programs_.size()<16&&two_sided_front_programs_.insert(state_.vs->program).second)
                 std::fprintf(stderr,"D3D TWO-SIDED PROGRAM without oB0/oB1: front colours (%zu instructions)\n",state_.vs->program.size()/4);
         }
@@ -1202,7 +1219,7 @@ public:
             // provides exactly that ordering, unlike D3DCOLOR BGRA.
             // Repeat for every assembled vertex (including dense indexed
             // spans); original indices and source buffers stay untouched.
-            std::array<std::vector<uint32_t>,16> values;
+            auto& values=current_values_scratch_;
             auto expanded=*source; // source owns original pointed-to storage
             for(unsigned r=0;r<16;++r){
                 if(!(current_inputs&(1u<<r)))continue;
