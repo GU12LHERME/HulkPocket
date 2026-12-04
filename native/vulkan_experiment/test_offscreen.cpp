@@ -12,6 +12,15 @@ void Expect(const char* label,std::array<uint8_t,4> got,std::array<int,4> want){
 int main(int argc,char** argv){
     if(argc!=2)return 2;
     try{
+        {
+            VkPhysicalDeviceProperties props{};props.vendorID=1;props.deviceID=2;props.pipelineCacheUUID[0]=42;
+            std::vector<uint8_t> data(32);uint32_t header[]={32,VK_PIPELINE_CACHE_HEADER_VERSION_ONE,1,2};
+            std::memcpy(data.data(),header,sizeof(header));std::memcpy(data.data()+16,props.pipelineCacheUUID,VK_UUID_SIZE);
+            if(!ValidPipelineCache(data,props))throw std::runtime_error("Valid pipeline cache rejected");
+            data[16]^=1;if(ValidPipelineCache(data,props))throw std::runtime_error("Wrong pipeline UUID accepted");
+            data[16]^=1;data[0]=64;if(ValidPipelineCache(data,props))throw std::runtime_error("Truncated pipeline header accepted");
+            data[0]=32;data.resize(31);if(ValidPipelineCache(data,props))throw std::runtime_error("Short pipeline cache accepted");
+        }
         // The device context must survive either core and share memory blocks.
         {
             auto main=std::make_unique<Fixture>();main->Init();

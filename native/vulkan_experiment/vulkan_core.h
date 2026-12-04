@@ -11,6 +11,7 @@
 #include "runtime_shaders.h"
 #include "draw_constants.h"
 #include "descriptor_batch_cache.h"
+#include "pipeline_disk_cache.h"
 #include <array>
 #include <cassert>
 #include <cmath>
@@ -73,13 +74,30 @@ struct VulkanDeviceContext{
     float timestamp_period=0;
     gpu::ImageMemory images;
     VkPipelineCache pipeline_cache{};
+    VkPhysicalDeviceProperties cache_properties{};
+    std::string pipeline_cache_path;
     std::map<VkFormat,VkFormatProperties> format_properties;
     VulkanDeviceContext()=default;
     VulkanDeviceContext(const VulkanDeviceContext&)=delete;
     VulkanDeviceContext& operator=(const VulkanDeviceContext&)=delete;
     ~VulkanDeviceContext(){
         if(dev){
-            vkDeviceWaitIdle(dev);
+            const auto idle=vkDeviceWaitIdle(dev);
+            if(pipeline_cache&&idle==VK_SUCCESS&&!pipeline_cache_path.empty()){
+                try{
+                    size_t size=0;
+                    if(vkGetPipelineCacheData(dev,pipeline_cache,&size,nullptr)==VK_SUCCESS&&size>=32&&size<=PipelineDiskLimit){
+                        std::vector<uint8_t> data(size);
+                        if(vkGetPipelineCacheData(dev,pipeline_cache,&size,data.data())==VK_SUCCESS){
+                            data.resize(size);
+                            if(ValidPipelineCache(data,cache_properties)){
+                                const bool saved=WritePipelineCache(pipeline_cache_path,data);
+                                std::fprintf(stderr,"HULK PIPELINE CACHE saved=%u bytes=%zu\n",unsigned(saved),data.size());
+                            }
+                        }
+                    }
+                }catch(...){std::fprintf(stderr,"HULK PIPELINE CACHE save_failed=1\n");}
+            }
             if(pipeline_cache)vkDestroyPipelineCache(dev,pipeline_cache,nullptr);
             vkDestroyDevice(dev,nullptr);
         }
@@ -114,7 +132,20 @@ struct VulkanDeviceContext{
         di.pEnabledFeatures=&enabled;
         Check(vkCreateDevice(physical,&di,nullptr,&dev),"device");vkGetDeviceQueue(dev,family,0,&queue);
         VkPipelineCacheCreateInfo pci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
-        Check(vkCreatePipelineCache(dev,&pci,nullptr,&pipeline_cache),"pipeline cache");
+        cache_properties=props;
+        std::vector<uint8_t> initial;
+        if(const char* path=std::getenv("HULK_PIPELINE_CACHE");path&&*path){
+            pipeline_cache_path=std::string(path)+"."+std::to_string(props.vendorID)+"."+std::to_string(props.deviceID)+"."+std::to_string(props.driverVersion);
+            initial=ReadPipelineCache(pipeline_cache_path,props);
+            pci.initialDataSize=initial.size();pci.pInitialData=initial.empty()?nullptr:initial.data();
+        }
+        auto result=vkCreatePipelineCache(dev,&pci,nullptr,&pipeline_cache);
+        if(result!=VK_SUCCESS&&!initial.empty()){
+            initial.clear();pci.initialDataSize=0;pci.pInitialData=nullptr;pipeline_cache=VK_NULL_HANDLE;
+            result=vkCreatePipelineCache(dev,&pci,nullptr,&pipeline_cache);
+        }
+        Check(result,"pipeline cache");
+        if(!pipeline_cache_path.empty())std::fprintf(stderr,"HULK PIPELINE CACHE loaded_bytes=%zu\n",initial.size());
     }
 };
 struct VulkanCore{

@@ -104,7 +104,7 @@ public:
                         if(line.starts_with("HULK INPUT ")){
                             input_events.push_back(line);if(input_events.size()>256)input_events.pop_front();
                         }
-                        if(line.starts_with("HULK REVISION ")||line.starts_with("HULK GUEST PROFILE ")||line.starts_with("HULK SESSION ")||line.starts_with("HULK VULKAN OPTIONS ")||line.starts_with("HULK RENDERER ")||line.starts_with("HULK OBSERVERS ")||line.starts_with("HULK AUTOMATION ")||line.starts_with("HULK VBLANK ")||line.starts_with("D3D TEXTURE DECODE ")||line.starts_with("Guest stopped:")||
+                        if(line.starts_with("HULK PIPELINE CACHE ")||line.starts_with("HULK REVISION ")||line.starts_with("HULK GUEST PROFILE ")||line.starts_with("HULK SESSION ")||line.starts_with("HULK VULKAN OPTIONS ")||line.starts_with("HULK RENDERER ")||line.starts_with("HULK OBSERVERS ")||line.starts_with("HULK AUTOMATION ")||line.starts_with("HULK VBLANK ")||line.starts_with("D3D TEXTURE DECODE ")||line.starts_with("Guest stopped:")||
                            line.starts_with("D3D VULKAN DRAW FAILURE")||line.starts_with("D3D LIVE PUSH FAILURE")||
                            line.starts_with("D3D DECLARATION ")||line.starts_with("D3D TWO-SIDED PROGRAM ")||line.starts_with("D3D COPYRECTS ")||line.starts_with("D3D PIXEL SHADER ")||line.starts_with("D3D SAMPLER ")||line.starts_with("D3D FIXED STAGE ")||line.starts_with("HULK DISPLAY ")||line.starts_with("HULK FPS60 ")||
                            line.starts_with("HULK AAUDIO SUMMARY")||line.starts_with("HULK AUDIO SUMMARY")||
@@ -213,6 +213,9 @@ extern "C" JNIEXPORT jint JNICALL Java_com_hulkpocket_diagnostic_GameActivity_na
         // the process dies) and the system crash handler then records a
         // tombstone; the launcher's export appends both (RP6 84ba46b).
         const auto slash=l.find_last_of('/');
+        const auto private_dir=slash==std::string::npos?std::string("."):l.substr(0,slash);
+        if(vulkan&&!vulkan_legacy)setenv("HULK_PIPELINE_CACHE",(private_dir+"/vk-pipeline-v1").c_str(),1);
+        else unsetenv("HULK_PIPELINE_CACHE");
         const std::string note=(slash==std::string::npos?std::string("."):l.substr(0,slash))+"/fault-note.txt";
         hulkpocket::fault_note_fd=open(note.c_str(),O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC,0600);
         hulkpocket::fault_chain_previous=true;
