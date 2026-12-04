@@ -169,7 +169,8 @@ struct VulkanDeviceContext{
         std::vector<uint8_t> initial;
         if(const char* path=std::getenv("HULK_PIPELINE_CACHE");path&&*path){
             pipeline_cache_path=std::string(path)+"."+std::to_string(props.vendorID)+"."+std::to_string(props.deviceID)+"."+std::to_string(props.driverVersion);
-            initial=ReadPipelineCache(pipeline_cache_path,props);
+            try{initial=ReadPipelineCache(pipeline_cache_path,props);}
+            catch(...){std::fprintf(stderr,"HULK PIPELINE CACHE load_failed=1\n");initial.clear();}
             pci.initialDataSize=initial.size();pci.pInitialData=initial.empty()?nullptr:initial.data();
         }
         auto result=vkCreatePipelineCache(dev,&pci,nullptr,&pipeline_cache);

@@ -140,7 +140,27 @@ def summarize(report: str, extra: dict | None = None) -> dict:
         s.update(presents=p, draws=d, vertices=v, waits=w)
     perf = PERF.findall(report)
     if perf:
-        fields = dict(kv.split("=", 1) for kv in perf[-1].split() if "=" in kv)
+        windows = [dict(kv.split("=", 1) for kv in line.split() if "=" in kv) for line in perf]
+        # Report exports repeat the last performance line. Deduplicate by
+        # session interval, not by FPS or identical content across frames.
+        unique = {int(w["session_intervals"]): w for w in windows if w.get("session_intervals", "").isdigit()}
+        fields = unique[max(unique)] if unique else windows[-1]
+        if unique:
+            s["perf_windows_retained"] = len(unique)
+            heavy = [w for w in unique.values() if float(w.get("draws", 0)) > 450]
+            s["heavy_windows_retained"] = len(heavy)
+            if heavy:
+                for name in ("frame_ms","draw_ms","replay_ms","guest_ms","decl_ms","tables_ms","push_ms","window_ms"):
+                    values = [float(w[name]) for w in heavy if name in w]
+                    if values:
+                        s["heavy_" + name] = sum(values) / len(values)
+                if s.get("heavy_frame_ms", 0) > 0:
+                    s["heavy_fps"] = 1000 / s["heavy_frame_ms"]
+        for m in re.finditer(r"^HULK REVISION apk=([0-9a-f]{40})(?: guest_opt=(O2|O3|unknown) module_sha256=([0-9a-f]{64})?)?",report,re.M):
+            s["apk_revision"] = m.group(1)
+            s["guest_opt"] = m.group(2) or "unknown"
+            if m.group(3):
+                s["module_sha256"] = m.group(3)
         for key in ("fps", "frame_ms", "draw_ms", "draws", "geom_ms", "guest_ms", "vblank_sleep_ms", "readback_ms",
                     "window_ms", "t_submit_ms", "t_decode_ms", "t_shader_ms", "t_pipeline_ms",
                     "replay_ms", "gpu_wait_ms", "rss_mb", "pss_mb", "rss_peak_mb", "pss_peak_mb",
@@ -163,7 +183,8 @@ def summarize(report: str, extra: dict | None = None) -> dict:
                     "slow_post_ms", "slow_over50", "slow_over67", "vk_read_other", "vk_read_aux_guest", "vk_read_aux_entry",
                     "vk_read_target_switch", "vk_read_copyrects", "vk_read_present", "vk_read_sync", "vk_read_hit_other",
                     "vk_read_hit_aux_guest", "vk_read_hit_aux_entry", "vk_read_hit_target_switch", "vk_read_hit_copyrects",
-                    "vk_read_hit_present", "vk_read_hit_sync"):
+                    "vk_read_hit_present", "vk_read_hit_sync", "vk_present_frames", "vk_present_submits", "vk_present_rebuilds",
+                    "vk_present_fallbacks", "vk_present_unavailable", "vk_present_acquire_us", "vk_present_queue_us", "vk_present_wait_us"):
             if key in fields:
                 try:
                     s[key] = float(fields[key])
@@ -190,7 +211,8 @@ def summarize(report: str, extra: dict | None = None) -> dict:
     return s
 
 
-COMPARE_KEYS = ("presents", "draws", "fps", "frame_ms", "draw_ms", "guest_ms", "vblank_sleep_ms", "t_decode_ms",
+COMPARE_KEYS = ("guest_opt", "presents", "draws", "session_fps", "heavy_fps", "heavy_frame_ms", "session_p95_upper_ms",
+                "session_p99_upper_ms", "session_1pct_low_est_fps", "rss_peak_mb", "vk_present_frames", "vk_present_fallbacks", "fps", "frame_ms", "draw_ms", "guest_ms", "vblank_sleep_ms", "t_decode_ms",
                 "t_submit_ms", "audio_underruns", "stop", "crashed", "timed_out", "exit")
 
 
