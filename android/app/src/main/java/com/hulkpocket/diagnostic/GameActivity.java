@@ -12,7 +12,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     private static native void nativeSurface(Surface surface);
     private static native void nativeInput(boolean connected,int buttons,byte[] analog,int lx,int ly,int rx,int ry);
     private static native void nativeStop();
-    private static native void nativeConfigure(String inputScript,int frameLimit,boolean diagnostic,boolean profile,boolean legacy);
+    private static native void nativeConfigure(String inputScript,int frameLimit,boolean diagnostic,boolean profile,boolean legacy,boolean guestProfile);
     private static native void nativeCollect(boolean on);
     private static native void nativeDisplay(boolean widescreen,boolean fps60);
     private static native int nativeRun(String disc,String module,String partition,String log,String fvf,boolean vulkan);
@@ -52,7 +52,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         File partition=new File(getFilesDir(),"preview-partition1");
         for(String dir:new String[]{"TDATA","UDATA"})new File(partition,dir+"/56550039").mkdirs();
         // Automated runs (rp6.py): optional reproducible input script and frame limit.
-        nativeConfigure(getIntent().getStringExtra("input_script"),getIntent().getIntExtra("frame_limit",0),getIntent().getBooleanExtra("diagnostic",false),getIntent().getBooleanExtra("vulkan_profile",false),getIntent().getBooleanExtra("vulkan_legacy",false));
+        nativeConfigure(getIntent().getStringExtra("input_script"),getIntent().getIntExtra("frame_limit",0),getIntent().getBooleanExtra("diagnostic",false),getIntent().getBooleanExtra("vulkan_profile",false),getIntent().getBooleanExtra("vulkan_legacy",false),getIntent().getBooleanExtra("guest_profile",false));
         // Collect mode: skip unsupported draws/methods and list every reason (diagnostic only).
         nativeCollect(getIntent().getBooleanExtra("collect",false));
         nativeDisplay(getIntent().getBooleanExtra("widescreen",false),getIntent().getBooleanExtra("fps60",false));

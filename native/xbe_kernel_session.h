@@ -17,6 +17,7 @@
 #include "hulk_preview_host.h"
 #include "hulk_frame_present.h"
 #include "hulk_frame_stats.h"
+#include "hulk_hook_profile.h"
 #include "hulk_collect.h"
 #include "hulk_title_display.h"
 #include "xbe_resident_sections.h"
@@ -127,6 +128,7 @@ private:
     bool stopping_=false;
     int worker_failure_=0;
     Entry entry_=nullptr;
+    HulkHookProfile hook_profile_;
 #ifdef HULK_ENABLE_GLES_DEVICE_PROBE
     // EGL objects must be destroyed on the guest host thread that created them.
     struct LiveD3dDevice {
@@ -2604,6 +2606,7 @@ private:
         if(vblank_data_)std::fprintf(stderr,"HULK VBLANK SUMMARY callback=%08X calls=%llu dropped=%llu\n",
             vblank_callback_,(unsigned long long)vblank_calls_,(unsigned long long)vblank_dropped_);
         collect_log.Summary();
+        hook_profile_.Print();
     }
 public:
     XbeKernelSession(XboxGuestAddressSpace& mem,uint32_t base,uint32_t size,
@@ -2618,6 +2621,7 @@ public:
     static void Dispatch(X86Context& cpu,uint8_t* base,uint32_t ordinal) {
         if(!active_ || active_->mem_.Base()!=base)
             throw std::runtime_error("Invalid kernel session");
+        HulkHookProfile::Scope hook_sample(active_->hook_profile_,ordinal,cpu.thread_handle);
         // Fiber memory accesses are synchronous checked guest operations,
         // not guest kernel calls. Do not run DPCs or alter the fault trace.
         if(ordinal==kFiberRead32||ordinal==kFiberWrite32){
