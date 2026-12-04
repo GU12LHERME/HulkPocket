@@ -1,6 +1,7 @@
 #pragma once
 #ifdef __ANDROID__
 #include "vulkan_core.h"
+#include "wsi_selection.h"
 #include <android/native_window.h>
 #include <vulkan/vulkan_android.h>
 namespace hulkpocket::vkexp {
@@ -41,13 +42,24 @@ class AndroidSwapchain {
         VkAndroidSurfaceCreateInfoKHR ai{VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR};ai.window=window;
         Check(vkCreateAndroidSurfaceKHR(c_.instance,&ai,nullptr,&surface_),"Android surface");
         VkBool32 supported=VK_FALSE;Check(vkGetPhysicalDeviceSurfaceSupportKHR(c_.physical,c_.family,surface_,&supported),"present queue support");
+        std::fprintf(stderr,"HULK SWAPCHAIN queue_family=%u present_support=%u\n",c_.family,unsigned(supported));
         if(!supported)throw std::runtime_error("Graphics queue cannot present");
         VkSurfaceCapabilitiesKHR caps{};
         Check(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(c_.physical,surface_,&caps),"surface caps");
-        if(!(caps.supportedUsageFlags&VK_IMAGE_USAGE_TRANSFER_DST_BIT)||
-           !(caps.supportedCompositeAlpha&VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR)||
-           !(caps.supportedTransforms&VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR))
-            throw std::runtime_error("Surface lacks transfer, opaque alpha or identity transform");
+        std::fprintf(stderr,"HULK SWAPCHAIN caps usage=0x%x alpha=0x%x transforms=0x%x current=0x%x extent=%ux%u min_extent=%ux%u max_extent=%ux%u min_images=%u max_images=%u\n",
+            unsigned(caps.supportedUsageFlags),unsigned(caps.supportedCompositeAlpha),unsigned(caps.supportedTransforms),unsigned(caps.currentTransform),
+            caps.currentExtent.width,caps.currentExtent.height,caps.minImageExtent.width,caps.minImageExtent.height,
+            caps.maxImageExtent.width,caps.maxImageExtent.height,caps.minImageCount,caps.maxImageCount);
+        const auto alpha=ChooseCompositeAlpha(caps.supportedCompositeAlpha);
+        const auto transform=ChooseSurfaceTransform(caps);
+        if(!alpha)throw std::runtime_error("No supported composite alpha");
+        if(!transform)throw std::runtime_error("No supported surface transform");
+        uint32_t modes_count=0;
+        Check(vkGetPhysicalDeviceSurfacePresentModesKHR(c_.physical,surface_,&modes_count,nullptr),"present mode count");
+        std::vector<VkPresentModeKHR> modes(modes_count);
+        Check(vkGetPhysicalDeviceSurfacePresentModesKHR(c_.physical,surface_,&modes_count,modes.data()),"present modes");
+        for(auto mode:modes)std::fprintf(stderr,"HULK SWAPCHAIN present_mode=%d\n",int(mode));
+        if(std::find(modes.begin(),modes.end(),VK_PRESENT_MODE_FIFO_KHR)==modes.end())throw std::runtime_error("FIFO present unavailable");
         extent_=caps.currentExtent;
         if(extent_.width==UINT32_MAX){
             int w=ANativeWindow_getWidth(window),h=ANativeWindow_getHeight(window);
@@ -61,14 +73,21 @@ class AndroidSwapchain {
         Check(vkGetPhysicalDeviceSurfaceFormatsKHR(c_.physical,surface_,&count,formats.data()),"surface formats");
         VkSurfaceFormatKHR chosen{};
         for(auto candidate:formats){
+            VkFormatProperties advertised{};
+            if(candidate.format!=VK_FORMAT_UNDEFINED)vkGetPhysicalDeviceFormatProperties(c_.physical,candidate.format,&advertised);
+            std::fprintf(stderr,"HULK SWAPCHAIN format=%d colorspace=%d features=0x%x\n",int(candidate.format),int(candidate.colorSpace),unsigned(advertised.optimalTilingFeatures));
             if(candidate.colorSpace!=VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)continue;
             if(candidate.format==VK_FORMAT_UNDEFINED)candidate.format=Format;
             if(candidate.format!=Format&&candidate.format!=VK_FORMAT_B8G8R8A8_UNORM)continue;
             VkFormatProperties fp{};vkGetPhysicalDeviceFormatProperties(c_.physical,candidate.format,&fp);
             if(!(fp.optimalTilingFeatures&VK_FORMAT_FEATURE_BLIT_DST_BIT))continue;
-            chosen=candidate;if(chosen.format==Format)break;
+            if(chosen.format==VK_FORMAT_UNDEFINED||candidate.format==Format)chosen=candidate;
         }
         VkFormatProperties source{};vkGetPhysicalDeviceFormatProperties(c_.physical,Format,&source);
+        std::fprintf(stderr,"HULK SWAPCHAIN source_features=0x%x selected_alpha=0x%x selected_transform=0x%x\n",unsigned(source.optimalTilingFeatures),unsigned(alpha),unsigned(transform));
+        if(!(caps.supportedUsageFlags&VK_IMAGE_USAGE_TRANSFER_DST_BIT))throw std::runtime_error("TRANSFER_DST unavailable; composition required");
+        if(alpha!=VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR)throw std::runtime_error("Explicit alpha composition required");
+        if(transform!=VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)throw std::runtime_error("Explicit surface pre-rotation required");
         if(chosen.format==VK_FORMAT_UNDEFINED||!(source.optimalTilingFeatures&VK_FORMAT_FEATURE_BLIT_SRC_BIT)||
            !(source.optimalTilingFeatures&VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT))
             throw std::runtime_error("No compatible UNORM linear-blit surface");
@@ -78,8 +97,8 @@ class AndroidSwapchain {
         VkSwapchainCreateInfoKHR ci{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
         ci.surface=surface_;ci.minImageCount=image_count;ci.imageFormat=format_;ci.imageColorSpace=chosen.colorSpace;
         ci.imageExtent=extent_;ci.imageArrayLayers=1;ci.imageUsage=VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-        ci.imageSharingMode=VK_SHARING_MODE_EXCLUSIVE;ci.preTransform=VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
-        ci.compositeAlpha=VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;ci.presentMode=VK_PRESENT_MODE_FIFO_KHR;ci.clipped=VK_TRUE;
+        ci.imageSharingMode=VK_SHARING_MODE_EXCLUSIVE;ci.preTransform=transform;
+        ci.compositeAlpha=alpha;ci.presentMode=VK_PRESENT_MODE_FIFO_KHR;ci.clipped=VK_TRUE;
         Check(vkCreateSwapchainKHR(c_.dev,&ci,nullptr,&swapchain_),"swapchain");
         count=0;Check(vkGetSwapchainImagesKHR(c_.dev,swapchain_,&count,nullptr),"swapchain image count");
         if(!count||count>32)throw std::runtime_error("Unexpected swapchain image count");
@@ -125,7 +144,7 @@ public:
             uint32_t index=0;VkResult result;
             {VulkanCore::ScopedUs timing{acquire_us};result=vkAcquireNextImageKHR(c_.dev,swapchain_,16000000,acquired_,VK_NULL_HANDLE,&index);}
             if(result==VK_TIMEOUT||result==VK_NOT_READY){++unavailable;return true;}
-            if(result==VK_ERROR_OUT_OF_DATE_KHR){Reset();++unavailable;return true;}
+            if(result==VK_ERROR_OUT_OF_DATE_KHR||result==VK_ERROR_SURFACE_LOST_KHR){Reset();++unavailable;return true;}
             if(result==VK_SUBOPTIMAL_KHR)recreate_=true;else Check(result,"acquire image");
             Check(vkResetFences(c_.dev,1,&fence_),"reset present fence");
             Check(vkResetCommandBuffer(cmd_,0),"reset present command buffer");
@@ -158,7 +177,7 @@ public:
             Check(vkQueueSubmit(c_.queue,1,&si,fence_),"present submit");inflight_=true;++submits;
             VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};pi.waitSemaphoreCount=1;pi.pWaitSemaphores=&rendered_[index];pi.swapchainCount=1;pi.pSwapchains=&swapchain_;pi.pImageIndices=&index;
             {VulkanCore::ScopedUs timing{present_us};result=vkQueuePresentKHR(c_.queue,&pi);}
-            if(result==VK_ERROR_OUT_OF_DATE_KHR){Reset();++unavailable;return true;}
+            if(result==VK_ERROR_OUT_OF_DATE_KHR||result==VK_ERROR_SURFACE_LOST_KHR){Reset();++unavailable;return true;}
             if(result==VK_SUBOPTIMAL_KHR)recreate_=true;else Check(result,"queue present");
             ++frames;return true;
         }catch(const std::exception& ex){

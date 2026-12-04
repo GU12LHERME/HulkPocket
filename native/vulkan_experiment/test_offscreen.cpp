@@ -1,4 +1,5 @@
 #include "vulkan_bridge_backend.h"
+#include "wsi_selection.h"
 #include "../xbe_d3d8_bridge.h"
 using namespace hulkpocket::vkexp;
 namespace {
@@ -12,6 +13,14 @@ void Expect(const char* label,std::array<uint8_t,4> got,std::array<int,4> want){
 int main(int argc,char** argv){
     if(argc!=2)return 2;
     try{
+        {
+            VkSurfaceCapabilitiesKHR caps{};caps.supportedTransforms=VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR;caps.currentTransform=VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR;
+            if(ChooseSurfaceTransform(caps)!=caps.currentTransform||!QuarterTurn(caps.currentTransform))throw std::runtime_error("WSI rotation selection");
+            caps.supportedTransforms|=VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+            if(ChooseSurfaceTransform(caps)!=VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)throw std::runtime_error("WSI identity selection");
+            auto alpha=ChooseCompositeAlpha(VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR);
+            if(alpha!=VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR||!RequiresComposition(VK_IMAGE_USAGE_TRANSFER_DST_BIT,alpha,VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)||!RequiresComposition(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR))throw std::runtime_error("WSI composition selection");
+        }
         {
             VkPhysicalDeviceProperties props{};props.vendorID=1;props.deviceID=2;props.pipelineCacheUUID[0]=42;
             std::vector<uint8_t> data(32);uint32_t header[]={32,VK_PIPELINE_CACHE_HEADER_VERSION_ONE,1,2};
