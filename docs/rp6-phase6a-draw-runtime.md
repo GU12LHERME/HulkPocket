@@ -1,0 +1,7 @@
+# Phase 6A — draw recording and replay preparation
+
+Reference: 26fad41, physical report (8), 35.241 ms heavy windows, 16.487 ms draw time and 10.691 ms replay (inclusive; do not sum them). Swapchain and texture memory reductions are retained.
+
+Changes: keep exact owned last vertex-program words and cache input operand mask plus back-color output analysis; re-evaluate current stream declarations and latched values per draw. Reuse scratch storage for synthesized inputs (backend consumes assembled bytes synchronously). No pointer-identity assumptions. Vulkan avoids identical viewport/scissor/blend constant commands within a shared render pass; all pipelines use the same dynamic-state declarations; reset at pass end and command-buffer reset. Legacy nonmerged mode always emits the commands. Remove redundant zeroing of overwritten constant bytes, retain zero padding. Counters report skipped commands, not a predicted speedup.
+
+Existing offscreen pixel checks and batched-render tests retained; added assertions for dynamic command reuse and invalidation after submission. Existing bridge shader fixtures remain applicable. Compare same route, O2, direct Vulkan, no profiling toggles, temperature and FPS target unchanged. Exact-module Simpleperf remains required for guest optimizations; no device access in this change. No deferred guest writeback or new memory assumptions. RC version bump deliberately deferred until physical compatibility and performance gates.
