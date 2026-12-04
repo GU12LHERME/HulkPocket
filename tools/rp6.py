@@ -27,6 +27,7 @@ import os
 import pathlib
 import re
 import shutil
+import shlex
 import subprocess
 import sys
 import time
@@ -117,6 +118,16 @@ def device_status(serial: str) -> dict:
     }
 
 
+def installed_apk_hash(serial):
+    paths = shell(f"pm path {PKG}", serial, check=True).splitlines()
+    if len(paths) != 1 or not paths[0].startswith("package:"):
+        raise Rp6Error("expected one installed APK")
+    digest = shell("sha256sum " + shlex.quote(paths[0][8:]), serial, check=True).split()
+    if not digest or not re.fullmatch(r"[0-9a-f]{64}", digest[0]):
+        raise Rp6Error("can't verify the installed APK")
+    return digest[0]
+
+
 def disk_free_gb(path: pathlib.Path) -> float:
     path.mkdir(parents=True, exist_ok=True)
     return shutil.disk_usage(path).free / 1e9
@@ -133,14 +144,56 @@ def prune_runs(keep: int) -> None:
 # ---------------------------------------------------------------- reports
 
 PERF = re.compile(r"^D3D PERF (.*)$", re.M)
+FRAME_STOP = "D3D diagnostic frame budget reached (offscreen; no gameplay claim)"
 
 
-def summarize(report: str, extra: dict | None = None) -> dict:
+def pad_trace_frames(data: bytes) -> int:
+    payload = data[5:]
+    frames, remainder = divmod(len(payload), 19)
+    if (data[:5] != b"HPAD1" or remainder or not 1 <= frames <= 10800
+            or any(flag > 1 for flag in payload[::19])):
+        raise Rp6Error("invalid HPAD1 controller trace")
+    return frames
+
+
+def save_fingerprint(serial):
+    """Hash save paths and contents on device, without copying or writing saves."""
+    listing = shell("run-as "+PKG+" sh -c 'if [ -d files/preview-partition1 ]; then "
+                    "find files/preview-partition1 -type f -exec sha256sum {} +; fi'",
+                    serial, check=True, timeout=120)
+    lines = sorted(listing.splitlines())
+    if any(not re.match(r"^[0-9a-f]{64}\s+files/preview-partition1/", line) for line in lines):
+        raise Rp6Error("cannot fingerprint save state")
+    return hashlib.sha256("\n".join(lines).encode()).hexdigest()
+
+
+def stop_kind(summary):
+    for key in ("overheated", "timed_out", "stalled", "host_interrupt",
+                "device_error", "guest_watchdog", "native_crash"):
+        if summary.get(key):
+            return key
+    if "result=error" in summary.get("launcher", ""):
+        return "launcher_error"
+    stop = summary.get("stop", "").split("; last indirect target=", 1)[0]
+    if stop == FRAME_STOP and summary.get("exit") is not None:
+        return "frame_limit"
+    if stop == "Android preview stop requested":
+        source = summary.get("stop_source")
+        return source if source in ("android_back", "activity_destroyed") else "android_stop_unknown"
+    if summary.get("process_disappeared"):
+        return "process_disappeared"
+    return "guest_stop" if stop else "unknown"
+
+
+def summarize(report: str, extra: dict | None = None, gameplay=None) -> dict:
     s: dict = dict(extra or {})
     swaps = re.findall(r"D3D ORIGINAL SWAP OFFSCREEN PASS: presents=(\d+) draws=(\d+) vertices=(\d+) waits=(\d+)", report)
     if swaps:
         p, d, v, w = map(int, swaps[-1])
         s.update(presents=p, draws=d, vertices=v, waits=w)
+    checksums = re.findall(r"^D3D FRAME CHECKSUM frame=(\d+)/", report, re.M)
+    if checksums:
+        s["last_checksum_frame"] = max(map(int, checksums))
     perf = PERF.findall(report)
     if perf:
         def parse_fields(line):
@@ -165,7 +218,16 @@ def summarize(report: str, extra: dict | None = None) -> dict:
         fields = unique[max(unique)] if unique else windows[-1]
         if unique:
             s["perf_windows_retained"] = len(unique)
-            heavy = [w for w in unique.values() if float(w.get("draws", 0)) > 450]
+            # Ordinary windows end at multiples of 60; the final bounded
+            # present can report one fewer interval. Only use full windows
+            # inside an explicitly selected gameplay segment.
+            selected = sorted(unique.items())
+            if gameplay:
+                start, end = gameplay
+                selected = [(i + 1, w) for i, w in selected if (i + 1) % 60 == 0 and start + 60 <= i + 1 <= end]
+                s["gameplay_windows"] = [{"end": i, "draws": float(w.get("draws", 0))}
+                                         for i, w in selected]
+            heavy = [w for _, w in selected if float(w.get("draws", 0)) > 450]
             s["heavy_windows_retained"] = len(heavy)
             if heavy:
                 for name in ("frame_ms","draw_ms","draws","replay_ms","guest_ms","decl_ms","tables_ms","push_ms","window_ms","present_thread_cpu_ms"):
@@ -232,6 +294,7 @@ def summarize(report: str, extra: dict | None = None) -> dict:
     for key, pat in (("renderer", r"^HULK RENDERER (.*)$"), ("observers", r"^HULK OBSERVERS (.*)$"),
                      ("automation", r"^HULK AUTOMATION (.*)$"), ("vulkan_options", r"^HULK VULKAN OPTIONS (.*)$"),
                      ("display", r"^HULK DISPLAY (.*)$"), ("session", r"^HULK SESSION (.*)$"), ("vulkan_device", r"^Vulkan device: (.*)$"),
+                     ("pad_trace", r"^HULK PAD TRACE mode=(record|replay)$"),
                      ("vblank", r"^HULK VBLANK SUMMARY (.*)$")):
         m = re.search(pat, report, re.M)
         if m:
@@ -301,6 +364,18 @@ def cmd_install(a) -> int:
 
 
 def cmd_run(a) -> int:
+    record = getattr(a, "record_pad", False)
+    replay = getattr(a, "replay_pad", None)
+    if (record or replay) and (a.script or not 1 <= a.frames <= 10800):
+        raise Rp6Error("controller capture/replay requires --frames 1..10800 and no --script")
+    route = pathlib.Path(replay).resolve() if replay else None
+    route_meta = None
+    if route:
+        if route.stat().st_size != 5 + 19 * a.frames or pad_trace_frames(route.read_bytes()) != a.frames:
+            raise Rp6Error("use the exact controller trace frame count")
+        route_meta = json.loads(route.with_suffix(".json").read_text(encoding="utf-8"))
+        if route_meta["sha256"] != hashlib.sha256(route.read_bytes()).hexdigest():
+            raise Rp6Error("controller trace SHA-256 mismatch")
     serial = pick_device(a.serial)
     if disk_free_gb(RUNS) < a.min_free_gb:
         raise Rp6Error(f"less than {a.min_free_gb} GB free for run artifacts")
@@ -309,15 +384,30 @@ def cmd_run(a) -> int:
     status0 = device_status(serial)
     if status0["battery_c"] is not None and status0["battery_c"] >= a.max_temp:
         raise Rp6Error(f"device already at {status0['battery_c']} C (limit {a.max_temp}); let it cool")
-    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    thermal0 = status0["thermal_status"]
+    if thermal0.isdigit() and int(thermal0) >= 3:
+        raise Rp6Error(f"Android thermal status {thermal0} is already severe")
+    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     rev = git_revision()
     out = pathlib.Path(a.out_dir) if getattr(a, "out_dir", None) else RUNS / f"{stamp}-{rev[:8]}"
     out.mkdir(parents=True)
     if a.install:
         cmd_install(argparse.Namespace(serial=serial, apk=a.apk))
-    shell(f"am force-stop {PKG}", serial)
-    shell(f"mkdir -p {EXT}", serial)
-    shell(f"rm -f {EXT}/run-status.txt {EXT}/last-report.txt {EXT}/launcher-status.txt", serial)
+    apk_sha = installed_apk_hash(serial) if record or route or getattr(a, "verify_apk", False) else None
+    if getattr(a, "expected_apk_sha", None) and apk_sha != a.expected_apk_sha:
+        raise Rp6Error("installed APK SHA-256 mismatch")
+    if route and not getattr(a, "benchmark_replay", False) and apk_sha != route_meta["apk_sha256"]:
+        raise Rp6Error("installed APK differs from the recording")
+    shell(f"am force-stop {PKG}", serial, check=True)
+    save_before = save_fingerprint(serial) if record or route else None
+    if route and save_before != route_meta["save_before"]:
+        raise Rp6Error("initial saves differ from the recording")
+    if route and route_meta["route_options"] != {"direct": a.direct, "gles": a.gles}:
+        raise Rp6Error("renderer options differ from the recording")
+    shell(f"mkdir -p {EXT}", serial, check=True)
+    shell(f"rm -f {EXT}/run-status.txt {EXT}/last-report.txt {EXT}/launcher-status.txt {EXT}/pad-input.hpad",
+          serial, check=True)
+    shell(f"run-as {PKG} rm -f files/preview-report.txt files/fault-note.txt", serial, check=True)
     extras = ["--ez", "hulk_autoplay", "true", "--ez", "hulk_vulkan", "false" if a.gles else "true"]
     if getattr(a, "direct", False):
         if a.gles:
@@ -331,48 +421,76 @@ def cmd_run(a) -> int:
         extras += ["--es", "hulk_import_module", f"{EXT}/HulkPocket-module.zip"]
     if a.script:
         extras += ["--es", "hulk_input_script", a.script]
+    if record or route:
+        if route:
+            adb("push", str(route), f"{EXT}/pad-input.hpad", serial=serial)
+        extras += ["--ei", "hulk_pad_mode", "1" if record else "2"]
+    expected_module = getattr(a, "expected_module_sha", None)
+    if route and not expected_module:
+        expected_module = route_meta["module_sha256"]
+    if expected_module:
+        extras += ["--es", "hulk_expected_module_sha", expected_module]
+    if getattr(a, "dim", False):
+        extras += ["--ez", "hulk_dim", "true"]
     if a.frames:
         extras += ["--ei", "hulk_frame_limit", str(a.frames)]
     adb("logcat", "-c", serial=serial, check=False)
     shell(f"am start -W -n {PKG}/.PreviewLauncherActivity " + " ".join(
-        f"'{x}'" if " " in x or "," in x else x for x in extras), serial, check=True)
+        shlex.quote(x) for x in extras), serial, check=True)
     started = time.monotonic()
     last_size, last_growth, shots = -1, started, 0
-    outcome = {"timed_out": False, "stalled": False, "overheated": False, "crashed": False}
+    outcome = dict.fromkeys(("timed_out", "stalled", "overheated", "process_disappeared",
+                             "host_interrupt", "device_error"), False)
     launcher = ""
-    while True:
-        time.sleep(a.poll)
-        elapsed = time.monotonic() - started
-        launcher = launcher or shell(f"cat {EXT}/launcher-status.txt 2>/dev/null", serial)
-        if "result=error" in launcher:
-            break
-        status = shell(f"cat {EXT}/run-status.txt 2>/dev/null", serial)
-        if status:
-            break
-        alive = shell(f"pidof {PKG}:game", serial)
-        size = shell(f"run-as {PKG} stat -c %s files/preview-report.txt 2>/dev/null", serial)
-        size = int(size) if size.isdigit() else -1
-        if size != last_size:
-            last_size, last_growth = size, time.monotonic()
-        temp = battery_temp_c(serial)
-        if a.screenshot_every and elapsed >= (shots + 1) * a.screenshot_every and shots < a.max_screenshots and alive:
-            png = adb("exec-out", "screencap", "-p", serial=serial, binary=True, check=False)
-            if png.startswith(b"\x89PNG"):
-                shots += 1
-                (out / f"screen-{shots:02d}-{int(elapsed)}s.png").write_bytes(png)
-        if launcher and "result=ok" in launcher and not alive and elapsed > 20:
-            outcome["crashed"] = True
-            break
-        if temp is not None and temp >= a.max_temp:
-            outcome["overheated"] = True
-            break
-        if time.monotonic() - last_growth > a.stall:
-            outcome["stalled"] = True
-            break
-        if elapsed > a.timeout:
-            outcome["timed_out"] = True
-            break
-    if any(outcome.values()):
+    peak_temp = status0["battery_c"]
+    checkpoints = []
+    try:
+        while True:
+            time.sleep(a.poll)
+            elapsed = time.monotonic() - started
+            launcher = launcher or shell(f"cat {EXT}/launcher-status.txt 2>/dev/null", serial)
+            if "result=error" in launcher:
+                break
+            status = shell(f"cat {EXT}/run-status.txt 2>/dev/null", serial)
+            if status:
+                break
+            alive = shell(f"pidof {PKG}:game", serial)
+            size = shell(f"run-as {PKG} stat -c %s files/preview-report.txt 2>/dev/null", serial)
+            size = int(size) if size.isdigit() else -1
+            if size != last_size:
+                last_size, last_growth = size, time.monotonic()
+            temp = battery_temp_c(serial)
+            if temp is not None:
+                peak_temp = temp if peak_temp is None else max(temp, peak_temp)
+            thermal = thermal_status(serial)
+            if (temp is not None and temp >= a.max_temp) or (thermal.isdigit() and int(thermal) >= 3):
+                outcome["overheated"] = True
+                break
+            if a.screenshot_every and elapsed >= (shots + 1) * a.screenshot_every and shots < a.max_screenshots and alive:
+                png = adb("exec-out", "screencap", "-p", serial=serial, binary=True, check=False)
+                if png.startswith(b"\x89PNG"):
+                    shots += 1
+                    name = f"screen-{shots:02d}-{int(elapsed)}s.png"
+                    (out / name).write_bytes(png)
+                    if record or route:
+                        tail = shell(f"run-as {PKG} tail -c 65536 files/preview-report.txt", serial)
+                        frames = re.findall(r"^D3D FRAME CHECKSUM frame=(\d+)/", tail, re.M)
+                        checkpoints.append({"file": name, "elapsed_s": round(elapsed, 1),
+                                            "frame_near_capture": int(frames[-1]) if frames else None})
+            if launcher and "result=ok" in launcher and not alive and elapsed > 20:
+                outcome["process_disappeared"] = True
+                break
+            if time.monotonic() - last_growth > a.stall:
+                outcome["stalled"] = True
+                break
+            if elapsed > a.timeout:
+                outcome["timed_out"] = True
+                break
+    except KeyboardInterrupt:
+        outcome["host_interrupt"] = True
+    except (Rp6Error, subprocess.TimeoutExpired):
+        outcome["device_error"] = True
+    if any(outcome.values()) and not outcome["process_disappeared"]:
         shell(f"am force-stop {PKG}", serial)
         time.sleep(2)
     report = shell(f"cat {EXT}/last-report.txt 2>/dev/null", serial, timeout=120)
@@ -385,24 +503,59 @@ def cmd_run(a) -> int:
     run_status = shell(f"cat {EXT}/run-status.txt 2>/dev/null", serial)
     (out / "run-status.txt").write_text(run_status, encoding="utf-8")
     exit_code = re.search(r"exit=(-?\d+)", run_status)
+    stop_source = re.search(r"^stop_source=(\w+)$", run_status, re.M)
+    watchdog = shell(f"run-as {PKG} grep -q 'Guest watchdog timeout' files/fault-note.txt "
+                     "2>/dev/null && echo watchdog", serial)
+    native_crash = any(PKG in line and re.search(r"Fatal signal|>>>\s*" + re.escape(PKG), line)
+                       for line in crash_log.splitlines())
     summary = summarize(report, {
         "revision": rev, "started": stamp, "duration_s": round(time.monotonic() - started, 1),
         "exit": int(exit_code.group(1)) if exit_code else None, "screenshots": shots,
         "battery_c_start": status0["battery_c"], "battery_c_end": battery_temp_c(serial),
+        "battery_c_peak": peak_temp, "apk_sha256": apk_sha,
+        "checkpoints": checkpoints,
         "thermal_status_end": thermal_status(serial), "launcher": launcher.replace("\n", " ").strip(),
-        "native_crash": "Fatal signal" in crash_log or "SIGSEGV" in crash_log or "SIGABRT" in crash_log,
+        "stop_source": stop_source[1] if stop_source else None,
+        "guest_watchdog": watchdog == "watchdog",
+        "native_crash": native_crash and watchdog != "watchdog",
+        "crashed": native_crash and watchdog != "watchdog",
         **outcome,
-    })
+    }, gameplay=getattr(a, "gameplay", None))
+    summary["stop_kind"] = stop_kind(summary)
+    expected_trace = "record" if record else "replay" if route else None
+    if expected_trace and summary.get("pad_trace") != expected_trace:
+        summary["pad_error"] = "APK did not confirm controller trace mode"
+    if route and not getattr(a, "benchmark_replay", False):
+        if summary.get("module_sha256") != route_meta["module_sha256"]:
+            summary["pad_error"] = "runtime module differs from the recording"
+    if record and not summary.get("pad_error") and exit_code:
+        data = adb("exec-out", "cat", f"{EXT}/pad-input.hpad", serial=serial, binary=True, check=False)
+        try:
+            frames = pad_trace_frames(data)
+            if not any(data[5::19]) or not summary.get("module_sha256"):
+                raise Rp6Error("missing physical controller or runtime module identity")
+            (out / "pad-input.hpad").write_bytes(data)
+            (out / "pad-input.json").write_text(json.dumps({
+                "frames": frames, "sha256": hashlib.sha256(data).hexdigest(),
+                "save_before": save_before, "save_after": save_fingerprint(serial),
+                "apk_sha256": apk_sha, "module_sha256": summary["module_sha256"],
+                "route_options": {"direct": a.direct, "gles": a.gles},
+            }, indent=2), encoding="utf-8")
+            summary["pad_frames"] = frames
+        except Rp6Error as error:
+            summary["pad_error"] = str(error)
     (out / "summary.json").write_text(json.dumps(summary, indent=1), encoding="utf-8")
     print(f"run: {out.relative_to(ROOT)}")
-    for key in ("presents", "fps", "frame_ms", "draw_ms", "stop", "exit", "crashed", "native_crash", "stalled",
+    for key in ("stop_kind", "pad_frames", "pad_error", "presents", "fps", "frame_ms", "draw_ms", "stop", "exit", "crashed", "native_crash", "stalled",
                 "timed_out", "overheated", "battery_c_end", "launcher"):
         if key in summary and summary[key] not in (None, False, ""):
             print(f"  {key}: {summary[key]}")
     runs = run_dirs()
     if len(runs) >= 2 and not a.no_compare:
         print("\n".join(compare(load_run(None, -2), summary)))
-    bad = any(outcome.values()) or summary["native_crash"] or "result=error" in launcher or exit_code is None
+    bad = (any(outcome.values()) or summary["native_crash"] or summary["guest_watchdog"]
+           or "result=error" in launcher or exit_code is None or summary.get("pad_error")
+           or (expected_trace and summary["stop_kind"] not in ("frame_limit", "android_back")))
     return 2 if bad else 0
 
 
@@ -519,6 +672,26 @@ def cmd_pull_xbe(a) -> int:
 
 
 def self_test() -> None:
+    assert pad_trace_frames(b"HPAD1" + bytes([1]) + bytes(18)) == 1
+    for malformed in (b"HPAD0" + bytes(19), b"HPAD1" + bytes(18), b"HPAD1\x02" + bytes(18)):
+        try:
+            pad_trace_frames(malformed)
+        except Rp6Error:
+            pass
+        else:
+            raise AssertionError("accepted malformed controller trace")
+    assert stop_kind({"exit": 0, "stop": FRAME_STOP}) == "frame_limit"
+    for source in ("android_back", "activity_destroyed", "android_stop_unknown"):
+        summary = {"stop": "Android preview stop requested; last indirect target=00000000",
+                   "stop_source": source}
+        assert stop_kind(summary) == source
+        assert stop_kind(dict(summary, timed_out=True)) == "timed_out"
+    assert stop_kind({"process_disappeared": True}) == "process_disappeared"
+    segment = summarize("D3D PERF session_intervals=59 draws=900\n"
+                        "D3D PERF session_intervals=119 draws=500\n"
+                        "D3D PERF session_intervals=179 draws=600\n", gameplay=(60, 180))
+    assert segment["heavy_draws"] == 550
+    assert [w["end"] for w in segment["gameplay_windows"]] == [120, 180]
     report = "\n".join([
         "HULK RENDERER Vulkan experimental", "HULK OBSERVERS SetMaterial=1 SetBackMaterial=1 SetLight=1 LightEnable=1",
         "D3D ORIGINAL SWAP OFFSCREEN PASS: presents=631 draws=10379 vertices=910032 waits=1261 (reduced diagnostic)",
@@ -566,7 +739,11 @@ def main() -> int:
     r.add_argument("--install", action="store_true", help="install the APK first (keeps app data)")
     r.add_argument("--apk")
     r.add_argument("--module", help="HulkPocket-module.zip to import before playing")
-    r.add_argument("--script", help="input script, e.g. 600:START,900:A (12-frame pulses, max 64)")
+    pad = r.add_mutually_exclusive_group()
+    pad.add_argument("--script", help="input script, e.g. 600:START,900:A (12-frame pulses, max 64)")
+    pad.add_argument("--record-pad", action="store_true", help="record the physical controller by guest frame")
+    pad.add_argument("--replay-pad", help="replay a local .hpad capture")
+    r.add_argument("--dim", action="store_true", help="dim only the Android game window")
     r.add_argument("--frames", type=int, default=0, help="guest frame limit (default: app's 10800)")
     r.add_argument("--gles", action="store_true")
     r.add_argument("--direct", action="store_true", help="enable direct Vulkan presentation")
@@ -595,7 +772,7 @@ def main() -> int:
         return 1
     try:
         return handlers[a.cmd](a)
-    except (Rp6Error, subprocess.TimeoutExpired) as error:
+    except (Rp6Error, OSError, ValueError, KeyError, subprocess.TimeoutExpired) as error:
         print(f"rp6: {error}", file=sys.stderr)
         return 3
 

@@ -1,5 +1,5 @@
 #pragma once
-#include "hulk_pad_script.h"
+#include "hulk_pad_trace.h"
 #include "hulk_frame_present.h"
 #include <atomic>
 #include <mutex>
@@ -23,12 +23,15 @@ class HulkPreviewHost {
 #endif
 public:
     std::atomic<bool> enabled{false},stop{false};
+    HulkPadTrace trace; // Guest thread only, after configuration.
     void Input(bool connected,const HulkPadScript::State& state){
         std::lock_guard lock(mutex_);connected_=connected;pad_=connected?state:HulkPadScript::State{};
     }
     std::pair<bool,HulkPadScript::State> Poll(){
         std::lock_guard lock(mutex_);return {connected_,pad_};
     }
+    HulkPadTrace::Sample PadAt(unsigned frame) { return trace.At(frame, Poll()); }
+    void SampleFrame(unsigned frame) { if(trace.Recording()) PadAt(frame); }
 #ifdef __ANDROID__
     // Takes its own reference; caller retains ownership of the supplied ref.
     void Window(ANativeWindow* w){

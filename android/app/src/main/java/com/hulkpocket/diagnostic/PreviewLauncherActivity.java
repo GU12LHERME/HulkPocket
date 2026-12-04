@@ -310,6 +310,9 @@ public final class PreviewLauncherActivity extends Activity {
                     error=importSelection(11,Uri.fromFile(f));
                 }
                 if(error==null&&autoplay&&!matched())error="Jogo e módulo não correspondem (importe a pasta do jogo e um módulo desta revisão)";
+                String expectedSha=i.getStringExtra("hulk_expected_module_sha");
+                if(error==null&&expectedSha!=null&&!expectedSha.equals(getPreferences(0).getString("moduleSha","")))
+                    error="O módulo instalado difere do módulo esperado";
             }catch(IOException ex){error=ex.getMessage();}
             final String message=error;
             if(out!=null)try(FileWriter w=new FileWriter(new File(out,"launcher-status.txt"))){
@@ -325,6 +328,8 @@ public final class PreviewLauncherActivity extends Activity {
                     g.putExtra("guest_opt",getPreferences(0).getString("moduleGuestOpt","unknown"));g.putExtra("module_sha",getPreferences(0).getString("moduleSha",""));
                     g.putExtra("fvf",getPreferences(0).getString("moduleFvf",""));g.putExtra("vulkan",vk&&BuildConfig.VULKAN_PREVIEW);
                     if(script!=null)g.putExtra("input_script",script);if(frames>0)g.putExtra("frame_limit",frames);
+                    g.putExtra("pad_mode",i.getIntExtra("hulk_pad_mode",0));
+                    g.putExtra("dim",i.getBooleanExtra("hulk_dim",false));
                     g.putExtra("vulkan_profile",i.getBooleanExtra("hulk_vulkan_profile",false));g.putExtra("vulkan_legacy",i.getBooleanExtra("hulk_vulkan_legacy",false));g.putExtra("guest_profile",i.getBooleanExtra("hulk_guest_profile",false));g.putExtra("vulkan_swapchain",i.getBooleanExtra("hulk_vulkan_swapchain",false));
                     g.putExtra("diagnostic",true);g.putExtra("collect",collectRun&&vk&&BuildConfig.VULKAN_PREVIEW);
                     startActivity(g);

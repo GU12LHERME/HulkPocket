@@ -91,7 +91,7 @@ private:
     void RefreshPreviewPorts(){
         // A configured input script (automated runs) owns port 0.
         if(gamepad_type_&&preview_host.enabled.load()&&!pad_script_.Enabled())
-            RefreshPreviewPorts(preview_host.Poll().first);
+            RefreshPreviewPorts(preview_host.PadAt(input_frame_).first);
     }
     // Objects remain owned by the session until shutdown, including bodies
     // held by in-flight waits. References are tracked independently of handles.
@@ -1066,7 +1066,7 @@ private:
                 const uint32_t zero[3]={};
                 // Automated runs: an explicit input script replaces physical input.
                 const bool scripted=pad_script_.Enabled();
-                const bool connected=scripted||(preview_host.enabled.load()&&preview_host.Poll().first);
+                const bool connected=scripted||(preview_host.enabled.load()&&preview_host.PadAt(input_frame_).first);
                 const uint32_t ports[3]={uint32_t(connected),uint32_t(connected),0};
                 mem_.Write(pad,ports,sizeof(ports));
                 if(mu)mem_.Write(mu,zero,sizeof(zero));
@@ -1095,8 +1095,8 @@ private:
                 auto it=input_handles_.find(Arg(cpu,0));
                 if(it==input_handles_.end()){Ret(cpu,2,6);return;}
                 auto& h=it->second;
-                const auto physical=preview_host.Poll();
                 const bool live_input=preview_host.enabled.load()&&!pad_script_.Enabled();
+                const auto physical=live_input?preview_host.PadAt(input_frame_):HulkPadTrace::Sample{};
                 // Publish the same snapshot used to answer this call.
                 if(live_input)RefreshPreviewPorts(physical.first);
                 if(h.port!=0||!(live_input?physical.first:pad_script_.Enabled())){Ret(cpu,2,1167);return;}
@@ -1918,6 +1918,7 @@ private:
                 ++live.diagnostic_swap_returns;
                 if(trace_frame)std::fprintf(stderr,"D3D ORIGINAL SWAP RETURN: count=%u front=%08X back=%08X (next frame requires full clear)\n",n,mem_.Read32(front+4),mem_.Read32(back+4));
                 input_frame_=n;
+                if(preview_host.enabled.load())preview_host.SampleFrame(input_frame_);
                 Ret(cpu,1,n);return;
 #else
                 throw std::runtime_error("D3D swap requires GLES backend");

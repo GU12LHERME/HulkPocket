@@ -15,8 +15,10 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     private static native void nativeConfigure(String inputScript,int frameLimit,boolean diagnostic,boolean profile,boolean legacy,boolean guestProfile,String revision,String guestOpt,String moduleSha,boolean swapchain);
     private static native void nativeCollect(boolean on);
     private static native void nativeDisplay(boolean widescreen,boolean fps60);
+    private static native void nativePadTrace(int mode,String directory);
     private static native int nativeRun(String disc,String module,String partition,String log,String fvf,boolean vulkan);
     private boolean started=false,finished=false,closing=false,destroyed=false;
+    private volatile String stopSource="none";
     private int device=-1,keys=0,hat=0,lx=0,ly=0,rx=0,ry=0;
     private final byte[] analog=new byte[8];
     private TextView status;
@@ -29,6 +31,11 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     @Override public void onCreate(Bundle b){
         super.onCreate(b);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        if(getIntent().getBooleanExtra("dim",false)){
+            WindowManager.LayoutParams params=getWindow().getAttributes();
+            params.screenBrightness=0.05f;
+            getWindow().setAttributes(params);
+        }
         getWindow().getDecorView().setSystemUiVisibility(5894);
         FrameLayout root=new FrameLayout(this);root.setBackgroundColor(Color.BLACK);
         view=new SurfaceView(this);view.getHolder().addCallback(this);
@@ -56,11 +63,18 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         // Collect mode: skip unsupported draws/methods and list every reason (diagnostic only).
         nativeCollect(getIntent().getBooleanExtra("collect",false));
         nativeDisplay(getIntent().getBooleanExtra("widescreen",false),getIntent().getBooleanExtra("fps60",false));
+        File external=getExternalFilesDir(null);
+        nativePadTrace(getIntent().getIntExtra("pad_mode",0),external==null?null:external.getAbsolutePath());
         new Thread(()->{
             int code=nativeRun(disc,module,partition.getAbsolutePath(),new File(getFilesDir(),"preview-report.txt").getAbsolutePath(),getIntent().getStringExtra("fvf"),getIntent().getBooleanExtra("vulkan",false));
             publishRun(code);
             runOnUiThread(()->{
                 finished=true;
+                if(getIntent().getBooleanExtra("dim",false)){
+                    WindowManager.LayoutParams params=getWindow().getAttributes();
+                    params.screenBrightness=WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE;
+                    getWindow().setAttributes(params);
+                }
                 // The isolated process is single-session: only exit after the
                 // guest, native resource teardown and report publication returned.
                 if(destroyed){System.exit(0);return;}
@@ -79,7 +93,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             byte[] b=new byte[65536];int n;while((n=in.read(b))>0)o.write(b,0,n);
         }catch(java.io.IOException ignored){}
         try(java.io.FileWriter w=new java.io.FileWriter(new File(out,"run-status.txt"))){
-            w.write("exit="+code+"\nrevision="+BuildConfig.PREVIEW_REVISION+"\nfinished_ms="+System.currentTimeMillis()+"\n");
+            w.write("exit="+code+"\nrevision="+BuildConfig.PREVIEW_REVISION+"\nstop_source="+stopSource+"\nfinished_ms="+System.currentTimeMillis()+"\n");
         }catch(java.io.IOException ignored){}
     }
     @Override public void surfaceChanged(SurfaceHolder holder,int format,int w,int h){}
@@ -133,10 +147,10 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     @Override protected void onPause(){if(input!=null)input.unregisterInputDeviceListener(this);device=-1;reset();super.onPause();}
     @Override public void onBackPressed(){
         if(!started||finished){finish();return;}
-        if(!closing){closing=true;nativeStop();status.setVisibility(View.VISIBLE);status.setText("Encerrando e salvando relatório…");}
+        if(!closing){closing=true;stopSource="android_back";nativeStop();status.setVisibility(View.VISIBLE);status.setText("Encerrando e salvando relatório…");}
     }
     @Override protected void onDestroy(){
-        destroyed=true;nativeStop();nativeSurface(null);super.onDestroy();
+        destroyed=true;if(!closing)stopSource="activity_destroyed";nativeStop();nativeSurface(null);super.onDestroy();
         if(!started||finished)System.exit(0);
         // Otherwise the worker will exit this isolated process after teardown.
     }

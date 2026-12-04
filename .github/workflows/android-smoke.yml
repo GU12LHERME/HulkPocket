@@ -26,6 +26,8 @@ jobs:
           python3 tools/rp6.py --self-test
           python3 tools/rp6_bench.py --self-test
           python3 tools/thunderclap_gap.py --self-test
+          g++ -std=c++17 -Wall -Wextra -Werror native/test_hulk_pad_trace.cpp -o /tmp/hulk-pad-trace-test
+          /tmp/hulk-pad-trace-test /tmp/hulk-test.hpad
       - name: Test XISO extraction
         run: python3 -m unittest discover -s tools -p 'test_xiso.py' -v
       - name: Test native engine packaging gate

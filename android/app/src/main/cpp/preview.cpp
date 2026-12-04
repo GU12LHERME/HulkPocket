@@ -1,4 +1,5 @@
 #include <jni.h>
+#include <android/log.h>
 #include <android/native_window_jni.h>
 #include <unistd.h>
 #include <fcntl.h>
@@ -104,7 +105,7 @@ public:
                         if(line.starts_with("HULK INPUT ")){
                             input_events.push_back(line);if(input_events.size()>256)input_events.pop_front();
                         }
-                        if(line.starts_with("HULK SWAPCHAIN ")||line.starts_with("HULK PIPELINE CACHE ")||line.starts_with("HULK REVISION ")||line.starts_with("HULK GUEST PROFILE ")||line.starts_with("HULK SESSION ")||line.starts_with("HULK VULKAN OPTIONS ")||line.starts_with("HULK RENDERER ")||line.starts_with("HULK OBSERVERS ")||line.starts_with("HULK AUTOMATION ")||line.starts_with("HULK VBLANK ")||line.starts_with("D3D TEXTURE DECODE ")||line.starts_with("Guest stopped:")||
+                        if(line.starts_with("HULK PAD TRACE ")||line.starts_with("HULK SWAPCHAIN ")||line.starts_with("HULK PIPELINE CACHE ")||line.starts_with("HULK REVISION ")||line.starts_with("HULK GUEST PROFILE ")||line.starts_with("HULK SESSION ")||line.starts_with("HULK VULKAN OPTIONS ")||line.starts_with("HULK RENDERER ")||line.starts_with("HULK OBSERVERS ")||line.starts_with("HULK AUTOMATION ")||line.starts_with("HULK VBLANK ")||line.starts_with("D3D TEXTURE DECODE ")||line.starts_with("Guest stopped:")||
                            line.starts_with("D3D VULKAN DRAW FAILURE")||line.starts_with("D3D LIVE PUSH FAILURE")||
                            line.starts_with("D3D DECLARATION ")||line.starts_with("D3D TWO-SIDED PROGRAM ")||line.starts_with("D3D COPYRECTS ")||line.starts_with("D3D PIXEL SHADER ")||line.starts_with("D3D SAMPLER ")||line.starts_with("D3D FIXED STAGE ")||line.starts_with("HULK DISPLAY ")||line.starts_with("HULK FPS60 ")||
                            line.starts_with("HULK AAUDIO STARTUP ")||line.starts_with("HULK AAUDIO SUMMARY")||line.starts_with("HULK AUDIO SUMMARY")||
@@ -156,6 +157,12 @@ extern "C" JNIEXPORT void JNICALL Java_com_hulkpocket_diagnostic_GameActivity_na
 // Empty script / non-positive limit keep the interactive defaults.
 static std::string automation_script;static int automation_frames=0;static bool automation_diagnostic=false;static bool vulkan_profile=false,vulkan_legacy=false,guest_profile=false,vulkan_swapchain=false;
 static std::string apk_revision,guest_opt,module_sha;
+static int pad_mode=0;
+static std::string pad_directory;
+extern "C" JNIEXPORT void JNICALL Java_com_hulkpocket_diagnostic_GameActivity_nativePadTrace(JNIEnv* e,jclass,jint mode,jstring directory){
+    pad_mode=mode;
+    pad_directory=directory?Str(e,directory):"";
+}
 // Opt-in collect mode (launcher checkbox / hulk_collect extra): skip
 // unsupported draws and drop rejected NV2A methods, list every reason.
 static bool collect_failures=false;
@@ -213,6 +220,15 @@ extern "C" JNIEXPORT jint JNICALL Java_com_hulkpocket_diagnostic_GameActivity_na
             std::fprintf(stderr,"HULK COLLECT MODE enabled: unsupported draws are skipped and rejected NV2A methods dropped; images are not trustworthy\n");
         std::fprintf(stderr,"HULK AUTOMATION script=%s frame_limit=%s\n",automation_script.empty()?"none":automation_script.c_str(),
             continuous?"unlimited":std::getenv("HULK_FRAME_LIMIT"));
+        using PadMode=hulkpocket::HulkPadTrace::Mode;
+        const auto mode=pad_mode==1?PadMode::Record:pad_mode==2?PadMode::Replay:PadMode::Off;
+        const auto pad_path=pad_directory+"/pad-input.hpad";
+        if(mode!=PadMode::Off&&(pad_directory.empty()||!automation_script.empty()||!automation_frames))
+            throw std::invalid_argument("Pad trace requires a bounded run without a script");
+        hulkpocket::preview_host.trace.Configure(mode,pad_path,automation_frames);
+        hulkpocket::preview_host.SampleFrame(0);
+        if(mode!=PadMode::Off)
+            std::fprintf(stderr,"HULK PAD TRACE mode=%s\n",mode==PadMode::Record?"record":"replay");
         hulkpocket::preview_host.enabled.store(true);
         // Fault lines go straight to this file (the report pipe is lost when
         // the process dies) and the system crash handler then records a
@@ -227,7 +243,11 @@ extern "C" JNIEXPORT jint JNICALL Java_com_hulkpocket_diagnostic_GameActivity_na
         std::vector<std::string> args={"hulk-preview",d+"/default.xbe",m,"--execute-diagnostic","--disc-root",d,"--partition1-root",p};
         std::vector<char*> argv;for(auto& s:args)argv.push_back(s.data());argv.push_back(nullptr);
         result=HulkPreviewMain(int(args.size()),argv.data());
-    }catch(const std::exception&){result=5;}
+        hulkpocket::preview_host.trace.Save(pad_path);
+    }catch(const std::exception& error){
+        if(pad_mode) __android_log_print(ANDROID_LOG_ERROR,"HulkPocket","Pad run failed: %s",error.what());
+        result=5;
+    }
     if(hulkpocket::fault_note_fd>=0){close(hulkpocket::fault_note_fd);hulkpocket::fault_note_fd=-1;}
     alarm(0);hulkpocket::preview_host.enabled.store(false);running.store(false);return result;
 }
