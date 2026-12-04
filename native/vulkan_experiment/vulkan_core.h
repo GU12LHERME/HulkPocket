@@ -1132,7 +1132,9 @@ struct VulkanCore{
             if(p.rgba.size()!=size_t(p.width)*p.height*p.depth*4||p.rgba.size()>64ull*1024*1024-pixels.size())
                 throw std::invalid_argument("Decoded Vulkan mip chain exceeds bound");
             VkBufferImageCopy copy{};copy.bufferOffset=pixels.size();copy.imageSubresource={aspect,level,face,1};copy.imageExtent={p.width,p.height,p.depth};
-            copies.push_back(copy);pixels.insert(pixels.end(),p.rgba.begin(),p.rgba.end());
+            copies.push_back(copy);
+            if(faces==1&&desc.levels==1)pixels=std::move(p.rgba);
+            else pixels.insert(pixels.end(),p.rgba.begin(),p.rgba.end());
         }
         decode_timing.reset();
         {

@@ -21,6 +21,7 @@ struct TexturePixels {
 inline uint8_t ShadowKind(uint32_t format){
     switch(format){case 0x2a:case 0x2e:return 1;case 0x2c:case 0x30:return 2;default:return 0;}
 }
+inline void SwapColorChannels(uint8_t* dst,const uint8_t* src,size_t count);
 inline TexturePixels GuestTexture(uint32_t header,uint32_t palette=0,uint32_t level=0,uint32_t face=0){
     gpu::TextureDesc d{};
     if(!gpu::Describe(header,d)||!d.depth||(d.cube&&(d.linear||d.width!=d.height||d.depth!=1))||!d.width||!d.height||d.width>4096||d.height>4096)
@@ -30,6 +31,19 @@ inline TexturePixels GuestTexture(uint32_t header,uint32_t palette=0,uint32_t le
     if(fmt.host==gpu::Host::None||(fmt.depth&&(!ShadowKind(d.format)||d.cube||d.depth!=1||d.levels!=1||palette)))
         throw std::invalid_argument("Unsupported Xbox texture format");
     if(d.format==0x0b&&!palette)throw std::invalid_argument("Missing Xbox P8 palette");
+    // LIN_A8R8G8B8 already has the exact BGRA bytes emitted by the
+    // generic Texel decoder. Combine row unpacking and channel conversion.
+    // Match its validation and 64 MiB cap; other layouts use the reference.
+    if(d.format==0x12&&d.linear&&!d.cube&&d.depth==1&&d.levels==1&&!level&&!face&&
+       fmt.host==gpu::Host::BGRA8&&!fmt.depth&&!fmt.swizzled&&!fmt.compressed&&fmt.bits==32&&
+       d.pitch>=uint64_t(d.width)*4&&uint64_t(d.pitch)*d.height<=64ull*1024*1024){
+        const auto* src=gpu::CheckedGuestRange(d.data,uint64_t(d.pitch)*d.height);
+        const size_t row=size_t(d.width)*4;
+        std::vector<uint8_t> out(row*d.height);
+        if(d.pitch==row)SwapColorChannels(out.data(),src,size_t(d.width)*d.height);
+        else for(uint32_t y=0;y<d.height;++y)SwapColorChannels(out.data()+size_t(y)*row,src+size_t(y)*d.pitch,d.width);
+        return {d.width,d.height,std::move(out),1};
+    }
     std::vector<uint8_t> decoded;uint32_t pitch=0;
     gpu::DecodeGuestLevel(d,level,face,palette,decoded,pitch);
     d.width=std::max(1u,d.width>>level);d.height=std::max(1u,d.height>>level);d.depth=std::max(1u,d.depth>>level);

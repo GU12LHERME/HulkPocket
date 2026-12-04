@@ -245,6 +245,26 @@ int main(int argc,char** argv){
         memory.Commit(0x10000,0x10000);memory.Commit(0x80100000,0x10000);
         ScopedGuestMemory scope(memory);
         constexpr uint32_t tex=0x10000,vb=0x10100,ix=0x10200,rt=0x10300;
+        {
+            // Compare the fused linear conversion with the generic decoder
+            // on pitched rows, varied alpha and a non-vector-aligned width.
+            constexpr uint32_t linear=0x10400,width=37,height=3,pitch=192;
+            memory.Write32(linear,0x50000);memory.Write32(linear+4,0x105000);
+            memory.Write32(linear+12,0x00011221);
+            memory.Write32(linear+16,(width-1)|((height-1)<<12)|((pitch/64-1)<<24));
+            std::vector<uint8_t> source(pitch*height);
+            for(size_t i=0;i<source.size();++i)source[i]=uint8_t(i*13+7);
+            memory.Write(0x80105000,source.data(),source.size());
+            TextureDesc desc{};
+            if(!Describe(linear,desc)||desc.width!=width||desc.height!=height||desc.pitch!=pitch)
+                throw std::runtime_error("Invalid linear test fixture");
+            std::vector<uint8_t> expected;uint32_t decoded_pitch=0;
+            DecodeGuestLevel(desc,0,0,0,expected,decoded_pitch);
+            for(size_t i=0;i<expected.size();i+=4)std::swap(expected[i],expected[i+2]);
+            const auto actual=hulkpocket::vkexp::GuestTexture(linear);
+            if(decoded_pitch!=width*4||actual.width!=width||actual.height!=height||actual.rgba!=expected)
+                throw std::runtime_error("Fused linear texture conversion differs from reference");
+        }
         memory.Write32(tex,0x40000);memory.Write32(tex+4,0x100000);memory.Write32(tex+12,0x01110620);
         const uint32_t pixels[]={0xff4080ff,0xff4080ff,0xff4080ff,0xff4080ff};
         memory.Write(0x80100000,pixels,sizeof(pixels));
