@@ -830,6 +830,23 @@ int main(int argc,char** argv){
         if(f.descriptor_copies!=descriptor_copies||f.descriptor_copy_calls!=descriptor_calls)
             throw std::runtime_error("Unchanged idle descriptor slots recopied");
         Expect("reused descriptor slots",f.Pixel(32,32),{0,255,0,255});
+        // A-B-A binding changes must reuse the first immutable set, not
+        // rewrite it. Dynamic uniform/vertex slots remain independent.
+        const auto reuse_before=f.descriptor_set_reuses;
+        f.Draw(argv[1],false,false,false);
+        VkDescriptorImageInfo image{VK_NULL_HANDLE,f.textures[1].view,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        write.dstSet=f.set;write.dstBinding=2;write.descriptorCount=1;write.descriptorType=VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;write.pImageInfo=&image;
+        f.WriteDescriptor(write);
+        f.Draw(argv[1],false,false,false);
+        image.imageView=f.textures[0].view;f.WriteDescriptor(write);
+        const auto copies_before=f.descriptor_copies;
+        f.Draw(argv[1],false,false,true,false,nullptr,false,nullptr,false,true);
+        if(f.batch_descriptor_sets.size()!=2||f.descriptor_set_reuses!=reuse_before+1||f.descriptor_copies!=copies_before)
+            throw std::runtime_error("A-B-A immutable descriptor reuse failed");
+        f.FlushBatch();
+        if(!f.batch_descriptor_sets.empty())throw std::runtime_error("Descriptor batch lifetime not reset");
+        Expect("immutable descriptor distinct dynamic offsets",f.Pixel(32,32),{128,127,0,191});
         // Clear-only readback, interleaved draw/clear ordering and bounded
         // clear count: do not conflate cleared attachments with empty work.
         submits=f.queue_submissions;

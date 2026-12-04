@@ -219,13 +219,32 @@ struct VulkanCore{
     std::array<uint64_t,10> descriptor_revisions{};
     std::array<std::array<uint64_t,10>,BatchLimit> slot_descriptor_revisions{};
     uint64_t descriptor_copies=0,descriptor_copy_calls=0;
+    // Dynamic uniform offsets are independent of the descriptor set. Reuse
+    // exact image/sampler combinations within the current synchronous batch.
+    // Resource destruction always drains pending draws before recycling handles.
+    using DescriptorKey=std::array<uint64_t,8>;
+    DescriptorKey descriptor_key{};
+    std::map<DescriptorKey,unsigned> batch_descriptor_sets;
+    uint64_t descriptor_set_reuses=0,descriptor_set_misses=0,descriptor_base_writes=0,us_descriptor=0;
+    template<class Handle> static uint64_t DescriptorHandle(Handle handle){
+        static_assert(sizeof(Handle)<=sizeof(uint64_t));
+        uint64_t bits=0;std::memcpy(&bits,&handle,sizeof(handle));return bits;
+    }
+    void TrackDescriptor(const VkWriteDescriptorSet& wr){
+        if(wr.dstBinding>=2&&wr.dstBinding<6)
+            descriptor_key[wr.dstBinding-2]=DescriptorHandle(wr.pImageInfo->imageView);
+        else if(wr.dstBinding>=6&&wr.dstBinding<10)
+            descriptor_key[wr.dstBinding-2]=DescriptorHandle(wr.pImageInfo->sampler);
+    }
     const VkFormatProperties& FormatProperties(VkFormat format){
         auto [it,inserted]=context->format_properties.try_emplace(format);
         if(inserted)vkGetPhysicalDeviceFormatProperties(physical,format,&it->second);
         return it->second;
     }
     void WriteDescriptor(const VkWriteDescriptorSet& wr){
+        ScopedUs timing{us_descriptor};
         vkUpdateDescriptorSets(dev,1,&wr,0,nullptr);
+        TrackDescriptor(wr);++descriptor_base_writes;
         ++descriptor_revisions.at(wr.dstBinding);
         if(wr.dstBinding>=2&&wr.dstBinding<6)sampled_color_serial[wr.dstBinding-2]=0;
     }
@@ -376,6 +395,7 @@ struct VulkanCore{
         Submit(kind);
         if(draws)++draw_batches;
         pending_draws=pending_clears=pending_color_copies=0;
+        batch_descriptor_sets.clear();
     }
     void Begin(){
         FlushBatch();
@@ -535,6 +555,7 @@ struct VulkanCore{
         }
         vkUpdateDescriptorSets(dev,writes.size(),writes.data(),0,nullptr);
         descriptor_revisions.fill(1);
+        for(const auto& wr:writes)TrackDescriptor(wr);
     }
     // Independent same-extent depth attachments, modeled after SCDA's
     // per-address targets. Keep parked images alive until destruction.
@@ -1366,25 +1387,35 @@ struct VulkanCore{
         const float blend_constants[]={float((argb>>16)&255)/255.f,float((argb>>8)&255)/255.f,
                                        float(argb&255)/255.f,float(argb>>24)/255.f};
         vkCmdSetBlendConstants(cmd,blend_constants);
-        // Snapshot the current bindings into this slot's set. A slot is reused
-        // only after FlushBatch's synchronous submit, so its set is idle here,
-        // and later rebinds of `set` never alter draws already recorded.
+        // A recorded set is immutable until the fence. Equal combinations
+        // can share it, while each draw retains its own dynamic offsets.
+        unsigned descriptor_slot=slot;
         {
+            ScopedUs timing{us_descriptor};
+            bool reused=false;
+            if(merge_passes){
+                auto [it,inserted]=batch_descriptor_sets.try_emplace(descriptor_key,slot);
+                descriptor_slot=it->second;reused=!inserted;
+            }
+            if(reused)++descriptor_set_reuses;
+            else{
+            ++descriptor_set_misses;
             std::array<VkCopyDescriptorSet,10> copies{};
             uint32_t count=0;
-            auto& revisions=slot_descriptor_revisions[slot];
+            auto& revisions=slot_descriptor_revisions[descriptor_slot];
             for(uint32_t i=0;i<10;++i){
                 if(revisions[i]==descriptor_revisions[i])continue;
                 auto& c=copies[count++];c.sType=VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET;
-                c.srcSet=set;c.srcBinding=i;c.dstSet=slot_sets[slot];c.dstBinding=i;c.descriptorCount=1;
+                c.srcSet=set;c.srcBinding=i;c.dstSet=slot_sets[descriptor_slot];c.dstBinding=i;c.descriptorCount=1;
             }
             if(count){
                 vkUpdateDescriptorSets(dev,0,nullptr,count,copies.data());
                 revisions=descriptor_revisions;
                 descriptor_copies+=count;++descriptor_copy_calls;
             }
+            }
         }
-        vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,pipeline_layout,0,1,&slot_sets[slot],2,offsets);
+        vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,pipeline_layout,0,1,&slot_sets[descriptor_slot],2,offsets);
         if(!guest){VkDeviceSize offset=0;vkCmdBindVertexBuffers(cmd,0,1,&draw_verts.b,&offset);}
         if(guest){
             std::array<VkBuffer,16> buffers{};buffers.fill(draw_verts.b);
