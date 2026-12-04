@@ -107,7 +107,7 @@ public:
                         if(line.starts_with("HULK SWAPCHAIN ")||line.starts_with("HULK PIPELINE CACHE ")||line.starts_with("HULK REVISION ")||line.starts_with("HULK GUEST PROFILE ")||line.starts_with("HULK SESSION ")||line.starts_with("HULK VULKAN OPTIONS ")||line.starts_with("HULK RENDERER ")||line.starts_with("HULK OBSERVERS ")||line.starts_with("HULK AUTOMATION ")||line.starts_with("HULK VBLANK ")||line.starts_with("D3D TEXTURE DECODE ")||line.starts_with("Guest stopped:")||
                            line.starts_with("D3D VULKAN DRAW FAILURE")||line.starts_with("D3D LIVE PUSH FAILURE")||
                            line.starts_with("D3D DECLARATION ")||line.starts_with("D3D TWO-SIDED PROGRAM ")||line.starts_with("D3D COPYRECTS ")||line.starts_with("D3D PIXEL SHADER ")||line.starts_with("D3D SAMPLER ")||line.starts_with("D3D FIXED STAGE ")||line.starts_with("HULK DISPLAY ")||line.starts_with("HULK FPS60 ")||
-                           line.starts_with("HULK AAUDIO SUMMARY")||line.starts_with("HULK AUDIO SUMMARY")||
+                           line.starts_with("HULK AAUDIO STARTUP ")||line.starts_with("HULK AAUDIO SUMMARY")||line.starts_with("HULK AUDIO SUMMARY")||
                            (line.starts_with("D3D LIGHT ")&&(!line.starts_with("D3D LIGHT OBSERVE")||line.ends_with("accepted=0")))||
                            line.starts_with("HULK CRT MATH ")||
                            line.starts_with("D3D PACKED NORMAL ")||line.starts_with("D3D INVALID POSITION")||line.starts_with("D3D UNTEXTURED DIFFUSE ")||

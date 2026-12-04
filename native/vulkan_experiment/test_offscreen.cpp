@@ -21,7 +21,7 @@ int main(int argc,char** argv){
             data[16]^=1;data[0]=64;if(ValidPipelineCache(data,props))throw std::runtime_error("Truncated pipeline header accepted");
             data[0]=32;data.resize(31);if(ValidPipelineCache(data,props))throw std::runtime_error("Short pipeline cache accepted");
             data.resize(64);
-            auto path=std::filesystem::temp_directory_path()/("hulk-pipeline-regression-"+std::to_string(getpid()));
+            auto path=std::filesystem::current_path()/("hulk-pipeline-regression-"+std::to_string(getpid()));
             struct Cleanup {std::filesystem::path path;~Cleanup(){std::error_code ec;std::filesystem::remove(path,ec);}} cleanup{path};
             if(!WritePipelineCache(path.string(),data)||ReadPipelineCache(path.string(),props)!=data)
                 throw std::runtime_error("Pipeline cache disk roundtrip failed");

@@ -7,6 +7,7 @@
 #include <aaudio/AAudio.h>
 #include <dlfcn.h>
 #include <cstdio>
+#include <chrono>
 #include "hulk_audio_queue.h"
 
 namespace hulkpocket {
@@ -77,12 +78,19 @@ public:
         if(result!=AAUDIO_OK||!b){std::fprintf(stderr,"HULK AAUDIO builder failed=%d\n",int(result));return false;}
         direction(b,AAUDIO_DIRECTION_OUTPUT);format(b,AAUDIO_FORMAT_PCM_I16);channels(b,2);rate(b,48000);
         callback(b,Feed,this);errorcb(b,Error,this);
+        const auto open_begin=std::chrono::steady_clock::now();
         result=open(b,&stream_);destroy(b);
+        const auto open_us=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-open_begin).count();
         if(result!=AAUDIO_OK||!stream_){std::fprintf(stderr,"HULK AAUDIO open failed=%d\n",int(result));return false;}
         if(getrate(stream_)!=48000||getchannels(stream_)!=2||getformat(stream_)!=AAUDIO_FORMAT_PCM_I16){
             std::fprintf(stderr,"HULK AAUDIO incompatible negotiated format; retaining PCM capture\n");return false;
         }
+        const auto queued_before=queue.Queued();const auto underrun_before=queue.Underrun();
+        const auto start_begin=std::chrono::steady_clock::now();
         result=start(stream_);
+        const auto start_us=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-start_begin).count();
+        std::fprintf(stderr,"HULK AAUDIO STARTUP open_us=%lld start_us=%lld queued_before=%zu queued_after=%zu underrun_before=%u underrun_after=%u\n",
+            static_cast<long long>(open_us),static_cast<long long>(start_us),queued_before,queue.Queued(),underrun_before,queue.Underrun());
         if(result!=AAUDIO_OK){std::fprintf(stderr,"HULK AAUDIO start failed=%d\n",int(result));return false;}
         started_=true;
         std::fprintf(stderr,"HULK AAUDIO START requested: 48000 Hz stereo PCM16, 30ms prebuffer\n");

@@ -376,6 +376,11 @@ def cmd_summary(a) -> int:
     return 0
 
 
+def cmd_report(a) -> int:
+    print(json.dumps(summarize(pathlib.Path(a.file).read_text(encoding="utf-8",errors="replace")),indent=1))
+    return 0
+
+
 def cmd_compare(a) -> int:
     first = load_run(a.a) if a.a else load_run(None, -2)
     second = load_run(a.b) if a.b else load_run(None, -1)
@@ -419,6 +424,14 @@ def self_test() -> None:
     lines = compare(s, b)
     assert any(l.startswith("presents") and "(+69)" in l for l in lines)
     assert any(l.startswith("stop") and "(changed)" in l for l in lines)
+    heavy="D3D PERF frames=60 draws=500 frame_ms=36 replay_ms=10 session_intervals=59"
+    light="D3D PERF frames=60 draws=30 frame_ms=33 session_intervals=119"
+    latest="D3D PERF frames=60 draws=510 frame_ms=34 replay_ms=8 session_intervals=179 vk_present_frames=120"
+    report2="\n".join(["HULK REVISION apk="+"a"*40+" guest_opt=O3 module_sha256="+"b"*64,heavy,light,latest,latest])
+    s2=summarize(report2)
+    assert s2["perf_windows_retained"]==3 and s2["heavy_windows_retained"]==2
+    assert s2["heavy_frame_ms"]==35 and s2["heavy_replay_ms"]==9
+    assert s2["guest_opt"]=="O3" and s2["module_sha256"]=="b"*64 and s2["vk_present_frames"]==120
     print("rp6 report parsing tests passed")
 
 
@@ -447,6 +460,7 @@ def main() -> int:
     r.add_argument("--min-free-gb", type=float, default=5)
     r.add_argument("--no-compare", action="store_true")
     s = sub.add_parser("summary"); s.add_argument("run", nargs="?")
+    report = sub.add_parser("report"); report.add_argument("file")
     cp = sub.add_parser("compare"); cp.add_argument("a", nargs="?"); cp.add_argument("b", nargs="?")
     x = sub.add_parser("pull-xbe"); x.add_argument("--out", default=str(ROOT / "game-data"))
     a = p.parse_args()
@@ -454,7 +468,7 @@ def main() -> int:
         self_test()
         return 0
     handlers = {"status": cmd_status, "connect": cmd_connect, "install": cmd_install, "run": cmd_run,
-                "summary": cmd_summary, "compare": cmd_compare, "pull-xbe": cmd_pull_xbe}
+                "summary": cmd_summary, "report": cmd_report, "compare": cmd_compare, "pull-xbe": cmd_pull_xbe}
     if a.cmd not in handlers:
         p.print_help()
         return 1
