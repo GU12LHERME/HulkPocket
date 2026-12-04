@@ -33,6 +33,35 @@ int main(int argc,char** argv){
             aux.ClearFrame(0xf0,0xff654321,1,0);
             Expect("shared context survives main destruction",aux.Pixel(0,0),{101,67,33,255});
         }
+        {
+            Fixture f;f.Init(32,32);
+            std::vector<uint32_t> a(32*33,0xff123456),b(32*33,0xffabcdef);
+            auto bytes=[](const auto& x){return reinterpret_cast<const uint8_t*>(x.data());};
+            auto submits=f.queue_submissions;
+            f.RestoreColor(bytes(a),33*4);
+            if(f.queue_submissions!=submits+1)throw std::runtime_error("Restore split clear and upload");
+            Expect("auxiliary first restore",f.Pixel(0,0),{18,52,86,255});
+            submits=f.queue_submissions;f.ReplaceColor(bytes(a),33*4);
+            if(f.queue_submissions!=submits||f.restore_noops!=1)throw std::runtime_error("Exact restore submitted");
+            f.SwitchAuxColor(1,33*4,2,33*4,bytes(b));
+            if(f.frame_valid)throw std::runtime_error("Unknown backing marked valid");
+            f.RestoreColor(bytes(b),33*4);
+            Expect("auxiliary second restore",f.Pixel(0,0),{171,205,239,255});
+            submits=f.queue_submissions;
+            a[32]=0; // padding must not invalidate the visible image
+            f.SwitchAuxColor(2,33*4,1,33*4,bytes(a));
+            if(!f.frame_valid||f.queue_submissions!=submits||f.aux_color_reuses!=1)throw std::runtime_error("Parked backing not reused");
+            Expect("parked auxiliary first color",f.Pixel(0,0),{18,52,86,255});
+            b[0]=0xffa04020;
+            f.SwitchAuxColor(1,33*4,2,33*4,bytes(b));
+            if(f.frame_valid||f.aux_color_cpu_changes!=1)throw std::runtime_error("Parked CPU write ignored");
+            f.RestoreColor(bytes(b),33*4);
+            Expect("parked CPU write restored",f.Pixel(0,0),{160,64,32,255});
+            b[0]=0xff010203;f.VerifyAuxColor(bytes(b),33*4);
+            if(f.frame_valid||f.aux_color_cpu_changes!=2)throw std::runtime_error("Re-entry CPU write ignored");
+            f.RestoreColor(bytes(b),33*4);
+            Expect("re-entry CPU write restored",f.Pixel(0,0),{1,2,3,255});
+        }
         { Fixture f;f.Init();
         f.Draw(argv[1],false,false,false);Expect("diffuse center",f.Pixel(32,32),{0,255,0,255});Expect("outside triangle",f.Pixel(0,0),{0,0,0,255});
         f.Draw(argv[1],false,false,true);Expect("alpha blend",f.Pixel(32,32),{128,0,127,191});

@@ -155,7 +155,9 @@ def summarize(report: str, extra: dict | None = None) -> dict:
                     "vk_total_pipeline_binds", "t_total_fence_wait_ms", "vk_cpu_to_gpu_bytes", "vk_gpu_to_cpu_bytes",
                     "vk_transient_decodes", "vk_gpu_timed_submits", "vk_gpu_timestamp_errors", "t_gpu_execution_ms",
                     "vk_submit_batch", "vk_submit_color_read", "vk_submit_depth_read", "vk_submit_texture",
-                    "vk_submit_color_copy", "vk_submit_depth_copy", "vk_submit_restore", "vk_submit_init"):
+                    "vk_submit_color_copy", "vk_submit_depth_copy", "vk_submit_restore", "vk_submit_init",
+                    "vk_aux_color_reuses", "vk_aux_color_misses", "vk_aux_color_cpu_changes", "vk_restore_noops",
+                    "vk_parked_color_host_bytes"):
             if key in fields:
                 try:
                     s[key] = float(fields[key])

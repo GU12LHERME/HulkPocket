@@ -148,6 +148,12 @@ struct VulkanCore{
     bool HasPendingCommands()const{return pending_draws||pending_clears;}
     uint64_t queue_submissions=0,draw_batches=0;
     Image target,depth;
+    // One extra color backing per auxiliary extent: the two blur surfaces
+    // can alternate without duplicating descriptors, depth or texture caches.
+    struct AuxColorSlot {Image image;VkFramebuffer fb{};uint32_t address=0,pitch=0;uint64_t serial=0;std::vector<uint8_t> rgba;};
+    AuxColorSlot parked_color;
+    std::vector<uint8_t> aux_color_scratch;
+    uint64_t aux_color_reuses=0,aux_color_misses=0,aux_color_cpu_changes=0,restore_noops=0;
     static constexpr unsigned DepthSlots=4;
     std::array<Image,DepthSlots> parked_depth{};
     unsigned active_depth_slot=0;
@@ -291,6 +297,8 @@ struct VulkanCore{
             if(sampler)vkDestroySampler(dev,sampler,nullptr);
             for(auto& entry:texture_cache)Destroy(entry->image);
             if(fb)vkDestroyFramebuffer(dev,fb,nullptr);
+            if(parked_color.fb)vkDestroyFramebuffer(dev,parked_color.fb,nullptr);
+            Destroy(parked_color.image);
             if(load_pass)vkDestroyRenderPass(dev,load_pass,nullptr);
             if(pass)vkDestroyRenderPass(dev,pass,nullptr);
             Destroy(target);for(auto& t:textures)Destroy(t);Destroy(depth);
@@ -1137,6 +1145,56 @@ struct VulkanCore{
         // Keep command recording bounded even for clear-only guest frames.
         if(++pending_clears==BatchLimit)FlushBatch();
     }
+    // Compare visible channels only; row padding belongs to guest memory.
+    static bool SameColorBytes(const uint8_t* bgra,uint32_t pitch,const uint8_t* rgba,uint32_t w,uint32_t h){
+        for(uint32_t y=0;y<h;++y){
+            const auto* a=bgra+size_t(y)*pitch;const auto* b=rgba+size_t(y)*w*4;
+            for(uint32_t x=0;x<w;++x){
+                uint32_t guest,host;std::memcpy(&guest,a+x*4,4);std::memcpy(&host,b+x*4,4);
+                const uint32_t swapped=(host&0xff00ff00u)|((host&0xffu)<<16)|((host>>16)&0xffu);
+                if(guest!=swapped)return false;
+            }
+        }
+        return true;
+    }
+    // Called only for color-only auxiliary cores, after StoreAux has made
+    // the previous backing visible to the guest and all draws have finished.
+    // An exact byte comparison is mandatory: guest stores are not trapped.
+    void SwitchAuxColor(uint32_t old_address,uint32_t old_pitch,uint32_t address,uint32_t pitch,const uint8_t* guest){
+        if(!guest||pitch<uint64_t(W)*4||active_depth_slot||std::any_of(parked_depth.begin(),parked_depth.end(),[](const Image& i){return bool(i.image);}))
+            throw std::invalid_argument("Invalid auxiliary color switch");
+        FlushBatch();
+        const bool old_valid=frame_valid&&readback_valid&&color_serial&&old_pitch>=uint64_t(W)*4;
+        if(old_valid){
+            const auto* bytes=static_cast<const uint8_t*>(readback.data);
+            aux_color_scratch.assign(bytes,bytes+size_t(W)*H*4);
+        }else aux_color_scratch.clear();
+        const bool known=parked_color.serial&&parked_color.address==address&&parked_color.pitch==pitch;
+        const bool reuse=known&&SameColorBytes(guest,pitch,parked_color.rgba.data(),W,H);
+        if(!parked_color.image.image){
+            CreateImage(parked_color.image,W,H,VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+            VkImageView views[]={parked_color.image.view,depth.view};
+            VkFramebufferCreateInfo fi{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+            fi.renderPass=pass;fi.attachmentCount=2;fi.pAttachments=views;fi.width=W;fi.height=H;fi.layers=1;
+            Check(vkCreateFramebuffer(dev,&fi,nullptr,&parked_color.fb),"parked auxiliary framebuffer");
+        }
+        if(reuse)std::memcpy(readback.data,parked_color.rgba.data(),size_t(W)*H*4);
+        const uint64_t incoming_serial=reuse?parked_color.serial:0;
+        parked_color.address=old_address;parked_color.pitch=old_pitch;
+        parked_color.serial=old_valid?color_serial:0;
+        parked_color.rgba.swap(aux_color_scratch);
+        std::swap(target,parked_color.image);std::swap(fb,parked_color.fb);
+        frame_valid=readback_valid=reuse;color_serial=incoming_serial;
+        if(reuse)++aux_color_reuses;
+        else{++aux_color_misses;if(known)++aux_color_cpu_changes;}
+    }
+    // On re-entry to an unchanged logical backing, validate even if it
+    // never had to move into the parked slot.
+    void VerifyAuxColor(const uint8_t* guest,uint32_t pitch){
+        if(frame_valid&&readback_valid&&!SameColorBytes(guest,pitch,static_cast<const uint8_t*>(readback.data),W,H)){
+            frame_valid=readback_valid=false;color_serial=0;++aux_color_cpu_changes;
+        }
+    }
     void RestoreColor(const uint8_t* bgra,uint32_t pitch){
         if(!bgra||pitch<uint64_t(W)*4||frame_valid)throw std::invalid_argument("Invalid Vulkan restored color");
         ClearFrame(0xf3,0,1,0);
@@ -1145,20 +1203,26 @@ struct VulkanCore{
     // Update the color image without discarding existing depth/stencil.
     void ReplaceColor(const uint8_t* bgra,uint32_t pitch){
         if(!bgra||pitch<uint64_t(W)*4||!frame_valid)throw std::invalid_argument("Invalid Vulkan color replacement");
+        if(merge_passes&&readback_valid&&SameColorBytes(bgra,pitch,static_cast<const uint8_t*>(readback.data),W,H)){
+            FlushBatch();++restore_noops;return;
+        }
         EnsureBuffer(staging,VkDeviceSize(W)*H*4,VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
         auto* dst=static_cast<uint8_t*>(staging.data);
         for(uint32_t y=0;y<H;++y)for(uint32_t x=0;x<W;++x){
             auto* p=bgra+size_t(y)*pitch+x*4;auto* q=dst+(size_t(y)*W+x)*4;
             q[0]=p[2];q[1]=p[1];q[2]=p[0];q[3]=p[3];
         }
-        Begin();
+        // Append the restore after pending clears/draws instead of forcing
+        // a separate clear-only submission. Staging is not used by draws.
+        if(merge_passes&&HasPendingCommands())EndPass();else Begin();
         Transition(target.image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                    VK_ACCESS_TRANSFER_READ_BIT,VK_ACCESS_TRANSFER_WRITE_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT);
         VkBufferImageCopy copy{};copy.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};copy.imageExtent={W,H,1};
         vkCmdCopyBufferToImage(cmd,staging.b,target.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&copy);
         Transition(target.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                    VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_TRANSFER_READ_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT);
-        Submit(SubmitKind::Restore);cpu_to_gpu_bytes+=uint64_t(W)*H*4;
+        if(HasPendingCommands())FlushBatch(SubmitKind::Restore);else Submit(SubmitKind::Restore);
+        cpu_to_gpu_bytes+=uint64_t(W)*H*4;
         std::memcpy(readback.data,staging.data,size_t(W)*H*4);readback_valid=true;ColorChanged();
     }
     void Draw(const std::filesystem::path& root,bool packed,bool textured,bool blend,bool multi=false,const gpu::State* state=nullptr,bool second=false,const gpu::Assembled* guest=nullptr,bool dynamic=false,bool preserve=false,bool guest_viewport=false){

@@ -96,7 +96,8 @@ class VulkanBridgeBackend final:public gpu::Backend {
         if(DepthOverlap(d.data,bytes)||(target_.header&&Overlap(d.data,bytes,address_,uint64_t(pitch_)*core_.H)))
             throw std::logic_error("Vulkan auxiliary target aliases main color or depth");
         auto& a=aux_[{d.width,d.height}];
-        if(active_aux_!=&a){
+        const bool reenter=active_aux_!=&a;
+        if(reenter){
             SettleAux();
             // Effects sample the main frame through guest memory.
             if(target_.header&&core_.frame_valid)Writeback();
@@ -106,9 +107,11 @@ class VulkanBridgeBackend final:public gpu::Backend {
         if(!a.core){a.core=std::make_unique<VulkanCore>();a.core->merge_passes=shared_device_;a.core->Init(d.width,d.height,shared_device_?core_.context:nullptr);}
         if(a.target.header!=s.header||a.address!=d.data||a.pitch!=d.pitch){
             StoreAux(a);
-            a.core->FlushBatch();a.core->frame_valid=false;a.core->readback_valid=false;
+            if(shared_device_&&a.target.header)
+                a.core->SwitchAuxColor(a.address,a.pitch,d.data,d.pitch,gpu::CheckedGuestRange(d.data,bytes));
+            else{a.core->FlushBatch();a.core->frame_valid=false;a.core->readback_valid=false;}
             a.target=s;a.address=d.data;a.pitch=d.pitch;
-        }
+        }else if(shared_device_&&reenter)a.core->VerifyAuxColor(gpu::CheckedGuestRange(d.data,bytes),d.pitch);
         active_aux_=&a;
         return a;
     }
@@ -475,6 +478,7 @@ public:
         uint64_t passes=0,pass_reuses=0,binds=0,fence_us=0;
         uint64_t upload_bytes=0,read_bytes=0,timed=0,time_errors=0,transient_decodes=0;
         double gpu_ns=0;
+        uint64_t parked_reuses=0,parked_misses=0,parked_cpu_changes=0,restore_noops=0,parked_host_bytes=0;
         std::array<uint64_t,size_t(VulkanCore::SubmitKind::Count)> kinds{};
         std::set<const VulkanDeviceContext*> devices;
         auto collect=[&](const VulkanCore& c){
@@ -488,6 +492,8 @@ public:
             passes+=c.render_pass_begins;pass_reuses+=c.render_pass_reuses;binds+=c.pipeline_binds;fence_us+=c.us_fence_wait;
             upload_bytes+=c.cpu_to_gpu_bytes;read_bytes+=c.gpu_to_cpu_bytes;timed+=c.gpu_timed_submits;time_errors+=c.gpu_timestamp_errors;
             transient_decodes+=c.transient_texture_decodes;gpu_ns+=c.gpu_execution_ns;
+            parked_reuses+=c.aux_color_reuses;parked_misses+=c.aux_color_misses;parked_cpu_changes+=c.aux_color_cpu_changes;restore_noops+=c.restore_noops;
+            parked_host_bytes+=c.parked_color.rgba.capacity()+c.aux_color_scratch.capacity();
             for(size_t i=0;i<kinds.size();++i)kinds[i]+=c.submit_kinds[i];
         };
         collect(core_);
@@ -503,7 +509,8 @@ public:
             " vk_total_buffer_mb=%.1f vk_total_image_req_mb=%.1f vk_total_image_reserved_mb=%.1f vk_total_image_blocks=%llu"
             " vk_total_texture_host_mb=%.1f vk_total_texture_entries=%llu vk_total_descriptor_copies=%llu vk_total_descriptor_copy_calls=%llu vk_devices=%zu vk_gpu_color_copies=%llu vk_gpu_color_reuses=%llu vk_gpu_color_bytes=%llu vk_gpu_color_guest_mismatches=%llu vk_color_mirror_bytes=%llu vk_total_render_passes=%llu vk_total_pass_reuses=%llu vk_total_pipeline_binds=%llu t_total_fence_wait_ms=%.1f"
             " vk_submit_batch=%llu vk_submit_color_read=%llu vk_submit_depth_read=%llu vk_submit_texture=%llu vk_submit_color_copy=%llu vk_submit_depth_copy=%llu vk_submit_restore=%llu vk_submit_init=%llu"
-            " vk_cpu_to_gpu_bytes=%llu vk_gpu_to_cpu_bytes=%llu vk_transient_decodes=%llu vk_gpu_timed_submits=%llu vk_gpu_timestamp_errors=%llu t_gpu_execution_ms=%.3f",
+            " vk_cpu_to_gpu_bytes=%llu vk_gpu_to_cpu_bytes=%llu vk_transient_decodes=%llu vk_gpu_timed_submits=%llu vk_gpu_timestamp_errors=%llu t_gpu_execution_ms=%.3f"
+            " vk_aux_color_reuses=%llu vk_aux_color_misses=%llu vk_aux_color_cpu_changes=%llu vk_restore_noops=%llu vk_parked_color_host_bytes=%llu",
             (unsigned long long)core_.queue_submissions,(unsigned long long)core_.draw_batches,
             core_.shaders.Compiled(),core_.shaders.Hits(),core_.shaders.Evicted(),
             (unsigned long long)core_.pipeline_creates,(unsigned long long)core_.pipeline_hits,
@@ -525,7 +532,9 @@ public:
              (unsigned long long)kinds[0],(unsigned long long)kinds[1],(unsigned long long)kinds[2],(unsigned long long)kinds[3],
              (unsigned long long)kinds[4],(unsigned long long)kinds[5],(unsigned long long)kinds[6],(unsigned long long)kinds[7],
              (unsigned long long)upload_bytes,(unsigned long long)read_bytes,(unsigned long long)transient_decodes,
-             (unsigned long long)timed,(unsigned long long)time_errors,timed?gpu_ns/1000000.0:-1.0);
+             (unsigned long long)timed,(unsigned long long)time_errors,timed?gpu_ns/1000000.0:-1.0,
+             (unsigned long long)parked_reuses,(unsigned long long)parked_misses,(unsigned long long)parked_cpu_changes,
+             (unsigned long long)restore_noops,(unsigned long long)parked_host_bytes);
         return line;
     }
     std::array<uint8_t,4> ReadPixel(uint32_t x,uint32_t y){if(!core_.frame_valid||x>=core_.W||y>=core_.H)throw std::out_of_range("Invalid Vulkan pixel read");return core_.Pixel(x,y);}
