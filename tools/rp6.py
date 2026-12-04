@@ -18,6 +18,9 @@ ceiling, minimum free disk space; any limit force-stops the app and is recorded.
 from __future__ import annotations
 
 import argparse
+import collections
+import hashlib
+import xml.etree.ElementTree as ET
 import datetime as dt
 import json
 import os
@@ -187,7 +190,8 @@ def summarize(report: str, extra: dict | None = None) -> dict:
                     "vk_present_fallbacks", "vk_present_unavailable", "vk_present_acquire_us", "vk_present_queue_us", "vk_present_wait_us", "vk_present_composed", "present_thread_cpu_ms",
                     "vk_image_live_bytes", "vk_image_free_bytes", "vk_image_largest_free_bytes", "vk_image_freed_bytes",
                     "vk_image_released_bytes", "vk_image_free_ranges", "vk_image_allocations", "vk_image_frees",
-                    "vk_image_pool_reuses", "vk_image_blocks_created", "vk_image_blocks_released"):
+                    "vk_image_pool_reuses", "vk_image_blocks_created", "vk_image_blocks_released", "vk_texture_version_groups",
+                    "vk_texture_max_versions", "vk_texture_extra_version_bytes"):
             if key in fields:
                 try:
                     s[key] = float(fields[key])
@@ -380,6 +384,82 @@ def cmd_summary(a) -> int:
     return 0
 
 
+def cmd_profile(a) -> int:
+    """Rootless native instruction sampling of the manually running game."""
+    serial = pick_device(a.serial)
+    if not 5 <= a.duration <= 120:
+        raise Rp6Error("profile duration must be 5..120 seconds")
+    pid = shell(f"pidof {PKG}:game", serial)
+    if not pid.isdigit():
+        raise Rp6Error("start gameplay manually first; expected one :game PID")
+    prefs_xml = adb("exec-out", "run-as", PKG, "cat", "shared_prefs/PreviewLauncherActivity.xml", serial=serial)
+    try:
+        prefs = {x.get("name"): x.text or "" for x in ET.fromstring(prefs_xml)}
+    except ET.ParseError as exc:
+        raise Rp6Error("cannot read installed module metadata") from exc
+    rev, opt, digest, module = (prefs.get(k, "") for k in ("moduleRevision", "moduleGuestOpt", "moduleSha", "module"))
+    if rev != git_revision() or opt not in ("O2", "O3") or not re.fullmatch(r"[0-9a-f]{64}", digest) or not re.fullmatch(r"module-[0-9a-f-]{36}", module):
+        raise Rp6Error("installed module/revision does not match this checkout")
+    actual = shell(f"run-as {PKG} sha256sum files/{module}", serial, check=True, timeout=120).split()
+    if not actual or actual[0] != digest:
+        raise Rp6Error("installed module digest mismatch")
+    symbols = ROOT / "build" / ("pc-module" if opt == "O2" else "pc-module-o3") / "private-symbols" / (rev + "-" + digest[:16])
+    elf = symbols / "libhulk-code.so"
+    if not elf.is_file():
+        raise Rp6Error("matching private ELF missing; rebuild module with --profile-symbols")
+    with elf.open("rb") as file:
+        if hashlib.file_digest(file, "sha256").hexdigest() != digest:
+            raise Rp6Error("private ELF digest mismatch")
+    scripts = pathlib.Path(a.simpleperf_dir).resolve()
+    for name in ("app_profiler.py", "binary_cache_builder.py", "simpleperf_report_lib.py"):
+        if not (scripts / name).is_file():
+            raise Rp6Error("invalid NDK simpleperf directory: " + name)
+    out = ROOT / "build" / "rp6-profiles" / (dt.datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + rev[:8] + "-" + opt)
+    out.mkdir(parents=True, exist_ok=False)
+    env = dict(os.environ, ANDROID_SERIAL=serial)
+    def run_script(name, *args):
+        result = subprocess.run([sys.executable, str(scripts / name), *map(str, args)], cwd=out, env=env, timeout=a.duration+180)
+        if result.returncode:
+            raise Rp6Error(f"{name} failed; see private directory {out}")
+    print(f"Profiling :game PID {pid}, {opt}, revision {rev[:8]} (no root)")
+    run_script("app_profiler.py", "-p", PKG, "--disable_adb_root", "-nb",
+               "-r", f"-e task-clock:u -f 99 --duration {a.duration}")
+    if shell(f"pidof {PKG}:game", serial) != pid:
+        raise Rp6Error("game process changed during recording; do not compare")
+    run_script("binary_cache_builder.py", "-i", "perf.data", "-lib", symbols, "--disable_adb_root")
+    sys.path.insert(0, str(scripts))
+    from simpleperf_report_lib import ReportLib
+    lib = ReportLib()
+    lib.SetRecordFile(str(out / "perf.data"))
+    lib.SetSymfs(str(out / "binary_cache"))
+    threads, functions, events = collections.Counter(), collections.Counter(), collections.Counter()
+    samples = 0
+    try:
+        while (sample := lib.GetNextSample()) is not None:
+            if sample.pid != int(pid):
+                continue
+            symbol = lib.GetSymbolOfCurrentSample()
+            event = lib.GetEventOfCurrentSample()
+            period = int(sample.period)
+            events[str(event.name)] += period
+            threads[(int(sample.tid), str(sample.thread_comm))] += period
+            functions[(str(symbol.dso_name), str(symbol.symbol_name))] += period
+            samples += 1
+    finally:
+        lib.Close()
+    if not samples:
+        raise Rp6Error("no samples from :game; device permission or target selection prevented profiling")
+    total = sum(functions.values())
+    report = {"revision": rev, "guest_opt": opt, "module_sha256": digest, "pid": int(pid),
+              "samples": samples, "event_periods": dict(events),
+              "threads": [{"tid": k[0], "thread": k[1], "period": v} for k,v in threads.most_common()],
+              "hotspots": [{"dso": k[0], "symbol": k[1], "period": v, "percent": 100*v/total if total else 0}
+                           for k,v in functions.most_common(80)]}
+    (out / "hotspots.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+    print(f"Private CPU sample summary: {out / 'hotspots.json'}")
+    return 0
+
+
 def cmd_report(a) -> int:
     print(json.dumps(summarize(pathlib.Path(a.file).read_text(encoding="utf-8",errors="replace")),indent=1))
     return 0
@@ -465,6 +545,7 @@ def main() -> int:
     r.add_argument("--no-compare", action="store_true")
     s = sub.add_parser("summary"); s.add_argument("run", nargs="?")
     report = sub.add_parser("report"); report.add_argument("file")
+    profile = sub.add_parser("profile"); profile.add_argument("--simpleperf-dir",required=True); profile.add_argument("--duration",type=int,default=30)
     cp = sub.add_parser("compare"); cp.add_argument("a", nargs="?"); cp.add_argument("b", nargs="?")
     x = sub.add_parser("pull-xbe"); x.add_argument("--out", default=str(ROOT / "game-data"))
     a = p.parse_args()
@@ -472,7 +553,7 @@ def main() -> int:
         self_test()
         return 0
     handlers = {"status": cmd_status, "connect": cmd_connect, "install": cmd_install, "run": cmd_run,
-                "summary": cmd_summary, "report": cmd_report, "compare": cmd_compare, "pull-xbe": cmd_pull_xbe}
+                "summary": cmd_summary, "report": cmd_report, "profile": cmd_profile, "compare": cmd_compare, "pull-xbe": cmd_pull_xbe}
     if a.cmd not in handlers:
         p.print_help()
         return 1

@@ -493,7 +493,14 @@ public:
         std::array<uint64_t,size_t(VulkanCore::SubmitKind::Count)> kinds{};
         std::array<uint64_t,size_t(VulkanCore::ReadReason::Count)> read_reasons{},hit_reasons{};
         std::set<const VulkanDeviceContext*> devices;
+        uint64_t version_groups=0,max_versions=0,extra_version_bytes=0;
         auto collect=[&](const VulkanCore& c){
+            for(auto i=c.texture_index.begin();i!=c.texture_index.end();){
+                const auto last=c.texture_index.upper_bound(i->first);uint64_t count=0,bytes=0,largest=0;
+                for(;i!=last;++i){++count;bytes+=i->second->gpu_bytes;largest=std::max(largest,uint64_t(i->second->gpu_bytes));}
+                if(count>1){++version_groups;extra_version_bytes+=bytes-largest;}
+                max_versions=std::max(max_versions,count);
+            }
             submits+=c.queue_submissions;batches+=c.draw_batches;reads+=c.readback_copies;depth_reads+=c.depth_readback_copies;
             decodes+=c.texture_decodes;tex_hits+=c.texture_cache_hits;raw_hits+=c.raw_texture_hits;evictions+=c.texture_cache_evictions;
             buffer_bytes+=c.buffer_bytes;image_bytes+=c.image_bytes;
@@ -563,6 +570,7 @@ public:
         uint64_t live=0,free=0,largest=0,freed=0,released=0,ranges=0,allocs=0,frees=0,reuses=0,new_blocks=0,released_blocks=0;
         for(const auto* device:devices){auto s=device->images.Telemetry();live+=s.live;free+=s.free;largest=std::max(largest,uint64_t(s.largest));freed+=s.freed;released+=s.released;ranges+=s.ranges;allocs+=s.allocations;frees+=s.frees;reuses+=s.reuses;new_blocks+=s.new_blocks;released_blocks+=s.released_blocks;}
         auto add=[&](const char* key,uint64_t value){result+=' ';result+=key;result+='=';result+=std::to_string(value);};
+        add("vk_texture_version_groups",version_groups);add("vk_texture_max_versions",max_versions);add("vk_texture_extra_version_bytes",extra_version_bytes);
         add("vk_image_live_bytes",live);add("vk_image_free_bytes",free);add("vk_image_largest_free_bytes",largest);add("vk_image_freed_bytes",freed);add("vk_image_released_bytes",released);add("vk_image_free_ranges",ranges);add("vk_image_allocations",allocs);add("vk_image_frees",frees);add("vk_image_pool_reuses",reuses);add("vk_image_blocks_created",new_blocks);add("vk_image_blocks_released",released_blocks);
         constexpr const char* names[]={"other","aux_guest","aux_entry","target_switch","copyrects","present","sync"};
         static_assert(std::size(names)==size_t(VulkanCore::ReadReason::Count));
