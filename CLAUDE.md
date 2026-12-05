@@ -95,6 +95,14 @@ Local first (user decision 2026-11-29): validate every fix on the PC and send th
 - Disk: `dev.ps1 disk` reports C: free space and build/cache sizes. Local CI deletes RUNNER_TEMP of passing jobs (`--keep-temp` keeps it); rp6 keeps 20 runs; pc_module refuses with < 10 GB free.
 - Device runs: timeout 900 s, stall 120 s, battery 45 C (overridable); the app is force-stopped on any limit and the reason is recorded.
 
+## Token economy (user rule, 2026-12-05)
+
+- Use RTK for every compatible command when installed; build on existing context, handoffs and docs.
+- Do not repeat finished investigations, analyses or validations; no general audits unless needed.
+- Read only relevant files and excerpts; filter logs locally (grep/tail) before reading them.
+- No subagents or long reasoning for simple tasks; no unneeded scripts or docs; batch safe related steps.
+- Final reports short and factual, no repetition. Never trade code quality, safety, game fidelity or performance for savings.
+
 ## Handoff from ChatGPT — 2026-12-05
 
 Read this section as a dated historical checkpoint, not a substitute for inspecting HEAD, the local working tree, and the latest device reports. Start with git status, recent history, existing documentation and build provenance; do not discard local changes. Use the existing scripts and RTK if configured. Prefer focused inspection over repeatedly reading huge logs.
