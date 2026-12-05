@@ -98,7 +98,9 @@ int main(int argc,char** argv){
             setenv("HULK_PIPELINE_CACHE",(dir/"pipe").c_str(),1);setenv("HULK_SHADER_CACHE",(dir/"spv").c_str(),1);setenv("HULK_SHADER_CACHE_ID","checkpoint",1);
             auto ctx=std::make_shared<VulkanDeviceContext>();ctx->Init();
             ctx->shader_store.Add("key",std::make_shared<const std::vector<uint32_t>>(std::vector<uint32_t>{0x07230203u,1,2,3,4}));
-            ctx->NotePipelineCreated();
+            // A real pipeline: drivers may return a header-only cache otherwise.
+            Fixture drawn;drawn.Init(4,4,ctx);drawn.Draw(argv[1],false,false,false);drawn.ColorPixels();
+            if(drawn.pipeline_creates!=1)throw std::runtime_error("Checkpoint fixture created no pipeline");
             ctx->Checkpoint(10);ctx->Checkpoint(10+VulkanDeviceContext::CheckpointQuietFrames-1);ctx->cache_writer.Join();
             if(ctx->cache_checkpoints||std::filesystem::exists(dir/"spv"))throw std::runtime_error("Checkpoint before quiet period");
             ctx->Checkpoint(10+VulkanDeviceContext::CheckpointQuietFrames);ctx->cache_writer.Join();
