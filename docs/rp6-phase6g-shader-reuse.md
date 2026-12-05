@@ -1,0 +1,3 @@
+# Phase 6G — exact shader lookup reuse
+
+Reuse key storage and the last vertex/pixel cache node to avoid allocating temporary keys and searching the tree for an unchanged key. Both aliases are cleared before any LRU eviction. Keep shape, type, register and texture binding validation live; validate every vertex instruction on a cache miss before generating code. A successful cache hit requires exact full instruction bytes and register/decode keys. No identity-by-address assumption. Pixel validation remains unchanged. Existing pixel and uniform tests plus in-place invalid opcode regression and last-node hit assertions. Measure vk_shader_local_hits and replay CPU on the same route. No physical speedup claim.

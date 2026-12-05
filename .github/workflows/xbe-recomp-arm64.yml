@@ -1,0 +1,743 @@
+name: XboxXBE-Recomp portable game code Android ARM64
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/xbe-recomp-arm64.yml'
+      - 'native/**'
+      - 'tools/**'
+permissions:
+  contents: read
+
+jobs:
+  portable-engine:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      CCACHE_DIR: /tmp/hulk-ci-ccache
+      CCACHE_COMPILERCHECK: content
+      CCACHE_MAXSIZE: 500M
+    steps:
+      - uses: actions/checkout@v5
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools'
+      - name: Install NDK and host compiler
+        run: |
+          set -euo pipefail
+          sdkmanager 'ndk;28.2.13676358'
+          sudo apt-get update
+          sudo apt-get install -y clang ccache
+      - name: Restore compiler object cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/hulk-ci-ccache
+          key: hulk-recomp-ccache-v1-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            hulk-recomp-ccache-v1-${{ runner.os }}-${{ runner.arch }}-
+      - name: Reset compiler cache statistics
+        run: ccache --zero-stats
+      - name: Verify Hulk disc-region detection with synthetic Xbox headers
+        run: python3 -m unittest discover -s tools -p 'test_xbe_info.py' -v
+      - name: Validate portable Xbox ADPCM decoder
+        run: |
+          set -euo pipefail
+          clang++ -std=c++20 -O2 -Wall -Wextra -Werror native/test_hulk_adpcm.cpp -o "$RUNNER_TEMP/hulk-adpcm"
+          "$RUNNER_TEMP/hulk-adpcm"
+      - name: Validate per-present frame hash and window swizzle
+        run: |
+          set -euo pipefail
+          clang++ -std=c++20 -O2 -Wall -Wextra -Werror -I native native/test_hulk_frame_present.cpp -o "$RUNNER_TEMP/hulk-frame-present"
+          "$RUNNER_TEMP/hulk-frame-present"
+          ndk="$ANDROID_HOME/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          "$ndk/aarch64-linux-android29-clang++" -std=c++20 -O2 -Wall -Wextra -Werror -I native \
+            native/test_hulk_frame_present.cpp -o "$RUNNER_TEMP/hulk-frame-present-android"
+          "$ndk/llvm-readelf" -h "$RUNNER_TEMP/hulk-frame-present-android" | grep AArch64 >/dev/null
+      - name: Validate native ARM64 cooperative stack switching
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y g++-aarch64-linux-gnu qemu-user
+          aarch64-linux-gnu-g++ -std=c++20 -O2 -Wall -Wextra -Werror -static \
+            -I native native/test_aarch64_context.cpp native/aarch64_context.S \
+            -o "$RUNNER_TEMP/hulk-fiber-linux-arm64"
+          qemu-aarch64 "$RUNNER_TEMP/hulk-fiber-linux-arm64"
+          aarch64-linux-gnu-g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -static \
+            -I native native/test_native_fiber.cpp native/native_fiber.cpp native/aarch64_context.S \
+            -o "$RUNNER_TEMP/hulk-fiber-lifecycle-arm64"
+          qemu-aarch64 "$RUNNER_TEMP/hulk-fiber-lifecycle-arm64"
+          aarch64-linux-gnu-g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -static \
+            -I native native/test_xbox_fiber_scheduler.cpp \
+            native/xbox_fiber_scheduler.cpp native/native_fiber.cpp native/aarch64_context.S \
+            -o "$RUNNER_TEMP/hulk-fiber-dispatcher-arm64"
+          qemu-aarch64 "$RUNNER_TEMP/hulk-fiber-dispatcher-arm64"
+          aarch64-linux-gnu-g++ -std=c++20 -O2 -Wall -Wextra -Werror -static \
+            -I native native/test_xbox_guest_fiber_state.cpp \
+            -o "$RUNNER_TEMP/hulk-guest-fiber-registers-arm64"
+          qemu-aarch64 "$RUNNER_TEMP/hulk-guest-fiber-registers-arm64"
+          aarch64-linux-gnu-g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -static \
+            -I native native/test_xbox_fiber_bridge.cpp \
+            native/xbox_fiber_scheduler.cpp native/native_fiber.cpp native/aarch64_context.S \
+            -o "$RUNNER_TEMP/hulk-guest-fiber-bridge-arm64"
+          qemu-aarch64 "$RUNNER_TEMP/hulk-guest-fiber-bridge-arm64"
+          aarch64-linux-gnu-g++ -std=c++20 -O2 -Wall -Wextra -Werror -static \
+            -I native native/test_xbox_guest_address_space.cpp \
+            native/xbox_guest_address_space.cpp \
+            -o "$RUNNER_TEMP/hulk-guest-address-space-arm64"
+          qemu-aarch64 "$RUNNER_TEMP/hulk-guest-address-space-arm64"
+          aarch64-linux-gnu-g++ -std=c++20 -O2 -Wall -Wextra -Werror -static \
+            -I native native/test_xbe_image_memory_loader.cpp \
+            native/xbe_image_memory_loader.cpp native/xbe_kernel_imports.cpp \
+            native/xbox_guest_address_space.cpp \
+            -o "$RUNNER_TEMP/hulk-xbe-image-loader-arm64"
+          qemu-aarch64 "$RUNNER_TEMP/hulk-xbe-image-loader-arm64"
+          ndk="$ANDROID_HOME/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          "$ndk/aarch64-linux-android29-clang++" -fPIC -shared \
+            -Wl,-z,defs -Wl,-z,max-page-size=16384 \
+            native/aarch64_context.S -o "$RUNNER_TEMP/libhulkpocket-fiber-android.so"
+          "$ndk/llvm-readelf" -h "$RUNNER_TEMP/libhulkpocket-fiber-android.so" | grep AArch64 >/dev/null
+          "$ndk/aarch64-linux-android29-clang++" -std=c++20 -O2 -fPIC -shared \
+            -Wall -Wextra -Werror -Wl,-z,defs -Wl,-z,max-page-size=16384 \
+            -I native native/native_fiber.cpp native/aarch64_context.S \
+            -o "$RUNNER_TEMP/libhulkpocket-native-fiber-android.so"
+          "$ndk/llvm-readelf" -h "$RUNNER_TEMP/libhulkpocket-native-fiber-android.so" | grep AArch64 >/dev/null
+          "$ndk/aarch64-linux-android29-clang++" -std=c++20 -O2 -fPIC -shared \
+            -Wall -Wextra -Werror -Wl,-z,defs -Wl,-z,max-page-size=16384 \
+            -I native native/xbox_fiber_scheduler.cpp native/native_fiber.cpp \
+            native/aarch64_context.S -o "$RUNNER_TEMP/libhulkpocket-fiber-dispatcher-android.so"
+          "$ndk/llvm-readelf" -h "$RUNNER_TEMP/libhulkpocket-fiber-dispatcher-android.so" | grep AArch64 >/dev/null
+          "$ndk/aarch64-linux-android29-clang++" -std=c++20 -O2 -fPIC \
+            -Wall -Wextra -Werror -I native \
+            -c native/test_xbox_guest_fiber_state.cpp \
+            -o "$RUNNER_TEMP/hulk-guest-fiber-registers-android.o"
+          "$ndk/llvm-readelf" -h "$RUNNER_TEMP/hulk-guest-fiber-registers-android.o" | grep AArch64 >/dev/null
+          "$ndk/aarch64-linux-android29-clang++" -std=c++20 -O2 -fPIC \
+            -Wall -Wextra -Werror -I native \
+            -c native/test_xbox_fiber_bridge.cpp \
+            -o "$RUNNER_TEMP/hulk-guest-fiber-bridge-android.o"
+          "$ndk/llvm-readelf" -h "$RUNNER_TEMP/hulk-guest-fiber-bridge-android.o" | grep AArch64 >/dev/null
+          echo "ARM64 fiber context switching passed suspend/resume under QEMU and linked with Android NDK." >> "$GITHUB_STEP_SUMMARY"
+      - name: Test actual XboxXBERecomp SDK X86Context against native ARM64 fiber adapter
+        run: |
+          set -euxo pipefail
+          # Pinned (same revision as tools/pc_module.py).
+          git init -q "$RUNNER_TEMP/xbe-sdk"
+          git -C "$RUNNER_TEMP/xbe-sdk" fetch -q --depth 1 https://github.com/TGP482/XboxXBERecomp.git 27b9d7951e64a75967e41dd5c067dc3aa9ca28c1
+          git -C "$RUNNER_TEMP/xbe-sdk" checkout -q --detach FETCH_HEAD
+          git -C "$RUNNER_TEMP/xbe-sdk" rev-parse HEAD | tee "$RUNNER_TEMP/xbe-sdk-commit.txt"
+          aarch64-linux-gnu-g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -static \
+            -I native -I "$RUNNER_TEMP/xbe-sdk/runtime" \
+            native/test_xbe_sdk_fiber_adapter.cpp native/xbox_fiber_scheduler.cpp \
+            native/native_fiber.cpp native/aarch64_context.S \
+            -o "$RUNNER_TEMP/xbe-sdk-fiber-test-arm64"
+          qemu-aarch64 "$RUNNER_TEMP/xbe-sdk-fiber-test-arm64"
+          aarch64-linux-gnu-g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -static \
+            -I native -I "$RUNNER_TEMP/xbe-sdk/runtime" \
+            native/test_hulk_xdk_fiber_hook.cpp native/xbox_fiber_scheduler.cpp \
+            native/native_fiber.cpp native/aarch64_context.S \
+            -o "$RUNNER_TEMP/hulk-xdk-switch-hook-arm64"
+          qemu-aarch64 "$RUNNER_TEMP/hulk-xdk-switch-hook-arm64"
+          aarch64-linux-gnu-g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -static \
+            -I native -I "$RUNNER_TEMP/xbe-sdk/runtime" \
+            native/test_hulk_xdk_fiber_bootstrap.cpp native/xbox_fiber_scheduler.cpp \
+            native/native_fiber.cpp native/aarch64_context.S \
+            -o "$RUNNER_TEMP/hulk-xdk-bootstrap-arm64"
+          qemu-aarch64 "$RUNNER_TEMP/hulk-xdk-bootstrap-arm64"
+          aarch64-linux-gnu-g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -static \
+            -I native -I "$RUNNER_TEMP/xbe-sdk/runtime" \
+            native/test_hulk_guest_memory_fiber.cpp \
+            native/xbox_guest_address_space.cpp native/xbox_fiber_scheduler.cpp \
+            native/native_fiber.cpp native/aarch64_context.S \
+            -o "$RUNNER_TEMP/hulk-real-guest-memory-fiber-arm64"
+          qemu-aarch64 "$RUNNER_TEMP/hulk-real-guest-memory-fiber-arm64"
+          python3 tools/discover_hulk_fibers.py
+          aarch64-linux-gnu-g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -static \
+            -I native -I "$RUNNER_TEMP/xbe-sdk/runtime" \
+            native/test_hulk_live_fibers.cpp native/xbox_guest_address_space.cpp \
+            native/xbox_fiber_scheduler.cpp native/native_fiber.cpp native/aarch64_context.S \
+            -o "$RUNNER_TEMP/hulk-live-fibers-arm64"
+          qemu-aarch64 "$RUNNER_TEMP/hulk-live-fibers-arm64"
+          aarch64-linux-gnu-g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -static \
+            -I native -I "$RUNNER_TEMP/xbe-sdk/runtime" \
+            native/test_xbe_sdk_icall_binding.cpp native/xbox_fiber_scheduler.cpp \
+            native/native_fiber.cpp native/aarch64_context.S \
+            -o "$RUNNER_TEMP/xbe-sdk-icall-binding-arm64"
+          qemu-aarch64 "$RUNNER_TEMP/xbe-sdk-icall-binding-arm64"
+          aarch64-linux-gnu-g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -static \
+            -I native -I "$RUNNER_TEMP/xbe-sdk/runtime" \
+            native/test_portable_xbe_dispatch.cpp native/portable_xbe_dispatch.cpp \
+            native/xbox_fiber_scheduler.cpp native/native_fiber.cpp native/aarch64_context.S \
+            -o "$RUNNER_TEMP/portable-xbe-dispatch-arm64"
+          qemu-aarch64 "$RUNNER_TEMP/portable-xbe-dispatch-arm64"
+          aarch64-linux-gnu-g++ -std=c++20 -O2 -Wall -Wextra -Werror \
+            -pthread -static -I native -I "$RUNNER_TEMP/xbe-sdk/runtime" \
+            native/test_portable_xbe_cpu_services.cpp \
+            native/portable_xbe_cpu_services.cpp native/portable_xbe_dispatch.cpp \
+            -o "$RUNNER_TEMP/portable-xbe-cpu-services-arm64"
+          qemu-aarch64 "$RUNNER_TEMP/portable-xbe-cpu-services-arm64"
+          # An actual native ELF module exports the same symbols the
+          # Windows SDK expects from generated game-code DLLs.
+          clang++ -std=c++20 -O2 -Wall -Wextra -Werror -fPIC -shared \
+            -I "$RUNNER_TEMP/xbe-sdk/runtime" \
+            native/test_portable_xbe_image_module.cpp \
+            -o "$RUNNER_TEMP/libsynthetic-xbe-code-host.so"
+          clang++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread \
+            -I native -I "$RUNNER_TEMP/xbe-sdk/runtime" \
+            native/test_portable_xbe_image.cpp native/portable_xbe_image.cpp \
+            native/portable_xbe_dispatch.cpp -ldl \
+            -o "$RUNNER_TEMP/portable-xbe-elf-loader-host"
+          "$RUNNER_TEMP/portable-xbe-elf-loader-host" "$RUNNER_TEMP/libsynthetic-xbe-code-host.so"
+          # End-to-end integration: a synthetic XBE section is mapped into
+          # actual reserved Xbox guest memory, then read by an ELF native
+          # guest function using the SDK's X86Context/entrypoint ABI.
+          clang++ -std=c++20 -O2 -Wall -Wextra -Werror -fPIC -shared \
+            -I "$RUNNER_TEMP/xbe-sdk/runtime" \
+            native/test_xbe_guest_memory_module.cpp \
+            -o "$RUNNER_TEMP/libsynthetic-xbe-memory-host.so"
+          clang++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread \
+            -I native -I "$RUNNER_TEMP/xbe-sdk/runtime" \
+            native/test_xbe_image_dispatch.cpp native/hulk_xbe_preflight.cpp \
+            native/xbe_image_memory_loader.cpp native/xbox_guest_address_space.cpp \
+            native/portable_xbe_image.cpp native/portable_xbe_dispatch.cpp -ldl \
+            -o "$RUNNER_TEMP/test-xbe-image-dispatch-host"
+          "$RUNNER_TEMP/test-xbe-image-dispatch-host" "$RUNNER_TEMP/libsynthetic-xbe-memory-host.so"
+          clang++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread \
+            -I native -I "$RUNNER_TEMP/xbe-sdk/runtime" \
+            native/hulk_xbe_local_diagnostic.cpp native/hulk_xbe_preflight.cpp \
+            native/xbe_image_memory_loader.cpp native/xbe_kernel_imports.cpp \
+            native/xbox_guest_address_space.cpp \
+            native/portable_xbe_image.cpp native/portable_xbe_dispatch.cpp -ldl \
+            -o "$RUNNER_TEMP/hulk-xbe-local-diagnostic"
+          # The diagnostic does not run a guest image and never
+          # prints bytes from the private user-provided executable.
+          diagnostic_help=$("$RUNNER_TEMP/hulk-xbe-local-diagnostic" 2>&1 || :)
+          printf '%s\n' "$diagnostic_help" | grep -q 'usage: hulk_xbe_local_diagnostic'
+          python3 - "$RUNNER_TEMP/synthetic-private-xbe.bin" <<'PY'
+          import struct
+          import sys
+          data = bytearray(0x800)
+          data[:4] = b"XBEH"
+          base = 0x10000
+          def put(offset, value):
+              struct.pack_into("<I", data, offset, value)
+          put(0x104, base)
+          put(0x108, 0x400)
+          put(0x10C, 0x310000)
+          put(0x118, base + 0x180)
+          put(0x11C, 1)
+          put(0x120, base + 0x240)
+          put(0x128, 0x300010 ^ 0xA8FC57AB)
+          put(0x158, 0x300020 ^ 0x5B6D40B6)
+          put(0x188, 0x56550039)
+          put(0x240, 4)
+          put(0x244, 0x300000)
+          put(0x248, 0x1000)
+          put(0x24c, 0x600)
+          put(0x250, 0x100)
+          put(0x620, 0x80000011)
+          put(0x624, 0x8000002A)
+          put(0x628, 0x80000011)
+          put(0x62c, 0)
+          put(0x650, 0x87654321)
+          with open(sys.argv[1], "wb") as file:
+              file.write(data)
+          PY
+          "$RUNNER_TEMP/hulk-xbe-local-diagnostic" \
+            "$RUNNER_TEMP/synthetic-private-xbe.bin" \
+            "$RUNNER_TEMP/libsynthetic-xbe-memory-host.so" |
+            grep -q 'Module match: PASS'
+          "$RUNNER_TEMP/hulk-xbe-local-diagnostic" \
+            "$RUNNER_TEMP/synthetic-private-xbe.bin" --imports > "$RUNNER_TEMP/kernel-imports-report.txt"
+          grep -q 'Kernel imports: 3 entries, 2 unique kernel ordinals' "$RUNNER_TEMP/kernel-imports-report.txt"
+          grep -q 'Ordinals: 17 42' "$RUNNER_TEMP/kernel-imports-report.txt"
+          # Change the XBE's guest entry while keeping a valid retail
+          # encoding: a mismatched function map must fail preflight.
+          python3 - "$RUNNER_TEMP/synthetic-private-xbe.bin" \
+            "$RUNNER_TEMP/synthetic-mismatched-xbe.bin" <<'PY'
+          import struct
+          import sys
+          with open(sys.argv[1], "rb") as file:
+              data = bytearray(file.read())
+          struct.pack_into("<I", data, 0x128, 0x300020 ^ 0xA8FC57AB)
+          with open(sys.argv[2], "wb") as file:
+              file.write(data)
+          PY
+          if "$RUNNER_TEMP/hulk-xbe-local-diagnostic" \
+            "$RUNNER_TEMP/synthetic-mismatched-xbe.bin" \
+            "$RUNNER_TEMP/libsynthetic-xbe-memory-host.so" > /dev/null 2>&1; then
+            echo "XBE compatibility preflight accepted mismatched code entry!" >&2
+            exit 1
+          fi
+          ndk="$ANDROID_HOME/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          "$ndk/aarch64-linux-android29-clang++" -std=c++20 -O2 -fPIC \
+            -Wall -Wextra -Werror -I native -I "$RUNNER_TEMP/xbe-sdk/runtime" \
+            -c native/test_xbe_sdk_fiber_adapter.cpp \
+            -o "$RUNNER_TEMP/xbe-sdk-fiber-test-android.o"
+          "$ndk/llvm-readelf" -h "$RUNNER_TEMP/xbe-sdk-fiber-test-android.o" | grep AArch64 >/dev/null
+          "$ndk/aarch64-linux-android29-clang++" -std=c++20 -O2 -fPIC \
+            -Wall -Wextra -Werror -I native -I "$RUNNER_TEMP/xbe-sdk/runtime" \
+            -c native/test_hulk_xdk_fiber_hook.cpp \
+            -o "$RUNNER_TEMP/hulk-xdk-switch-hook-android.o"
+          "$ndk/llvm-readelf" -h "$RUNNER_TEMP/hulk-xdk-switch-hook-android.o" | grep AArch64 >/dev/null
+          "$ndk/aarch64-linux-android29-clang++" -std=c++20 -O2 -fPIC \
+            -Wall -Wextra -Werror -I native -I "$RUNNER_TEMP/xbe-sdk/runtime" \
+            -c native/test_hulk_xdk_fiber_bootstrap.cpp \
+            -o "$RUNNER_TEMP/hulk-xdk-bootstrap-android.o"
+          "$ndk/llvm-readelf" -h "$RUNNER_TEMP/hulk-xdk-bootstrap-android.o" | grep AArch64 >/dev/null
+          "$ndk/aarch64-linux-android29-clang++" -std=c++20 -O2 -fPIC \
+            -Wall -Wextra -Werror -I native -I "$RUNNER_TEMP/xbe-sdk/runtime" \
+            -c native/test_xbe_sdk_icall_binding.cpp \
+            -o "$RUNNER_TEMP/xbe-sdk-icall-binding-android.o"
+          "$ndk/llvm-readelf" -h "$RUNNER_TEMP/xbe-sdk-icall-binding-android.o" | grep AArch64 >/dev/null
+          "$ndk/aarch64-linux-android29-clang++" -std=c++20 -O2 -fPIC \
+            -Wall -Wextra -Werror -I native -I "$RUNNER_TEMP/xbe-sdk/runtime" \
+            -c native/test_portable_xbe_dispatch.cpp \
+            -o "$RUNNER_TEMP/portable-xbe-dispatch-test-android.o"
+          "$ndk/aarch64-linux-android29-clang++" -std=c++20 -O2 -fPIC -shared \
+            -Wall -Wextra -Werror -Wl,-z,defs -Wl,-z,max-page-size=16384 \
+            -I native -I "$RUNNER_TEMP/xbe-sdk/runtime" \
+            native/portable_xbe_dispatch.cpp native/portable_xbe_image.cpp \
+            native/portable_xbe_cpu_services.cpp native/hulk_xbe_preflight.cpp \
+            native/xbox_guest_address_space.cpp \
+            native/xbe_image_memory_loader.cpp native/xbe_kernel_imports.cpp \
+            native/xbox_fiber_scheduler.cpp \
+            native/native_fiber.cpp native/aarch64_context.S -ldl \
+            -o "$RUNNER_TEMP/libhulkpocket-portable-xbe-dispatch.so"
+          "$ndk/llvm-readelf" -h "$RUNNER_TEMP/libhulkpocket-portable-xbe-dispatch.so" | grep AArch64 >/dev/null
+          "$ndk/aarch64-linux-android29-clang++" -std=c++20 -O2 -fPIC -shared \
+            -Wall -Wextra -Werror -I "$RUNNER_TEMP/xbe-sdk/runtime" \
+            native/test_portable_xbe_image_module.cpp \
+            -o "$RUNNER_TEMP/libsynthetic-xbe-code-android.so"
+          "$ndk/llvm-readelf" -h "$RUNNER_TEMP/libsynthetic-xbe-code-android.so" | grep AArch64 >/dev/null
+          # Standalone Android ARM64 diagnostic for physical Retroid tests.
+          # This is NOT an APK, does not ship game code, and never executes
+          # the original Xbox entry point.
+          "$ndk/aarch64-linux-android29-clang++" -std=c++20 -O2 \
+            -Wall -Wextra -Werror -static-libstdc++ \
+            -Wl,-z,max-page-size=16384 \
+            -I native -I "$RUNNER_TEMP/xbe-sdk/runtime" \
+            native/hulk_xbe_local_diagnostic.cpp native/hulk_xbe_preflight.cpp \
+            native/xbe_image_memory_loader.cpp native/xbe_kernel_imports.cpp \
+            native/xbox_guest_address_space.cpp \
+            native/portable_xbe_image.cpp native/portable_xbe_dispatch.cpp -ldl \
+            -o "$RUNNER_TEMP/hulk-xbe-local-diagnostic-android-arm64"
+          "$ndk/llvm-readelf" -h "$RUNNER_TEMP/hulk-xbe-local-diagnostic-android-arm64" |
+            grep AArch64 >/dev/null
+          "$ndk/llvm-nm" -D -C "$RUNNER_TEMP/libhulkpocket-portable-xbe-dispatch.so" > "$RUNNER_TEMP/hulk-runtime-exported-symbols.txt"
+          grep -Fq 'x86_icall(X86Context' "$RUNNER_TEMP/hulk-runtime-exported-symbols.txt"
+          echo "Portable XboxXBERecomp x86_icall ARM64 ELF shared library linked with Android NDK; synthetic game entry only." >> "$GITHUB_STEP_SUMMARY"
+          echo "Tested the actual upstream X86Context guest state with real native AArch64 fiber stack switching." >> "$GITHUB_STEP_SUMMARY"
+      - name: Compile actual XboxXBERecomp static recompiler for Linux host
+        run: |
+          set -euo pipefail
+          cmake -S tools/xbe-recompiler-host \
+            -B "$RUNNER_TEMP/xbe-recompiler-build" -G Ninja \
+            -DXBE_SDK_DIR="$RUNNER_TEMP/xbe-sdk" \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build "$RUNNER_TEMP/xbe-recompiler-build" \
+            --target xbe_recomp_host --parallel 2
+          test -x "$RUNNER_TEMP/xbe-recompiler-build/xbe_recomp_host"
+          info=$("$RUNNER_TEMP/xbe-recompiler-build/xbe_recomp_host" 2>&1 || :)
+          printf '%s\n' "$info" | grep -F 'usage: xbe_recomp'
+          echo "Built the actual upstream Xbox XBE-to-C++ recompiler on Linux; no game image processed." >> "$GITHUB_STEP_SUMMARY"
+      - name: Build standalone Android ARM64 XBE recompiler
+        run: |
+          set -euo pipefail
+          ndk="$ANDROID_HOME/ndk/28.2.13676358"
+          cmake -S tools/xbe-recompiler-host -B "$RUNNER_TEMP/xbe-recompiler-android" -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$ndk/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 \
+            -DANDROID_STL=c++_static -DBUILD_SHARED_LIBS=OFF \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DXBE_SDK_DIR="$RUNNER_TEMP/xbe-sdk" -DCMAKE_BUILD_TYPE=Release
+          cmake --build "$RUNNER_TEMP/xbe-recompiler-android" --target xbe_recomp_host --parallel 2
+          "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -h "$RUNNER_TEMP/xbe-recompiler-android/xbe_recomp_host" | grep AArch64 >/dev/null
+          mkdir -p "$RUNNER_TEMP/android-recompiler-package"
+          cp "$RUNNER_TEMP/xbe-recompiler-android/xbe_recomp_host" "$RUNNER_TEMP/android-recompiler-package/xbe_recomp_android"
+          cp "$RUNNER_TEMP/xbe-sdk-commit.txt" "$RUNNER_TEMP/android-recompiler-package/"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hulkpocket-xbe-recompiler-android-arm64
+          path: ${{ runner.temp }}/android-recompiler-package/
+          if-no-files-found: error
+      - name: Recompile actual x86 machine code from synthetic Xbox XBE into ARM64
+        run: |
+          set -euo pipefail
+          python3 tools/create_synthetic_xbe_recompile.py \
+            --output-dir "$RUNNER_TEMP/xbe-original-machine-code"
+          "$RUNNER_TEMP/xbe-recompiler-build/xbe_recomp_host" \
+            "$RUNNER_TEMP/xbe-original-machine-code/synthetic.toml" \
+            "$RUNNER_TEMP/xbe-original-machine-code/synthetic.xbe" \
+            "$RUNNER_TEMP/xbe-original-machine-code/generated"
+          test -s "$RUNNER_TEMP/xbe-original-machine-code/generated/x86_func_mapping.cpp"
+          test -s "$RUNNER_TEMP/xbe-original-machine-code/generated/x86_recomp.0.cpp"
+          # These are generated from genuine IA-32 instructions by
+          # the official tool, not handwritten SDK-style function mocks.
+          python3 tools/prepare_xbe_elf.py \
+            --sdk "$RUNNER_TEMP/xbe-sdk" \
+            --generated "$RUNNER_TEMP/xbe-original-machine-code/generated" \
+            --output "$RUNNER_TEMP/xbe-recompiled-real-opcodes"
+          ndk="$ANDROID_HOME/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          python3 tools/build_xbe_android.py \
+            --sdk "$RUNNER_TEMP/xbe-sdk" \
+            --generated "$RUNNER_TEMP/xbe-original-machine-code/generated" \
+            --ndk-bin "$ndk" \
+            --audit-output "$RUNNER_TEMP/actual-recompiler-imports.json" \
+            --output "$RUNNER_TEMP/libsynthetic-recompiled-opcodes-android.so"
+          "$ndk/llvm-readelf" -h "$RUNNER_TEMP/libsynthetic-recompiled-opcodes-android.so" | grep AArch64 >/dev/null
+          # Execute the genuine compiler's translation of IA-32
+          # instructions on the Linux host through the same SDK
+          # guest function dispatch used by the Android runtime.
+          clang++ -std=c++20 -O2 -fPIC -shared \
+            -Wall -Wextra -Werror -Wno-unused-parameter \
+            -Wno-unused-variable -Wl,-z,defs \
+            -I "$RUNNER_TEMP/xbe-recompiled-real-opcodes" \
+            "$RUNNER_TEMP/xbe-recompiled-real-opcodes/x86_func_mapping.cpp" \
+            "$RUNNER_TEMP/xbe-recompiled-real-opcodes/x86_recomp.0.cpp" \
+            -o "$RUNNER_TEMP/libsynthetic-recompiled-opcodes-host.so"
+          clang++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread \
+            -I native -I "$RUNNER_TEMP/xbe-sdk/runtime" \
+            native/test_recompiled_xbe_machine_code.cpp \
+            native/xbe_image_memory_loader.cpp native/xbox_guest_address_space.cpp \
+            native/portable_xbe_image.cpp native/portable_xbe_dispatch.cpp -ldl \
+            -o "$RUNNER_TEMP/run-recompiled-xbe-opcodes-host"
+          "$RUNNER_TEMP/run-recompiled-xbe-opcodes-host" \
+            "$RUNNER_TEMP/xbe-original-machine-code/synthetic.xbe" \
+            "$RUNNER_TEMP/libsynthetic-recompiled-opcodes-host.so"
+          # QEMU executes machine code compiled for AArch64, not x86.
+          aarch64-linux-gnu-g++ -std=c++20 -O2 -static -pthread \
+            -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-variable \
+            -Wno-missing-attributes \
+            -I native -I "$RUNNER_TEMP/xbe-recompiled-real-opcodes" \
+            native/test_recompiled_xbe_arm64.cpp \
+            native/xbe_image_memory_loader.cpp native/xbox_guest_address_space.cpp \
+            native/portable_xbe_dispatch.cpp \
+            "$RUNNER_TEMP/xbe-recompiled-real-opcodes/x86_func_mapping.cpp" \
+            "$RUNNER_TEMP/xbe-recompiled-real-opcodes/x86_recomp.0.cpp" \
+            -o "$RUNNER_TEMP/execute-real-recompiled-xbe-arm64"
+          qemu-aarch64 "$RUNNER_TEMP/execute-real-recompiled-xbe-arm64" \
+            "$RUNNER_TEMP/xbe-original-machine-code/synthetic.xbe"
+          "$ndk/aarch64-linux-android29-clang++" -std=c++20 -O2 \
+            -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-variable \
+            -Wno-unused-but-set-variable -static-libstdc++ -Wl,-z,max-page-size=16384 \
+            -I native -I "$RUNNER_TEMP/xbe-recompiled-real-opcodes" \
+            native/test_recompiled_xbe_arm64.cpp \
+            native/xbe_image_memory_loader.cpp native/xbox_guest_address_space.cpp \
+            native/portable_xbe_dispatch.cpp \
+            "$RUNNER_TEMP/xbe-recompiled-real-opcodes/x86_func_mapping.cpp" \
+            "$RUNNER_TEMP/xbe-recompiled-real-opcodes/x86_recomp.0.cpp" \
+            -o "$RUNNER_TEMP/hulk-synthetic-xbe-opcodes-android-arm64"
+          "$ndk/llvm-readelf" -h "$RUNNER_TEMP/hulk-synthetic-xbe-opcodes-android-arm64" |
+            grep AArch64 >/dev/null
+          # More representative original IA-32 workload:
+          # read Xbox RAM, perform arithmetic, and write the result.
+          python3 tools/create_synthetic_xbe_recompile.py \
+            --profile memory --output-dir "$RUNNER_TEMP/xbe-memory-machine-code"
+          "$RUNNER_TEMP/xbe-recompiler-build/xbe_recomp_host" \
+            "$RUNNER_TEMP/xbe-memory-machine-code/synthetic.toml" \
+            "$RUNNER_TEMP/xbe-memory-machine-code/synthetic.xbe" \
+            "$RUNNER_TEMP/xbe-memory-machine-code/generated"
+          python3 tools/prepare_xbe_elf.py \
+            --sdk "$RUNNER_TEMP/xbe-sdk" \
+            --generated "$RUNNER_TEMP/xbe-memory-machine-code/generated" \
+            --output "$RUNNER_TEMP/xbe-memory-recompiled"
+          aarch64-linux-gnu-g++ -std=c++20 -O2 -static -pthread \
+            -Wall -Wextra -Werror -Wno-unused-parameter \
+            -Wno-unused-variable -Wno-unused-but-set-variable \
+            -Wno-missing-attributes \
+            -I native -I "$RUNNER_TEMP/xbe-memory-recompiled" \
+            native/test_recompiled_xbe_memory_arm64.cpp \
+            native/xbe_image_memory_loader.cpp native/xbox_guest_address_space.cpp \
+            native/portable_xbe_dispatch.cpp \
+            "$RUNNER_TEMP/xbe-memory-recompiled/x86_func_mapping.cpp" \
+            "$RUNNER_TEMP/xbe-memory-recompiled/x86_recomp.0.cpp" \
+            -o "$RUNNER_TEMP/execute-xbe-memory-opcodes-arm64"
+          qemu-aarch64 "$RUNNER_TEMP/execute-xbe-memory-opcodes-arm64" \
+            "$RUNNER_TEMP/xbe-memory-machine-code/synthetic.xbe"
+          "$ndk/aarch64-linux-android29-clang++" -std=c++20 -O2 \
+            -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-variable \
+            -Wno-unused-but-set-variable -static-libstdc++ -Wl,-z,max-page-size=16384 \
+            -I native -I "$RUNNER_TEMP/xbe-memory-recompiled" \
+            native/test_recompiled_xbe_memory_arm64.cpp \
+            native/xbe_image_memory_loader.cpp native/xbox_guest_address_space.cpp \
+            native/portable_xbe_dispatch.cpp \
+            "$RUNNER_TEMP/xbe-memory-recompiled/x86_func_mapping.cpp" \
+            "$RUNNER_TEMP/xbe-memory-recompiled/x86_recomp.0.cpp" \
+            -o "$RUNNER_TEMP/hulk-synthetic-xbe-memory-android-arm64"
+          "$ndk/llvm-readelf" -h "$RUNNER_TEMP/hulk-synthetic-xbe-memory-android-arm64" | grep AArch64 >/dev/null
+          # Real original x86 CALL and RET across separately discovered
+          # caller/callee functions, checking guest x86 stack unwinding.
+          python3 tools/create_synthetic_xbe_recompile.py \
+            --profile calls --output-dir "$RUNNER_TEMP/xbe-calls-machine-code"
+          "$RUNNER_TEMP/xbe-recompiler-build/xbe_recomp_host" \
+            "$RUNNER_TEMP/xbe-calls-machine-code/synthetic.toml" \
+            "$RUNNER_TEMP/xbe-calls-machine-code/synthetic.xbe" \
+            "$RUNNER_TEMP/xbe-calls-machine-code/generated"
+          python3 tools/prepare_xbe_elf.py \
+            --sdk "$RUNNER_TEMP/xbe-sdk" \
+            --generated "$RUNNER_TEMP/xbe-calls-machine-code/generated" \
+            --output "$RUNNER_TEMP/xbe-calls-recompiled"
+          aarch64-linux-gnu-g++ -std=c++20 -O2 -static -pthread \
+            -Wall -Wextra -Werror -Wno-unused-parameter \
+            -Wno-unused-variable -Wno-unused-but-set-variable \
+            -Wno-missing-attributes \
+            -I native -I "$RUNNER_TEMP/xbe-calls-recompiled" \
+            native/test_recompiled_xbe_calls_arm64.cpp \
+            native/xbe_image_memory_loader.cpp native/xbox_guest_address_space.cpp \
+            native/portable_xbe_dispatch.cpp \
+            "$RUNNER_TEMP/xbe-calls-recompiled/x86_func_mapping.cpp" \
+            "$RUNNER_TEMP/xbe-calls-recompiled/x86_recomp.0.cpp" \
+            -o "$RUNNER_TEMP/execute-xbe-calls-arm64"
+          qemu-aarch64 "$RUNNER_TEMP/execute-xbe-calls-arm64" \
+            "$RUNNER_TEMP/xbe-calls-machine-code/synthetic.xbe"
+          "$ndk/aarch64-linux-android29-clang++" -std=c++20 -O2 \
+            -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-variable \
+            -Wno-unused-but-set-variable -static-libstdc++ -Wl,-z,max-page-size=16384 \
+            -I native -I "$RUNNER_TEMP/xbe-calls-recompiled" \
+            native/test_recompiled_xbe_calls_arm64.cpp \
+            native/xbe_image_memory_loader.cpp native/xbox_guest_address_space.cpp \
+            native/portable_xbe_dispatch.cpp \
+            "$RUNNER_TEMP/xbe-calls-recompiled/x86_func_mapping.cpp" \
+            "$RUNNER_TEMP/xbe-calls-recompiled/x86_recomp.0.cpp" \
+            -o "$RUNNER_TEMP/hulk-synthetic-xbe-calls-android-arm64"
+          "$ndk/llvm-readelf" -h "$RUNNER_TEMP/hulk-synthetic-xbe-calls-android-arm64" |
+            grep AArch64 >/dev/null
+          # Genuine original x86 indirect CALL crossing into the
+          # Xbox kernel ordinal boundary of the Android runtime.
+          python3 tools/create_synthetic_xbe_recompile.py \
+            --profile kernel --output-dir "$RUNNER_TEMP/xbe-kernel-machine-code"
+          "$RUNNER_TEMP/xbe-recompiler-build/xbe_recomp_host" \
+            "$RUNNER_TEMP/xbe-kernel-machine-code/synthetic.toml" \
+            "$RUNNER_TEMP/xbe-kernel-machine-code/synthetic.xbe" \
+            "$RUNNER_TEMP/xbe-kernel-machine-code/generated"
+          python3 tools/prepare_xbe_elf.py \
+            --sdk "$RUNNER_TEMP/xbe-sdk" \
+            --generated "$RUNNER_TEMP/xbe-kernel-machine-code/generated" \
+            --output "$RUNNER_TEMP/xbe-kernel-recompiled"
+          aarch64-linux-gnu-g++ -std=c++20 -O2 -static -pthread \
+            -Wall -Wextra -Werror -Wno-unused-parameter \
+            -Wno-unused-variable -Wno-unused-but-set-variable \
+            -Wno-missing-attributes -I native -I "$RUNNER_TEMP/xbe-kernel-recompiled" \
+            native/test_recompiled_xbe_kernel_arm64.cpp \
+            native/xbe_image_memory_loader.cpp native/xbe_kernel_imports.cpp \
+            native/xbox_guest_address_space.cpp native/portable_xbe_dispatch.cpp \
+            "$RUNNER_TEMP/xbe-kernel-recompiled/x86_func_mapping.cpp" \
+            "$RUNNER_TEMP/xbe-kernel-recompiled/x86_recomp.0.cpp" \
+            -o "$RUNNER_TEMP/execute-xbe-kernel-arm64"
+          qemu-aarch64 "$RUNNER_TEMP/execute-xbe-kernel-arm64" \
+            "$RUNNER_TEMP/xbe-kernel-machine-code/synthetic.xbe"
+          "$ndk/aarch64-linux-android29-clang++" -std=c++20 -O2 \
+            -Wall -Wextra -Werror -Wno-unused-parameter -Wno-unused-variable \
+            -Wno-unused-but-set-variable -static-libstdc++ \
+            -Wl,-z,max-page-size=16384 -I native -I "$RUNNER_TEMP/xbe-kernel-recompiled" \
+            native/test_recompiled_xbe_kernel_arm64.cpp \
+            native/xbe_image_memory_loader.cpp native/xbe_kernel_imports.cpp \
+            native/xbox_guest_address_space.cpp native/portable_xbe_dispatch.cpp \
+            "$RUNNER_TEMP/xbe-kernel-recompiled/x86_func_mapping.cpp" \
+            "$RUNNER_TEMP/xbe-kernel-recompiled/x86_recomp.0.cpp" \
+            -o "$RUNNER_TEMP/hulk-synthetic-xbe-kernel-android-arm64"
+          "$ndk/llvm-readelf" -h "$RUNNER_TEMP/hulk-synthetic-xbe-kernel-android-arm64" | grep AArch64 >/dev/null
+          echo "Recompiled IA-32 indirect CALL to Xbox kernel ordinal 17 validated under QEMU ARM64." >> "$GITHUB_STEP_SUMMARY"
+          echo "Official recompilation validated native ARM64 multi-function x86 call/return stack execution." >> "$GITHUB_STEP_SUMMARY"
+          echo "Official x86-to-ARM64 recompilation validated Xbox memory load/arithmetic/store guest instructions." >> "$GITHUB_STEP_SUMMARY"
+          echo "Official XBE compiler decoded real synthetic x86 instructions and linked generated C++ into Android ARM64 ELF." >> "$GITHUB_STEP_SUMMARY"
+      - name: Prepare SDK-generated Xbox C++ for Android ELF and verify exports
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s tools -p 'test_prepare_xbe_elf.py' -v
+          python3 -m unittest discover -s tools -p 'test_audit_xbe_elf.py' -v
+          python3 -m unittest discover -s tools -p 'test_recompile_hulk_local.py' -v
+          python3 -m unittest discover -s tools -p 'test_create_synthetic_xbe_recompile.py' -v
+          # Artificial generated code uses real SDK headers/export conventions.
+          # NO game image or actual Hulk executable is included.
+          gen="$RUNNER_TEMP/xbe-generated"
+          mkdir -p "$gen"
+          cat > "$gen/x86_recomp_shared.h" <<'CPP'
+          #pragma once
+          #include "cpu/x86_ops.h"
+          X86_EXTERN_FUNC(sub_00300010);
+          X86_EXTERN_FUNC(sub_00300020);
+          CPP
+          cat > "$gen/x86_recomp.0.cpp" <<'CPP'
+          #include "x86_recomp_shared.h"
+          X86_FUNC(sub_00300010) {
+              ctx.eax = uint32_t(base[0]) + 0x1234;
+          }
+          X86_FUNC(sub_00300020) {
+              (void)base;
+              ctx.ebx = 0xCAFE;
+          }
+          CPP
+          cat > "$gen/x86_func_mapping.cpp" <<'CPP'
+          #include "x86_recomp_shared.h"
+          const uint32_t X86CodeBase = 0x300000;
+          const uint32_t X86CodeEnd = 0x310000;
+          const uint32_t X86ImageBase = 0x10000;
+          const uint32_t X86ImageEnd = 0x400000;
+          const uint32_t X86EntryPoint = 0x300010;
+          const uint32_t X86KernelThunk = 0xF000;
+          const X86FuncMapping X86FuncMappings[] = {
+              {0x300010, sub_00300010},
+              {0x300020, sub_00300020},
+              {0, nullptr},
+          };
+          const uint32_t X86Continuations[] = {0};
+          // Exercise the SDK's Windows /alternatename/ replacement
+          // with the Android ELF weak alias for an absent function.
+          X86_FUNC(__imp__sub_00300030) {
+              (void)base;
+              ctx.eax = 0x30;
+          }
+          X86_WEAK_FUNC(sub_00300030, __imp__sub_00300030)
+          CPP
+          python3 tools/prepare_xbe_elf.py \
+            --sdk "$RUNNER_TEMP/xbe-sdk" --generated "$gen" \
+            --output "$RUNNER_TEMP/xbe-elf"
+          clang++ -std=c++20 -O2 -fPIC -shared -Wall -Wextra -Werror \
+            -I "$RUNNER_TEMP/xbe-elf" \
+            "$RUNNER_TEMP/xbe-elf/x86_func_mapping.cpp" \
+            "$RUNNER_TEMP/xbe-elf/x86_recomp.0.cpp" \
+            -o "$RUNNER_TEMP/libprepared-xbe-code-host.so"
+          clang++ -std=c++20 -O2 -Wall -Wextra -Werror \
+            -I native -I "$RUNNER_TEMP/xbe-sdk/runtime" \
+            native/test_portable_xbe_image.cpp native/portable_xbe_image.cpp \
+            native/portable_xbe_dispatch.cpp -ldl \
+            -o "$RUNNER_TEMP/test-prepared-xbe-code-host"
+          "$RUNNER_TEMP/test-prepared-xbe-code-host" "$RUNNER_TEMP/libprepared-xbe-code-host.so"
+          bin="$ANDROID_HOME/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          "$bin/aarch64-linux-android29-clang++" -std=c++20 -O2 -fPIC -shared \
+            -Wall -Wextra -Werror -Wl,-z,defs -Wl,-z,max-page-size=16384 \
+            -I "$RUNNER_TEMP/xbe-elf" \
+            "$RUNNER_TEMP/xbe-elf/x86_func_mapping.cpp" \
+            "$RUNNER_TEMP/xbe-elf/x86_recomp.0.cpp" \
+            -o "$RUNNER_TEMP/libprepared-xbe-code-android.so"
+          "$bin/llvm-readelf" -h "$RUNNER_TEMP/libprepared-xbe-code-android.so" | grep AArch64 >/dev/null
+          "$bin/llvm-nm" -D "$RUNNER_TEMP/libprepared-xbe-code-android.so" |
+            grep 'X86FuncMappings'
+          # Full reusable local build command. Compiles each generated
+          # partition independently and refuses unresolved host imports.
+          python3 tools/build_xbe_android.py \
+            --sdk "$RUNNER_TEMP/xbe-sdk" \
+            --generated "$gen" \
+            --ndk-bin "$bin" \
+            --audit-output "$RUNNER_TEMP/hulk-undefined-imports.json" \
+            --output "$RUNNER_TEMP/libprepared-xbe-code-local-build.so"
+          python3 -m json.tool "$RUNNER_TEMP/hulk-undefined-imports.json" > /dev/null
+          "$bin/llvm-nm" -D "$RUNNER_TEMP/libprepared-xbe-code-local-build.so" |
+            grep 'X86EntryPoint'
+          echo "Verified generated-style C++ as an exported Android ARM64 ELF module (synthetic game code)." >> "$GITHUB_STEP_SUMMARY"
+      - name: Checkout playable Windows port as build input
+        run: |
+          set -euo pipefail
+          # Pinned (same revision as tools/pc_module.py).
+          git init -q "$RUNNER_TEMP/hulk-recompiled"
+          git -C "$RUNNER_TEMP/hulk-recompiled" fetch -q --depth 1 https://github.com/lookingcoding/hulk-ultimate-destruction-recomp-xbox-ver-.git 2ab4b5ec0edb414cf19baf457a8d603768536d86
+          git -C "$RUNNER_TEMP/hulk-recompiled" checkout -q --detach FETCH_HEAD
+          git -C "$RUNNER_TEMP/hulk-recompiled" rev-parse HEAD | tee "$RUNNER_TEMP/upstream-commit.txt"
+      - name: Run upstream simulation regression tests on Linux host
+        run: |
+          set -euo pipefail
+          src="$RUNNER_TEMP/hulk-recompiled"
+          clang++ -std=c++20 -O2 -Wall -Wextra -Werror -I "$src/src" \
+            "$src/tests/simulation.cpp" -o "$RUNNER_TEMP/hulk-simulation-test"
+          "$RUNNER_TEMP/hulk-simulation-test"
+      - name: Cross-compile game simulation and RCF archive code for Android
+        run: |
+          set -euo pipefail
+          src="$RUNNER_TEMP/hulk-recompiled"
+          bin="$ANDROID_HOME/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          # Build actual game-ported source, not only a mock project.
+          "$bin/aarch64-linux-android29-clang++" -std=c++20 -O2 -fPIC \
+            -Wall -Wextra -Werror -I "$src/src" \
+            -c "$src/src/common/rcf.cpp" -o "$RUNNER_TEMP/hulk-rcf.o"
+          cat > "$RUNNER_TEMP/game-port-probe.cpp" <<'CPP'
+          #include "common/rcf.h"
+          #include "common/simulation.h"
+          extern "C" __attribute__((visibility("default")))
+          int hulkpocket_game_code_probe() {
+              hulk::SimulationClock clock;
+              const unsigned ticks = clock.Advance(hulk::SimulationClock::kStep);
+              const auto archive_offset = hulk::AlignRcf(1);
+              return int(ticks == 1 && archive_offset == 0x800 &&
+                         hulk::SamePath("art/copyright-en.p3d", "ART\\copyright-en.p3d"));
+          }
+          CPP
+          # Also execute these game-logic assertions on the Linux host.
+          clang++ -std=c++20 -O2 -Wall -Wextra -Werror -I "$src/src" \
+            "$RUNNER_TEMP/game-port-probe.cpp" "$src/src/common/rcf.cpp" \
+            -shared -fPIC -o "$RUNNER_TEMP/libhulkpocket-host-probe.so"
+          python3 - "$RUNNER_TEMP/libhulkpocket-host-probe.so" <<'PY'
+          import ctypes
+          import sys
+          lib = ctypes.CDLL(sys.argv[1])
+          assert lib.hulkpocket_game_code_probe() == 1, "Portable gameplay probe failed"
+          PY
+          "$bin/aarch64-linux-android29-clang++" -std=c++20 -O2 -fPIC \
+            -Wall -Wextra -Werror -I "$src/src" \
+            -c "$RUNNER_TEMP/game-port-probe.cpp" -o "$RUNNER_TEMP/hulk-game-port-probe.o"
+          "$bin/aarch64-linux-android29-clang++" -shared \
+            -Wl,-z,defs -Wl,-z,max-page-size=16384 \
+            "$RUNNER_TEMP/hulk-game-port-probe.o" "$RUNNER_TEMP/hulk-rcf.o" \
+            -o "$RUNNER_TEMP/libhulkpocket-game-port-probe.so"
+          "$bin/llvm-readelf" -h "$RUNNER_TEMP/libhulkpocket-game-port-probe.so" > "$RUNNER_TEMP/game-elf.txt"
+          grep -q 'AArch64' "$RUNNER_TEMP/game-elf.txt"
+          grep -q 'ELF64' "$RUNNER_TEMP/game-elf.txt"
+          "$bin/llvm-nm" -D "$RUNNER_TEMP/libhulkpocket-game-port-probe.so" > "$RUNNER_TEMP/game-symbols.txt"
+          grep -q hulkpocket_game_code_probe "$RUNNER_TEMP/game-symbols.txt"
+          echo "Compiled real platform-independent Hulk Recompiled game logic and RCF archive code as Android ARM64 shared library." >> "$GITHUB_STEP_SUMMARY"
+          echo "This is a game-source portability test, not a complete engine or playable APK." >> "$GITHUB_STEP_SUMMARY"
+      - name: Export original x86 kernel-thunk ARM64 smoke
+        uses: actions/upload-artifact@v4
+        with:
+          name: hulkpocket-xbe-kernel-ordinal-arm64-smoke
+          path: |
+            ${{ runner.temp }}/hulk-synthetic-xbe-kernel-android-arm64
+            ${{ runner.temp }}/xbe-kernel-machine-code/synthetic.xbe
+          if-no-files-found: error
+          retention-days: 7
+      - name: Export native Xbox call/return ARM64 test
+        uses: actions/upload-artifact@v4
+        with:
+          name: hulkpocket-xbe-call-stack-arm64-smoke
+          path: |
+            ${{ runner.temp }}/hulk-synthetic-xbe-calls-android-arm64
+            ${{ runner.temp }}/xbe-calls-machine-code/synthetic.xbe
+          if-no-files-found: error
+          retention-days: 7
+      - name: Export native Xbox memory-instruction ARM64 test
+        uses: actions/upload-artifact@v4
+        with:
+          name: hulkpocket-xbe-memory-opcodes-arm64-smoke
+          path: |
+            ${{ runner.temp }}/hulk-synthetic-xbe-memory-android-arm64
+            ${{ runner.temp }}/xbe-memory-machine-code/synthetic.xbe
+          if-no-files-found: error
+          retention-days: 7
+      - name: Export original-opcode Android ARM64 test executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: hulkpocket-genuine-x86-opcodes-arm64-smoke
+          path: |
+            ${{ runner.temp }}/hulk-synthetic-xbe-opcodes-android-arm64
+            ${{ runner.temp }}/xbe-original-machine-code/synthetic.xbe
+          if-no-files-found: error
+          retention-days: 7
+      - name: Export experimental ARM64 runtime library
+        uses: actions/upload-artifact@v4
+        with:
+          name: hulkpocket-portable-xbe-runtime-arm64
+          path: ${{ runner.temp }}/libhulkpocket-portable-xbe-dispatch.so
+          if-no-files-found: error
+          retention-days: 7
+      - name: Export Android ARM64 standalone XBE preflight CLI
+        uses: actions/upload-artifact@v4
+        with:
+          name: hulkpocket-xbe-preflight-cli-arm64
+          path: ${{ runner.temp }}/hulk-xbe-local-diagnostic-android-arm64
+          if-no-files-found: error
+          retention-days: 7
+      # Do not distribute upstream binaries, copyrighted assets, or recompiled game image.
+
+      - name: Show compiler cache statistics
+        if: always()
+        run: ccache --show-stats || true

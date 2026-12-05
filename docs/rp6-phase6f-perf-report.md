@@ -1,0 +1,5 @@
+# Phase 6F — preserve full performance telemetry
+
+The physical Phase 6E report (9) has 4,096-byte PERF records truncated by the Android pipe collector, including the final session interval and percentile fields. Emit primary timing and cumulative session metrics first, then bounded token-aligned counter parts (3000-byte payload each), all tagged with the exact same session_intervals. Retain counter parts in the report ring; the parser joins them by interval/part, deduplicates export repeats and ignores orphan parts. Legacy single-line reports remain supported. Other raw diagnostic limits remain unchanged. Test chunk reconstruction, oversize token marker, duplicate/orphan handling and old reports. No claim of FPS improvement from this change.
+
+Compare physical runs by session interval, not a sum of cumulative counters. A missing final partial window remains possible when stopping before the next 60-frame window. Use the restored percentile metrics and exact-module Simpleperf before changing guest code or claiming 30 FPS sustained.

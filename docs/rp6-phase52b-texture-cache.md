@@ -1,0 +1,7 @@
+# Phase 5.2B — bounded high-churn texture versions
+
+Baseline report: up to 512 versions of one raw key, 322.2 MiB extra decoded versions, 12.82 million candidate examinations. Cache already compares exact guest bytes and palettes and has a global per-core LRU; old versions persist until global pressure.
+
+Candidate: mark keys that receive another version; at guest Present prune only those groups using least-recently-bound unbound versions. Retain at most 16 versions at that checkpoint, or four when needed to constrain additional decoded bytes to 8 MiB (floor of four can exceed that byte target). Existing global limits still apply during frames; bound stages are never evicted. Retire pending commands once per core before actual destruction; no extra submit for every miss. Keep exact byte and palette comparisons, existing raw snapshots, texture formats and render-target paths. No changes to WSI, readbacks, or audio.
+
+Thresholds are experimental policy, not measured optima. Track version evictions/bytes, prune flushes, cache hits/decodes, candidate examinations, pool allocations/releases, PSS, frame pacing and visual output. Evicted recurring versions may need redecoding; compare matched routes to 70ceaec with same WSI setting and O2. Revert or tune separately if churn increases. The existing offscreen fixture checks A/B content and palette behavior; added test exercises many versions, a bound old version, pending draw retirement, exact sampled pixels and index integrity. Physical Android results remain pending.

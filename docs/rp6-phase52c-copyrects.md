@@ -1,0 +1,7 @@
+# Phase 5.2C — avoid obsolete destination readback
+
+The tested 253e87a run recorded 20,051 color reads and 12,037,939,200 GPU-to-CPU bytes. These totals do not prove that any particular readback is unnecessary. Guest RAM stores and loads are not generally trapped; keep eager guest publication, including Present and auxiliary target paths.
+
+The shared Vulkan backend now skips old destination readback only for CopyRects with a single full destination rectangle, separate non-overlapping source backing in checked guest RAM, and no active source alias. Retire outstanding draws first; overwrite all visible destination pixels, leave pitch padding untouched, upload color through the existing ReplaceColor path, retain depth/stencil and register the saved backing. Partial copies, overlapping copies, source-target copies and independent-device reference mode retain existing writeback. Contiguous rows use one memcpy when both pitches match the copied row width.
+
+Regression fixture exercises dirty target, independent full overwrite, expected skipped-readback counters, exact guest and GPU pixels, and stencil retention; existing tests cover partial copies and overlap. Counters distinguish eligible overwrites from actual avoided readbacks and their estimated payload; no predicted FPS gain. Full destination overwrite frequency in actual Hulk gameplay is unknown. Compare with 271e165 on the same route; further readback deferral requires proven guest access tracking. No changes to shaders, guest CPU, audio, WSI or texture policy.

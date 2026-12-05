@@ -9,6 +9,27 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0 # module_abi.py --check verifies legacy revisions
+      - name: Refuse game media, recompiled modules, binaries and secrets
+        run: |
+          python3 tools/check_publish_safety.py --self-test
+          python3 tools/check_publish_safety.py --tree
+      - name: Test cross-platform NDK tool resolution
+        run: python3 -m unittest discover -s tools -p 'test_ndk_tools.py' -v
+      - name: Test supplemental D3D symbol verification
+        run: python3 tools/supplemental_d3d_symbols.py --self-test
+      - name: Test local workflow selection
+        run: python3 tools/local_validate.py --self-test
+      - name: Test NV2A method census
+        run: python3 tools/census_nv2a_methods.py --self-test
+      - name: Test device automation report parsing and API coverage tool
+        run: |
+          python3 tools/rp6.py --self-test
+          python3 tools/rp6_bench.py --self-test
+          python3 tools/thunderclap_gap.py --self-test
+          g++ -std=c++17 -Wall -Wextra -Werror native/test_hulk_pad_trace.cpp -o /tmp/hulk-pad-trace-test
+          /tmp/hulk-pad-trace-test /tmp/hulk-test.hpad
       - name: Test XISO extraction
         run: python3 -m unittest discover -s tools -p 'test_xiso.py' -v
       - name: Test native engine packaging gate
@@ -17,6 +38,10 @@ jobs:
         run: python3 -m unittest discover -s tools -p 'test_build_native_engine.py' -v
       - name: Verify local XBE identity gate tests
         run: python3 -m unittest discover -s tools -p 'test_check_game_version.py' -v
+      - name: Test module script APK selection and git wrapper
+        run: python3 -m unittest discover -s tools -p 'test_find_apk.py' -v
+      - name: Module ABI compatibility and incompatibility tests
+        run: python3 -m unittest discover -s tools -p 'test_module_abi.py' -v
       - name: Test safe local disc preparation
         run: python3 -m unittest discover -s tools -p 'test_prepare_disc.py' -v
       - name: Install NDK
