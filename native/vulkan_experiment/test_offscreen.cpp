@@ -104,7 +104,16 @@ int main(int argc,char** argv){
             ctx->Checkpoint(10);ctx->Checkpoint(10+VulkanDeviceContext::CheckpointQuietFrames-1);ctx->cache_writer.Join();
             if(ctx->cache_checkpoints||std::filesystem::exists(dir/"spv"))throw std::runtime_error("Checkpoint before quiet period");
             ctx->Checkpoint(10+VulkanDeviceContext::CheckpointQuietFrames);ctx->cache_writer.Join();
-            if(ctx->cache_checkpoints!=1||ReadPipelineCache(ctx->pipeline_cache_path,ctx->cache_properties).empty())throw std::runtime_error("Pipeline checkpoint not written");
+            if(ctx->cache_checkpoints!=1||ReadPipelineCache(ctx->pipeline_cache_path,ctx->cache_properties).empty()){
+                size_t raw=0;vkGetPipelineCacheData(ctx->dev,ctx->pipeline_cache,&raw,nullptr);
+                std::vector<uint8_t> head(raw);if(raw)vkGetPipelineCacheData(ctx->dev,ctx->pipeline_cache,&raw,head.data());
+                uint32_t w[4]{};std::memcpy(w,head.data(),std::min<size_t>(raw,16));
+                throw std::runtime_error("Pipeline checkpoint not written: checkpoints="+std::to_string(ctx->cache_checkpoints)+
+                    " raw="+std::to_string(raw)+" header="+std::to_string(w[0])+","+std::to_string(w[1])+","+std::to_string(w[2])+","+std::to_string(w[3])+
+                    " props="+std::to_string(ctx->cache_properties.vendorID)+","+std::to_string(ctx->cache_properties.deviceID)+
+                    " uuid_match="+std::to_string(raw>=32&&!std::memcmp(head.data()+16,ctx->cache_properties.pipelineCacheUUID,16))+
+                    " file="+std::to_string(std::filesystem::exists(ctx->pipeline_cache_path)));
+            }
             ShaderDiskStore reread;reread.Configure((dir/"spv").string(),"checkpoint");
             if(reread.Loaded()!=1)throw std::runtime_error("Shader checkpoint not written");
             ctx->Checkpoint(1000);ctx->cache_writer.Join();
