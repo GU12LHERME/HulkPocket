@@ -991,12 +991,16 @@ int main(int argc,char** argv){
             throw std::runtime_error("Vulkan batch did not submit exactly once");
         Expect("batched distinct vertex colors",f.Pixel(32,32),{128,127,0,191});
         submits=f.queue_submissions;
+        // Telemetry is cumulative per core (the PERF report reads totals),
+        // and earlier cases already filled extended slots on this core.
+        // Assert this batch's own contribution, not process-wide totals.
+        const auto extended_before=f.extended_draws,budget_flushes_before=f.extended_budget_flushes;
         for(unsigned i=0;i<VulkanCore::BatchLimit;++i)f.Draw(argv[1],false,false,false);
         if(f.pending_draws!=VulkanCore::BatchLimit||f.queue_submissions!=submits)
             throw std::runtime_error("Extended batch flushed at old boundary");
         for(unsigned i=VulkanCore::BatchLimit;i<VulkanCore::MaxBatchLimit;++i)f.Draw(argv[1],false,false,false);
-        if(f.peak_pending_draws!=VulkanCore::MaxBatchLimit||f.extended_draws!=VulkanCore::BatchLimit||
-           f.extended_geometry_capacity>VulkanCore::ExtendedGeometryBudget||f.extended_budget_flushes)
+        if(f.peak_pending_draws!=VulkanCore::MaxBatchLimit||f.extended_draws-extended_before!=VulkanCore::MaxBatchLimit-VulkanCore::BatchLimit||
+           f.extended_geometry_capacity>VulkanCore::ExtendedGeometryBudget||f.extended_budget_flushes!=budget_flushes_before)
             throw std::runtime_error("Extended batch telemetry mismatch");
         if(f.pending_draws||f.queue_submissions!=submits+1)
             throw std::runtime_error("Vulkan batch limit failed");
