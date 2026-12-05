@@ -639,6 +639,13 @@ public:
         return window_presenter_->Present(window,generation,core_);
     }
 #endif
+    // Cumulative shader compiles, pipeline creations and texture decodes
+    // over all cores (slow-frame attribution; cheap, read once per present).
+    std::array<uint64_t,3> WorkCounters()const{
+        std::array<uint64_t,3> w{core_.shaders.Compiled(),core_.pipeline_creates,core_.texture_decodes};
+        for(const auto& [extent,a]:aux_)if(a.core){w[0]+=a.core->shaders.Compiled();w[1]+=a.core->pipeline_creates;w[2]+=a.core->texture_decodes;}
+        return w;
+    }
     std::array<uint8_t,4> ReadPixel(uint32_t x,uint32_t y){if(!core_.frame_valid||x>=core_.W||y>=core_.H)throw std::out_of_range("Invalid Vulkan pixel read");return core_.Pixel(x,y);}
     void ReadbackColor(const gpu::Surface& s){Target(s);Writeback(VulkanCore::ReadReason::Present);}
     void BeginRotatedFrame(const gpu::Surface& s){

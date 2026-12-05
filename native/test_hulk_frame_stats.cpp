@@ -41,6 +41,13 @@ int main(){
     assert(w.worst.draw==20000&&w.worst.replay==10000&&w.worst.draws==20&&w.ResidualUs()==42000);
     w={};w.Add(3,33000,{1000,500,0,0,0,0,0,1});
     assert(w.frame==3&&w.worst.draw==1000&&w.ResidualUs()==32000);
+    // Work attribution: only slow frames that compiled or created pipelines count.
+    w={};w.Add(0,0,{0,0,0,0,0,0,0,0,2,1,5});
+    w.Add(1,60000,{40000,30000,0,0,0,0,0,9,5,4,9});
+    w.Add(2,55000,{70000,50000,0,0,0,0,0,18,5,4,12});
+    w.Add(3,33000,{80000,55000,0,0,0,0,0,27,6,4,12});
+    assert(w.over50==2&&w.over50_compile==1&&w.frame==1);
+    assert(w.worst.compiles==3&&w.worst.pipelines==3&&w.worst.decodes==4);
     hulkpocket::HulkHookProfile disabled(false),enabled(true);
     for(unsigned i=0;i<4096;++i){
         hulkpocket::HulkHookProfile::Scope off(disabled,1,1);

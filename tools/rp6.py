@@ -298,7 +298,7 @@ def summarize(report: str, extra: dict | None = None, gameplay=None) -> dict:
                     "vk_parked_color_host_bytes", "vk_deferred_color_copies", "vk_combined_color_copy_submits", "vk_color_mirror_builds", "vk_color_mirror_hits", "vk_guest_color_stores", "vk_texture_index_lookups", "vk_texture_index_candidates", "vk_descriptor_set_reuses", "vk_descriptor_set_misses",
                     "vk_descriptor_base_writes", "t_descriptor_ms", "vk_deferred_texture_uploads", "vk_combined_texture_submits", "vk_deferred_restores", "vk_combined_restore_submits", "slow_max_ms", "slow_max_interval", "slow_draw_ms", "slow_replay_ms",
                     "slow_guest_residual_ms", "slow_draws", "slow_readback_ms", "slow_window_ms", "slow_wait_ms", "slow_vblank_ms",
-                    "slow_post_ms", "slow_over50", "slow_over67", "vk_read_other", "vk_read_aux_guest", "vk_read_aux_entry",
+                    "slow_post_ms", "slow_over50", "slow_over67", "slow_over50_compile", "slow_compiles", "slow_pipelines", "slow_decodes", "vk_read_other", "vk_read_aux_guest", "vk_read_aux_entry",
                     "vk_read_target_switch", "vk_read_copyrects", "vk_read_present", "vk_read_sync", "vk_read_hit_other",
                     "vk_read_hit_aux_guest", "vk_read_hit_aux_entry", "vk_read_hit_target_switch", "vk_read_hit_copyrects",
                     "vk_read_hit_present", "vk_read_hit_sync", "vk_present_frames", "vk_present_submits", "vk_present_rebuilds",

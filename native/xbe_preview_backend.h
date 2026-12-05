@@ -58,15 +58,19 @@ public:
         return false;
     }
     std::string PerfCounters()const{return vk_?vk_->PerfCounters():std::string();}
+    std::array<uint64_t,3> WorkCounters()const{return vk_?vk_->WorkCounters():std::array<uint64_t,3>{};}
 };
+inline std::array<uint64_t,3> PreviewWorkCounters(const XbePreviewBackend& b){return b.WorkCounters();}
 inline bool PreviewGpuPresent(XbePreviewBackend& b){return b.PresentWindow();}
 inline std::string PreviewPerfCounters(const XbePreviewBackend& b){return b.PerfCounters();}
 }
 #else
+#include <array>
 #include <string>
 namespace hulkpocket {
 using XbePreviewBackend=XbeGlesBackend;
 inline bool PreviewGpuPresent(XbeGlesBackend&){return false;}
 inline std::string PreviewPerfCounters(const XbeGlesBackend&){return {};}
+inline std::array<uint64_t,3> PreviewWorkCounters(const XbeGlesBackend&){return {};}
 }
 #endif
