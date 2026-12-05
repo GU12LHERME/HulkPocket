@@ -94,3 +94,45 @@ Local first (user decision 2026-11-29): validate every fix on the PC and send th
 
 - Disk: `dev.ps1 disk` reports C: free space and build/cache sizes. Local CI deletes RUNNER_TEMP of passing jobs (`--keep-temp` keeps it); rp6 keeps 20 runs; pc_module refuses with < 10 GB free.
 - Device runs: timeout 900 s, stall 120 s, battery 45 C (overridable); the app is force-stopped on any limit and the reason is recorded.
+
+## Handoff from ChatGPT — 2026-12-05
+
+Read this section as a dated historical checkpoint, not a substitute for inspecting HEAD, the local working tree, and the latest device reports. Start with git status, recent history, existing documentation and build provenance; do not discard local changes. Use the existing scripts and RTK if configured. Prefer focused inspection over repeatedly reading huge logs.
+
+### Current release and validation state
+
+- Development target: Retroid Pocket 6, Snapdragon 8 Gen 2 / Adreno 740, Android ARM64, Vulkan first. Aim for native 30 FPS sustained (33.33 ms/frame), faithful gameplay and stable audio. Experimental 60 FPS is not the current priority.
+- Last code revision observed remotely on 2026-12-05: `d66dab787ed5ed921fee34c80fc14d5c2b895d44`. Its Android ARM64 smoke and XboxXBE-Recomp ARM64 workflows passed (runs 47274745180 and 47274745234).
+- Recent code changes: `7c8a34c` records/replays native RP6 controller states by guest frame; `5f3481a` validates route identity and confirmed gameplay benchmark windows; `fb83aee` normalizes Windows ADB line endings during capture export; `d66dab7` derives neutral controller tails for stable benchmark scenes.
+- Last APK workflow observed successful: run 47272243193 at `5f3481a`. This does not establish an APK or compatible module for the latest code revision. No GitHub Release was listed at the checkpoint. Recheck before reporting.
+- Historical release target was 0.4.0 RC1, following 0.3.1 Playable Preview Dev; verify actual version from source rather than assuming it is unchanged.
+
+### Historical physical benchmarks (not current HEAD measurements)
+
+| Metric | Earlier baseline | Phase 2 | Later physical run |
+|---|---:|---:|---:|
+| Mean FPS | 18.298 | 26.267 | 28.411 |
+| Mean frame time (ms) | 54.649 | 38.070 | 35.197 |
+| Heavy frame time (ms) | 60.19 | 39.00 | 35.241 |
+| P95 (ms) | 71 | 45 | 42 |
+| P99 (ms) | 79.5 | 50.5 | 50.5 |
+| 1% low (FPS) | 9.601 | 13.402 | 14.106 |
+| Peak RSS (MiB) | 1500 | 876.6 | 309.9 |
+
+Later physical run: 4560 frames over 160.46 s; heavy draw processing 16.487 ms, replay 10.691 ms, guest residual 15.784 ms, Vulkan presentation 1.373 ms. Vulkan reserved memory 96 MiB; extra texture versions 11.15 MiB; 9160 decodes and 8312 evictions; 25342 color readbacks, about 15 GB GPU-to-CPU. Swapchain rebuilt once, 4560 presentations, zero fallbacks or surface errors; audio underruns/overruns zero. Historical preceding memory figures: RSS 627.9 MiB, Vulkan 416 MiB, extra texture versions 322.2 MiB. Reports previously referenced as HulkPocket-preview(7).txt and (8).txt; verify local originals and embedded revision/settings before treating as comparable. A historical physically validated revision was `26fad41e31cf086d24867fa18eb127694ed90953`; do not assume latest code has been tested on hardware.
+
+### Priorities and acceptance
+
+1. Establish reproducible RP6 route baselines using the new recording/replay tooling; confirm actual gameplay windows, same settings, thermal conditions, and report provenance. Compare median/mean, P95/P99, 1% low, memory, audio, and visual correctness.
+2. Profile draws and guest execution (Simpleperf where feasible): granular state invalidation, cache reuse, fewer binds/allocations, and measured compiler tuning (O2/O3/LTO/PGO only if justified).
+3. Reduce unnecessary GPU-to-CPU readbacks, restore/copy operations and fence waits, especially bloom/blur/auxiliary targets. Maintain guest-visible coherence, strict rendering semantics and correctness; never skip required work to improve counters.
+4. Improve adaptive texture retention and partial uploads where evidence supports it. Protect the established swapchain, memory and audio gains.
+5. Verify lifecycle, saves, input, mission progression, physics, AI, visual effects and launcher behavior. Limit excessive logs in normal gameplay; preserve opt-in diagnostics.
+
+Historical RC1 goals: sustained 30 FPS, frame time <=33.33 ms, P95 near 33.33 ms, aspirational 1% low >=25 FPS, RSS peak <350 MiB, persistent swapchain, no crashes/regressions, zero audio underrun/overrun, working physical controls, compatible saves, matching APK/module. These are acceptance goals, not proven results. Report remaining gaps honestly.
+
+### Required handoff for every testable update
+
+Always include a short Portuguese physical-test section: exact revision and APK link or verified local path; exact PowerShell update/build/install commands; WSL module-generation command using the actual APK SHA-256 if the current tooling requires it; module path (normally `build/pc-module/HulkPocket-module.zip`); matching APK/module revision; launcher options (Vulkan on, experimental 60 FPS off, profiling off for normal benchmark, widescreen on unless testing a different setting); route, duration and what to verify. Inspect current script help before inventing flags. Never provide a guessed artifact link or claim a module exists without checking. Private game-derived modules remain local, never uploaded. Local build/test first; CI final check, with physical RP6 evidence required for gameplay claims. Keep the user's existing installation and saves intact.
+
+After each meaningful change, maintain concise milestone notes in docs with measured results and remaining blockers. Keep CLAUDE.md as durable operational guidance rather than a full log. Follow the existing hard rules above, especially branch/push policy and publication safety.
