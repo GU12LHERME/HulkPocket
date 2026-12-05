@@ -6,6 +6,11 @@ on:
       - '.github/workflows/android-apk.yml'
       - 'native/**'
       - 'tools/export_hulk_preview.py'
+      - 'tools/module_abi.py'
+      - 'tools/link_hulk_cached.py'
+      - 'tools/build_xbe_android.py'
+      - 'tools/pc_module.py'
+      - 'tools/fetch_sdk_context.py'
       - 'third_party/xboxxberecomp/**'
   workflow_dispatch:
 permissions:
@@ -15,6 +20,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0 # module_abi.py --check verifies legacy revisions
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -33,6 +40,8 @@ jobs:
           test "$(git hash-object android/app/src/main/cpp/sdk/cpu/x86_context.h)" = a02e10b8e2069920529d79d1f4e2413c73cb5f10
       - name: Validate local preview package metadata
         run: python3 tools/export_hulk_preview.py --self-test
+      - name: Refuse a stale module ABI before embedding it in the APK
+        run: python3 tools/module_abi.py --check
       - name: Select experimental Vulkan APK only on Vulkan branch
         run: |
           if [ "$GITHUB_REF_NAME" = experiment-vulkan-runtime ]; then

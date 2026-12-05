@@ -5,15 +5,21 @@ Reads BuildConfig.PREVIEW_REVISION from each candidate (APK or CI artifact zip),
 drops revisions that are not on origin/<branch>, prefers CI downloads, then the
 revision nearest the branch tip. If the newest download carries an older
 revision than that choice, or files disagree in a way the rule cannot settle,
-the user chooses. Prints one JSON line {"path","revision","source"} on stdout.
+the user chooses. Prints one JSON line {"path","revision","abi","source"} on stdout.
 """
 import argparse, io, json, pathlib, re, subprocess, sys, zipfile
 
 DEX = re.compile(r"classes\d*\.dex")
 REV = re.compile(rb"\x28([0-9a-f]{40})\x00")  # dex string: uleb128 length 40, bytes, NUL
+ABI = re.compile(rb"\x40([0-9a-f]{64})\x00")  # BuildConfig.MODULE_ABI (64 hex), absent in older APKs
 
 
 def apk_revision(path):
+    return apk_identity(path)[0]
+
+
+def apk_identity(path):
+    """(revision, module ABI or None)."""
     with zipfile.ZipFile(path) as z:
         names = z.namelist()
         if not any(DEX.fullmatch(n) for n in names):  # CI artifact: zip holding the .apk
@@ -26,13 +32,17 @@ def apk_revision(path):
 
 
 def _dex_revision(apk):
-    hits = set()
+    hits, abis = set(), set()
     for n in apk.namelist():
         if DEX.fullmatch(n):
-            hits |= {m.decode() for m in REV.findall(apk.read(n))}
+            data = apk.read(n)
+            hits |= {m.decode() for m in REV.findall(data)}
+            abis |= {m.decode() for m in ABI.findall(data)}
     if len(hits) != 1:
         raise ValueError(f"{len(hits)} embedded revision candidates")
-    return hits.pop()
+    if len(abis) > 1:
+        raise ValueError(f"{len(abis)} embedded module ABI candidates")
+    return hits.pop(), (abis.pop() if abis else None)
 
 
 def candidates(root, downloads):
@@ -102,16 +112,16 @@ def main(argv=None):
     items = []
     for path, src in found:
         try:
-            rev = apk_revision(path)
+            rev, abi = apk_identity(path)
         except (ValueError, zipfile.BadZipFile, OSError) as e:
             sys.stderr.write(f"ignorado {path}: {e}\n"); continue
         dist = tip_distance(root, rev, a.ref)
         if dist is None:
             sys.stderr.write(f"ignorado {path}: revisao {rev[:7]} fora de {a.ref}\n"); continue
-        items.append({"path": str(path), "revision": rev, "source": src,
+        items.append({"path": str(path), "revision": rev, "abi": abi, "source": src,
                       "mtime": path.stat().st_mtime, "distance": dist})
     chosen = select(items, ask)
-    print(json.dumps({k: chosen[k] for k in ("path", "revision", "source")}))
+    print(json.dumps({k: chosen[k] for k in ("path", "revision", "abi", "source")}))
     return 0
 
 

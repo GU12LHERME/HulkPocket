@@ -20,9 +20,20 @@ public final class PreviewLauncherActivity extends Activity {
     private File root(){return getFilesDir();}
     private File disc(){return new File(root(),getPreferences(0).getString("disc","missing"));}
     private File module(){return new File(root(),getPreferences(0).getString("module","missing"));}
+    // Format 2: the module ABI must equal this APK's (tools/module_abi.py), so a
+    // module survives APK updates that keep the module-side contract. Format 1
+    // (revision-bound) is accepted only for the APK's own revision or for a
+    // revision whose tree was verified at build time to give the same ABI.
+    static boolean compatible(String format,String revision,String abi){
+        if("2".equals(format))return abi!=null&&abi.matches("[0-9a-f]{64}")&&BuildConfig.MODULE_ABI.equals(abi);
+        if(!"1".equals(format)||revision==null||!revision.matches("[0-9a-f]{40}"))return false;
+        if(BuildConfig.PREVIEW_REVISION.equals(revision))return true;
+        for(String r:BuildConfig.LEGACY_MODULE_REVISIONS.split(","))if(r.equals(revision))return true;
+        return false;
+    }
     private void update(){
         boolean d=new File(disc(),"default.xbe").isFile(),m=module().isFile()&&
-            BuildConfig.PREVIEW_REVISION.equals(getPreferences(0).getString("moduleRevision",""));
+            compatible(getPreferences(0).getString("moduleFormat","1"),getPreferences(0).getString("moduleRevision",""),getPreferences(0).getString("moduleAbi",""));
         boolean matched=m&&d&&getPreferences(0).getString("discSha","").equals(getPreferences(0).getString("moduleXbe",""))&&
             !getPreferences(0).getString("discSha","").isEmpty();
         status.setText("Versão experimental • USA\nJogo: "+(d?"importado":"não importado")+"\nMódulo ARM64: "+(m?"importado":"não importado"));
@@ -148,9 +159,9 @@ public final class PreviewLauncherActivity extends Activity {
                 }
             }
         }
-        if(!meta||!code||!"1".equals(p.getProperty("format"))||!BuildConfig.PREVIEW_REVISION.equals(p.getProperty("revision"))||
+        if(!meta||!code||!compatible(p.getProperty("format"),p.getProperty("revision"),p.getProperty("module_abi"))||
            !p.getProperty("fvf","").matches("[0-9A-Fa-f]{8}")||!p.getProperty("xbe_sha256","").matches("[0-9a-f]{64}")||
-           !p.getProperty("module_sha256","").equals(sha(target)))throw new IOException("Pacote inválido ou de revisão diferente do APK");
+           !p.getProperty("module_sha256","").equals(sha(target)))throw new IOException("Pacote inválido ou com ABI de módulo incompatível com o APK");
         if(!p.getProperty("guest_opt","unknown").matches("unknown|O2|O3"))throw new IOException("Variante guest inválida");
         byte[] h=new byte[20];try(DataInputStream in=new DataInputStream(new FileInputStream(target))){in.readFully(h);}
         if(h[0]!=127||h[1]!='E'||h[2]!='L'||h[3]!='F'||h[4]!=2||h[5]!=1||h[16]!=3||h[17]!=0||(h[18]&255)!=183||h[19]!=0)throw new IOException("Módulo não é ELF ARM64 compartilhado");
@@ -269,6 +280,7 @@ public final class PreviewLauncherActivity extends Activity {
             }else{
                 Properties p=importBundle(uri,target);
                 edit.putString("moduleRevision",p.getProperty("revision"))
+                    .putString("moduleFormat",p.getProperty("format")).putString("moduleAbi",p.getProperty("module_abi",""))
                     .putString("moduleXbe",p.getProperty("xbe_sha256")).putString("moduleFvf",p.getProperty("fvf"))
                     .putString("moduleGuestOpt",p.getProperty("guest_opt","unknown")).putString("moduleSha",p.getProperty("module_sha256"));
             }
@@ -281,7 +293,7 @@ public final class PreviewLauncherActivity extends Activity {
     }
     private boolean matched(){
         boolean d=new File(disc(),"default.xbe").isFile(),m=module().isFile()&&
-            BuildConfig.PREVIEW_REVISION.equals(getPreferences(0).getString("moduleRevision",""));
+            compatible(getPreferences(0).getString("moduleFormat","1"),getPreferences(0).getString("moduleRevision",""),getPreferences(0).getString("moduleAbi",""));
         String discSha=getPreferences(0).getString("discSha","");
         return d&&m&&!discSha.isEmpty()&&discSha.equals(getPreferences(0).getString("moduleXbe",""));
     }
@@ -316,7 +328,7 @@ public final class PreviewLauncherActivity extends Activity {
             }catch(IOException ex){error=ex.getMessage();}
             final String message=error;
             if(out!=null)try(FileWriter w=new FileWriter(new File(out,"launcher-status.txt"))){
-                w.write("result="+(message==null?"ok":"error")+"\nrevision="+BuildConfig.PREVIEW_REVISION+"\nmatched="+matched()+
+                w.write("result="+(message==null?"ok":"error")+"\nrevision="+BuildConfig.PREVIEW_REVISION+"\nmodule_abi="+BuildConfig.MODULE_ABI+"\nmatched="+matched()+
                     (message==null?"":"\nerror="+message.replace('\n',' '))+"\n");
             }catch(IOException ignored){}
             runOnUiThread(()->{

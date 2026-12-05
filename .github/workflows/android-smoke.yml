@@ -9,6 +9,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0 # module_abi.py --check verifies legacy revisions
       - name: Refuse game media, recompiled modules, binaries and secrets
         run: |
           python3 tools/check_publish_safety.py --self-test
@@ -38,6 +40,8 @@ jobs:
         run: python3 -m unittest discover -s tools -p 'test_check_game_version.py' -v
       - name: Test module script APK selection and git wrapper
         run: python3 -m unittest discover -s tools -p 'test_find_apk.py' -v
+      - name: Module ABI compatibility and incompatibility tests
+        run: python3 -m unittest discover -s tools -p 'test_module_abi.py' -v
       - name: Test safe local disc preparation
         run: python3 -m unittest discover -s tools -p 'test_prepare_disc.py' -v
       - name: Install NDK

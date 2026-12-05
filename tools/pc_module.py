@@ -140,11 +140,19 @@ def stamp_ok(path: pathlib.Path, data: dict) -> bool:
 
 def build_module(a) -> int:
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    import module_abi
+    abi = module_abi.compute(ROOT)
+    if module_abi.load(ROOT)[0] != abi:
+        log(f"warning: {module_abi.STORE} is stale; APKs built from this tree will reject the module (run tools/module_abi.py --write)")
+    if a.expected_abi and a.expected_abi != abi:
+        raise SystemExit(f"Module ABI mismatch: APK expects {a.expected_abi}, this tree builds {abi}")
     if a.expected_revision:
+        # Compatibility is the module ABI, not the commit: an APK from another
+        # revision is accepted only if that revision's tree has the same ABI.
         expected = subprocess.check_output(["git", "rev-parse", "--verify", a.expected_revision + "^{commit}"], cwd=ROOT, text=True).strip()
-        if expected != revision:
-            raise SystemExit(f"APK revision mismatch: expected {expected}, current {revision}")
-    log(f"guest optimization {a.guest_opt}, revision {revision}")
+        if expected != revision and module_abi.compute(ROOT, expected) != abi:
+            raise SystemExit(f"APK revision {expected[:7]} has a different module ABI than this tree ({revision[:7]})")
+    log(f"guest optimization {a.guest_opt}, revision {revision}, module ABI {abi[:12]}")
     work = pathlib.Path(a.work).expanduser()
     work.mkdir(parents=True, exist_ok=True)
     xbe_src = pathlib.Path(a.xbe)
@@ -207,8 +215,8 @@ def build_module(a) -> int:
     out = ROOT / "build" / ("pc-module" if a.guest_opt == "O2" else "pc-module-" + a.guest_opt.lower()) / "HulkPocket-module.zip"
     out.parent.mkdir(parents=True, exist_ok=True)
     run([sys.executable, ROOT / "tools/export_hulk_preview.py", "--module", module, "--xbe", xbe, "--fvf", fvf,
-         "--revision", revision, "--readelf", ndk_bin / "llvm-readelf", "--output", out, "--guest-opt", a.guest_opt])
-    meta = {"revision": revision, "guest_opt": a.guest_opt, "xbe_sha256": xbe_sha, "fvf": fvf, "sdk": SDK_REV, "hulk_config": HULK_REV,
+         "--revision", revision, "--module-abi", abi, "--readelf", ndk_bin / "llvm-readelf", "--output", out, "--guest-opt", a.guest_opt])
+    meta = {"revision": revision, "module_abi": abi, "guest_opt": a.guest_opt, "xbe_sha256": xbe_sha, "fvf": fvf, "sdk": SDK_REV, "hulk_config": HULK_REV,
             "module_sha256": hashlib.sha256(module.read_bytes()).hexdigest(), "seconds": round(time.monotonic() - t0, 1)}
     (out.parent / "module.json").write_text(json.dumps(meta, indent=1))
     if a.profile_symbols:
@@ -273,7 +281,8 @@ def main() -> int:
     p.add_argument("--min-free-gb", type=float, default=10)
     p.add_argument("--guest-opt", choices=VARIANTS, default="O2", help="generated guest optimization (O3 experimental; isolated cache/output)")
     p.add_argument("--profile-symbols", action="store_true", help="save private matching ELF and address symbol map for simpleperf")
-    p.add_argument("--expected-revision", help="APK git revision; refuse a mismatched module build")
+    p.add_argument("--expected-revision", help="APK git revision; refuse unless its module ABI equals this tree's")
+    p.add_argument("--expected-abi", help="APK module ABI (BuildConfig.MODULE_ABI); refuse a different one")
     p.add_argument("--self-test", action="store_true")
     p.add_argument("--references", action="store_true", help="clone pinned Thunderclap into WORK/thunderclap (docs reference)")
     a = p.parse_args()

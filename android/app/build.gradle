@@ -8,6 +8,15 @@ android {
  defaultConfig {
   def revision = providers.exec { commandLine 'git', 'rev-parse', 'HEAD' }.standardOutput.asText.get().trim()
   buildConfigField 'String', 'PREVIEW_REVISION', '"' + revision + '"'
+  // Module compatibility is the module ABI (tools/module_abi.py), not the commit.
+  def abiStore = new Properties()
+  rootProject.file('../native/hulk_module_abi.properties').withInputStream { abiStore.load(it) }
+  def moduleAbi = abiStore.getProperty('module_abi', '')
+  def legacyRevisions = abiStore.getProperty('legacy_revisions', '')
+  if (!(moduleAbi ==~ /[0-9a-f]{64}/) || !(legacyRevisions ==~ /([0-9a-f]{40}(,[0-9a-f]{40})*)?/))
+   throw new GradleException('Invalid native/hulk_module_abi.properties: run tools/module_abi.py --write')
+  buildConfigField 'String', 'MODULE_ABI', '"' + moduleAbi + '"'
+  buildConfigField 'String', 'LEGACY_MODULE_REVISIONS', '"' + legacyRevisions + '"'
   def vkPreview = providers.gradleProperty('hulkVulkanPreview').orElse('false').get() == 'true'
   buildConfigField 'boolean', 'VULKAN_PREVIEW', vkPreview.toString()
   externalNativeBuild { cmake { arguments '-DANDROID_STL=c++_shared', "-DHULK_ENABLE_VULKAN_PREVIEW=${vkPreview ? 'ON' : 'OFF'}" } }

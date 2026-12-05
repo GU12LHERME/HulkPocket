@@ -62,6 +62,14 @@ class FindApkTest(unittest.TestCase):
         self.assertEqual(find_apk.apk_revision(self.root / "a.apk"), self.new)
         self.assertEqual(find_apk.apk_revision(self.root / "a.zip"), self.new)
 
+    def test_module_abi_extracted_when_present(self):
+        apk = self.root / "abi.apk"; apk.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(apk, "w") as z:
+            z.writestr("classes.dex", dex(self.new) + b"\x40" + b"ab" * 32 + b"\x00")
+        self.assertEqual(find_apk.apk_identity(apk), (self.new, "ab" * 32))
+        write_apk(self.root / "old.apk", self.new)
+        self.assertEqual(find_apk.apk_identity(self.root / "old.apk"), (self.new, None))
+
     def test_fresh_ci_download_beats_older_extracted_apk(self):
         # Regression: an older build\ci-apk APK (5f3481a) was picked over the new CI zip (ad5eb83).
         old = self.root / "build/ci-apk/5f3481a/app-debug.apk"; write_apk(old, self.old); self.touch(old, 2000)
