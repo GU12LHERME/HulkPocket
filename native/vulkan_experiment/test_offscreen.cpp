@@ -1005,6 +1005,43 @@ int main(int argc,char** argv){
         if(f.pending_draws||f.queue_submissions!=submits+1)
             throw std::runtime_error("Vulkan batch limit failed");
         Expect("bounded batch final color",f.Pixel(32,32),{0,255,0,255});
+        {
+            // CPU-read buffers prefer a cached coherent memory type when the
+            // device offers one for them; upload staging stays as before.
+            VkMemoryRequirements req{};vkGetBufferMemoryRequirements(f.dev,f.readback.b,&req);
+            const auto cached=f.FindType(req.memoryTypeBits,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|
+                VK_MEMORY_PROPERTY_HOST_COHERENT_BIT|VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+            if(f.readback.cached!=(cached!=VulkanCore::NoMemoryType)||
+               f.host_read_buffers_cached+f.host_read_buffers_uncached==0||
+               (f.readback.cached&&!f.host_read_buffers_cached))
+                throw std::runtime_error("Readback buffer memory type preference");
+            // ReplaceColor fills the CPU mirror directly and only streams into
+            // staging. The mirror and a forced GPU re-read must both equal the
+            // swapped input, with guest row padding ignored.
+            const uint32_t pitch=f.W*4+16;
+            std::vector<uint8_t> bgra(size_t(pitch)*f.H,0xEE);
+            for(uint32_t y=0;y<f.H;++y)for(uint32_t x=0;x<f.W;++x){
+                auto* p=bgra.data()+size_t(y)*pitch+size_t(x)*4;
+                p[0]=uint8_t(x*3);p[1]=uint8_t(y*5);p[2]=uint8_t(x^y);p[3]=uint8_t(255-x);
+            }
+            const auto restores=f.restore_noops;
+            f.ReplaceColor(bgra.data(),pitch);
+            if(f.restore_noops!=restores||!f.readback_valid)throw std::runtime_error("ReplaceColor did not upload");
+            auto check=[&](const uint8_t* rgba,const char* what){
+                for(uint32_t y=0;y<f.H;++y)for(uint32_t x=0;x<f.W;++x){
+                    const auto* p=bgra.data()+size_t(y)*pitch+size_t(x)*4;const auto* q=rgba+(size_t(y)*f.W+x)*4;
+                    if(q[0]!=p[2]||q[1]!=p[1]||q[2]!=p[0]||q[3]!=p[3])
+                        throw std::runtime_error(std::string(what)+" differs after ReplaceColor");
+                }
+            };
+            check(static_cast<const uint8_t*>(f.readback.data),"CPU readback mirror");
+            f.readback_valid=false;
+            check(f.ColorPixels(),"GPU color re-read");
+            // Unchanged bytes stay a no-op, and the next frame starts green again.
+            f.ReplaceColor(bgra.data(),pitch);
+            if(f.restore_noops!=restores+1)throw std::runtime_error("Identical ReplaceColor was not a no-op");
+            std::puts("readback memory preference and ReplaceColor mirror: exact");
+        }
         static_assert(VulkanCore::GeometryGrowth(64,32)==0);
         static_assert(VulkanCore::GeometryGrowth(32,64)==32);
         // Every slot now contains the current base descriptors. Reusing

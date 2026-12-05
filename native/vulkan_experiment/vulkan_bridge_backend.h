@@ -607,6 +607,9 @@ public:
         add("vk_main_extended_draws",core_.extended_draws);
         add("vk_main_extended_geometry_capacity",core_.extended_geometry_capacity);
         add("vk_main_extended_budget_flushes",core_.extended_budget_flushes);
+        uint64_t host_read_cached=core_.host_read_buffers_cached,host_read_uncached=core_.host_read_buffers_uncached;
+        for(const auto& [extent,a]:aux_)if(a.core){host_read_cached+=a.core->host_read_buffers_cached;host_read_uncached+=a.core->host_read_buffers_uncached;}
+        add("vk_readback_buffers_cached",host_read_cached);add("vk_readback_buffers_uncached",host_read_uncached);
         add("vk_cache_snapshot_bytes_avoided",snapshot_bytes);add("vk_packed_color_compares",packed_compares);
         add("vk_viewport_skips",viewport_skips);add("vk_scissor_skips",scissor_skips);add("vk_blend_constant_skips",blend_skips);
         add("vk_copy_full_overwrites",full_copy_overwrites_);add("vk_copy_readbacks_avoided",full_copy_readbacks_avoided_);

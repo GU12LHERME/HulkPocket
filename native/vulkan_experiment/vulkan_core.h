@@ -36,7 +36,7 @@ constexpr VkFormat Format=VK_FORMAT_R8G8B8A8_UNORM;
 inline void Check(VkResult r,const char* what){
     if(r!=VK_SUCCESS)throw std::runtime_error(std::string(what)+": "+std::to_string(r));
 }
-struct Buffer{VkBuffer b{};VkDeviceMemory m{};void* data{};VkDeviceSize capacity{};VkDeviceSize bytes{};};
+struct Buffer{VkBuffer b{};VkDeviceMemory m{};void* data{};VkDeviceSize capacity{};VkDeviceSize bytes{};bool cached{};};
 struct Image{VkImage image{};VkImageView view{};gpu::ImageMemory::Allocation alloc{};VkDeviceSize bytes{};};
 struct Vertex{float x,y,z;uint32_t color_or_normal;float u,v;};
 static_assert(sizeof(Vertex)==24);
@@ -438,21 +438,39 @@ struct VulkanCore{
             if(pool)vkDestroyCommandPool(dev,pool,nullptr);
         }
     }
-    uint32_t Type(uint32_t bits,VkMemoryPropertyFlags flags){
+    static constexpr uint32_t NoMemoryType=~0u;
+    uint32_t FindType(uint32_t bits,VkMemoryPropertyFlags flags)const{
         for(uint32_t i=0;i<mem.memoryTypeCount;++i)
             if((bits&(1u<<i))&&(mem.memoryTypes[i].propertyFlags&flags)==flags)return i;
-        throw std::runtime_error("No suitable Vulkan memory type");
+        return NoMemoryType;
     }
-    void CreateBuffer(Buffer& b,VkDeviceSize size,VkBufferUsageFlags usage){
+    uint32_t Type(uint32_t bits,VkMemoryPropertyFlags flags)const{
+        const auto type=FindType(bits,flags);
+        if(type==NoMemoryType)throw std::runtime_error("No suitable Vulkan memory type");
+        return type;
+    }
+    // Buffers the CPU reads back (color/depth/stencil readbacks) prefer a
+    // cached coherent type. Mobile drivers (Adreno) list an uncached,
+    // write-combined coherent type first: cheap for CPU writes, but every
+    // CPU read of it (channel swap, exact comparisons, aux parking) is
+    // many times slower. Coherent memory needs no invalidation, so the
+    // fence-then-read protocol is unchanged; without such a type keep the
+    // previous selection. Upload-only buffers keep write-combined memory.
+    uint64_t host_read_buffers_cached=0,host_read_buffers_uncached=0;
+    void CreateBuffer(Buffer& b,VkDeviceSize size,VkBufferUsageFlags usage,bool host_read=false){
         VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};ci.size=size;ci.usage=usage;
         Check(vkCreateBuffer(dev,&ci,nullptr,&b.b),"vkCreateBuffer");
         VkMemoryRequirements req{};vkGetBufferMemoryRequirements(dev,b.b,&req);
         VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};ai.allocationSize=req.size;
-        ai.memoryTypeIndex=Type(req.memoryTypeBits,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        constexpr VkMemoryPropertyFlags coherent=VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        const uint32_t cached_type=host_read?FindType(req.memoryTypeBits,coherent|VK_MEMORY_PROPERTY_HOST_CACHED_BIT):NoMemoryType;
+        ai.memoryTypeIndex=cached_type!=NoMemoryType?cached_type:Type(req.memoryTypeBits,coherent);
         Check(vkAllocateMemory(dev,&ai,nullptr,&b.m),"buffer memory");
         Check(vkBindBufferMemory(dev,b.b,b.m,0),"bind buffer");
         Check(vkMapMemory(dev,b.m,0,size,0,&b.data),"map buffer");b.capacity=size;
         b.bytes=req.size;buffer_bytes+=req.size;
+        b.cached=(mem.memoryTypes[ai.memoryTypeIndex].propertyFlags&VK_MEMORY_PROPERTY_HOST_CACHED_BIT)!=0;
+        if(host_read)++(b.cached?host_read_buffers_cached:host_read_buffers_uncached);
     }
     void Destroy(Buffer& b){
         buffer_bytes-=std::min<uint64_t>(buffer_bytes,b.bytes);
@@ -461,9 +479,9 @@ struct VulkanCore{
         if(b.m)vkFreeMemory(dev,b.m,nullptr);
         b={};
     }
-    void EnsureBuffer(Buffer& b,VkDeviceSize size,VkBufferUsageFlags usage){
+    void EnsureBuffer(Buffer& b,VkDeviceSize size,VkBufferUsageFlags usage,bool host_read=false){
         if(!size||size>64ull*1024*1024)throw std::invalid_argument("Invalid Vulkan upload size");
-        if(b.capacity<size){Destroy(b);CreateBuffer(b,size,usage);}
+        if(b.capacity<size){Destroy(b);CreateBuffer(b,size,usage,host_read);}
     }
     void CreateImage(Image& out,uint32_t width,uint32_t height,VkImageUsageFlags usage,VkFormat format=Format,VkImageAspectFlags aspect=VK_IMAGE_ASPECT_COLOR_BIT,uint32_t levels=1,bool cube=false,uint32_t slices=1){
         VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};ci.imageType=slices>1?VK_IMAGE_TYPE_3D:VK_IMAGE_TYPE_2D;
@@ -580,7 +598,7 @@ struct VulkanCore{
         uniform_stride=aligned(4096);constant_stride=aligned(192*16);
         CreateBuffer(uniform,VkDeviceSize(uniform_stride)*draw_batch_limit,VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
         CreateBuffer(vertex_constants,VkDeviceSize(constant_stride)*draw_batch_limit,VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
-        CreateBuffer(readback,VkDeviceSize(W)*H*4,VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        CreateBuffer(readback,VkDeviceSize(W)*H*4,VK_BUFFER_USAGE_TRANSFER_DST_BIT,true);
         CreateBuffer(staging,16,VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
         VkImageUsageFlags target_usage=VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT;
         if(context->window_swapchain){
@@ -934,8 +952,8 @@ struct VulkanCore{
         if(!source.image)throw std::logic_error("Missing Vulkan depth readback source");
         const size_t count=size_t(W)*H;
         FlushBatch();
-        EnsureBuffer(depth_readback,count*4,VK_BUFFER_USAGE_TRANSFER_DST_BIT);
-        EnsureBuffer(stencil_readback,count,VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        EnsureBuffer(depth_readback,count*4,VK_BUFFER_USAGE_TRANSFER_DST_BIT,true);
+        EnsureBuffer(stencil_readback,count,VK_BUFFER_USAGE_TRANSFER_DST_BIT,true);
         constexpr VkImageAspectFlags aspects=VK_IMAGE_ASPECT_DEPTH_BIT|VK_IMAGE_ASPECT_STENCIL_BIT;
         constexpr VkPipelineStageFlags tests=VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT|VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
         constexpr VkAccessFlags access=VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT|VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
@@ -1469,8 +1487,16 @@ struct VulkanCore{
         // Drain its previous reader before replacing or growing it.
         if(pending_restore)FlushBatch();
         EnsureBuffer(staging,VkDeviceSize(W)*H*4,VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
-        auto* dst=static_cast<uint8_t*>(staging.data);
-        for(uint32_t y=0;y<H;++y)SwapColorChannels(dst+size_t(y)*W*4,bgra+size_t(y)*pitch,W);
+        // Swap into the CPU-readable readback mirror, then stream it into
+        // the write-combined staging buffer: never read staging back. No
+        // GPU command writes readback outside ColorPixels, which always
+        // completes its copy before returning, so the CPU owns it here.
+        // Invalid until the copy is recorded: a throw below must not leave
+        // a "valid" mirror that differs from the GPU image.
+        readback_valid=false;
+        auto* mirror=static_cast<uint8_t*>(readback.data);
+        for(uint32_t y=0;y<H;++y)SwapColorChannels(mirror+size_t(y)*W*4,bgra+size_t(y)*pitch,W);
+        std::memcpy(staging.data,mirror,size_t(W)*H*4);
         // Append the restore after pending clears/draws instead of forcing
         // a separate clear-only submission. Staging is not used by draws.
         if(merge_passes&&HasPendingCommands())EndPass();else Begin();
@@ -1483,7 +1509,7 @@ struct VulkanCore{
         if(defer&&merge_passes){pending_restore=1;++deferred_restores;}
         else if(HasPendingCommands())FlushBatch(SubmitKind::Restore);else Submit(SubmitKind::Restore);
         cpu_to_gpu_bytes+=uint64_t(W)*H*4;
-        std::memcpy(readback.data,staging.data,size_t(W)*H*4);readback_valid=true;ColorChanged();
+        readback_valid=true;ColorChanged();
     }
     void Draw(const std::filesystem::path& root,bool packed,bool textured,bool blend,bool multi=false,const gpu::State* state=nullptr,bool second=false,const gpu::Assembled* guest=nullptr,bool dynamic=false,bool preserve=false,bool guest_viewport=false){
         ScopedUs draw_timing{us_draw};
