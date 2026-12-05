@@ -82,10 +82,50 @@ struct VulkanDeviceContext{
     bool window_swapchain=false;
     std::string pipeline_cache_path;
     std::map<VkFormat,VkFormatProperties> format_properties;
+    // Runtime SPIR-V shared by every core of this device (same thread).
+    hulkpocket::vkexp::ShaderDiskStore shader_store;
+    // Caches are also saved at quiet checkpoints, not only on a clean exit:
+    // Android often kills the process, which skipped the destructor save.
+    hulkpocket::vkexp::BackgroundWriter cache_writer;
+    static constexpr uint64_t CheckpointQuietFrames=300;
+    uint64_t pipeline_work=0,seen_work=0,saved_work=0,quiet_since=0,cache_checkpoints=0;
+    void NotePipelineCreated(){++pipeline_work;}
+    std::vector<uint8_t> PipelineSnapshot(){
+        if(!pipeline_cache||pipeline_cache_path.empty())return {};
+        size_t size=0;
+        if(vkGetPipelineCacheData(dev,pipeline_cache,&size,nullptr)!=VK_SUCCESS||size<32||size>PipelineDiskLimit)return {};
+        std::vector<uint8_t> data(size);
+        if(vkGetPipelineCacheData(dev,pipeline_cache,&size,data.data())!=VK_SUCCESS)return {};
+        data.resize(size);
+        return ValidPipelineCache(data,cache_properties)?EncodePipelineCache(data):std::vector<uint8_t>{};
+    }
+    // Called once per present. Saves after new pipelines or shaders appeared
+    // and none followed for CheckpointQuietFrames presents (about 10 s).
+    void Checkpoint(uint64_t frame){
+        const uint64_t work=pipeline_work+shader_store.Added();
+        if(work==saved_work)return;
+        if(work!=seen_work){seen_work=work;quiet_since=frame;return;}
+        if(frame-quiet_since<CheckpointQuietFrames)return;
+        saved_work=work;++cache_checkpoints;
+        auto pipeline=PipelineSnapshot();
+        auto shaders=shader_store.Dirty()?shader_store.TakeSnapshot():std::vector<uint8_t>{};
+        cache_writer.Run([pipeline_path=pipeline_cache_path,pipeline=std::move(pipeline),shader_path=shader_store.Path(),shaders=std::move(shaders)]{
+            if(!pipeline.empty())hulkpocket::vkexp::WriteFileAtomic(pipeline_path,pipeline);
+            if(!shaders.empty())hulkpocket::vkexp::WriteFileAtomic(shader_path,shaders);
+        });
+    }
     VulkanDeviceContext()=default;
     VulkanDeviceContext(const VulkanDeviceContext&)=delete;
     VulkanDeviceContext& operator=(const VulkanDeviceContext&)=delete;
     ~VulkanDeviceContext(){
+        cache_writer.Join();
+        if(shader_store.Enabled()&&shader_store.Dirty()){
+            const bool saved=hulkpocket::vkexp::WriteFileAtomic(shader_store.Path(),shader_store.TakeSnapshot());
+            std::fprintf(stderr,"HULK SHADER CACHE saved=%u entries=%zu\n",unsigned(saved),shader_store.Size());
+        }
+        if(shader_store.Enabled())
+            std::fprintf(stderr,"HULK SHADER CACHE summary state=%s loaded=%zu disk_hits=%zu added=%zu checkpoints=%llu\n",
+                shader_store.State(),shader_store.Loaded(),shader_store.Hits(),shader_store.Added(),(unsigned long long)cache_checkpoints);
         if(dev){
             const auto idle=vkDeviceWaitIdle(dev);
             if(pipeline_cache&&idle==VK_SUCCESS&&!pipeline_cache_path.empty()){
@@ -168,10 +208,12 @@ struct VulkanDeviceContext{
         VkPipelineCacheCreateInfo pci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
         cache_properties=props;
         std::vector<uint8_t> initial;
+        const char* pipeline_state="off";
         if(const char* path=std::getenv("HULK_PIPELINE_CACHE");path&&*path){
             pipeline_cache_path=std::string(path)+"."+std::to_string(props.vendorID)+"."+std::to_string(props.deviceID)+"."+std::to_string(props.driverVersion);
             try{initial=ReadPipelineCache(pipeline_cache_path,props);}
             catch(...){std::fprintf(stderr,"HULK PIPELINE CACHE load_failed=1\n");initial.clear();}
+            pipeline_state=!initial.empty()?"loaded":access(pipeline_cache_path.c_str(),F_OK)==0?"rejected":"missing";
             pci.initialDataSize=initial.size();pci.pInitialData=initial.empty()?nullptr:initial.data();
         }
         auto result=vkCreatePipelineCache(dev,&pci,nullptr,&pipeline_cache);
@@ -180,7 +222,11 @@ struct VulkanDeviceContext{
             result=vkCreatePipelineCache(dev,&pci,nullptr,&pipeline_cache);
         }
         Check(result,"pipeline cache");
-        if(!pipeline_cache_path.empty())std::fprintf(stderr,"HULK PIPELINE CACHE loaded_bytes=%zu\n",initial.size());
+        if(!pipeline_cache_path.empty())std::fprintf(stderr,"HULK PIPELINE CACHE loaded_bytes=%zu state=%s\n",initial.size(),pipeline_state);
+        const char* shader_path=std::getenv("HULK_SHADER_CACHE");
+        const char* shader_id=std::getenv("HULK_SHADER_CACHE_ID");
+        shader_store.Configure(shader_path?shader_path:"",shader_id?shader_id:"");
+        if(shader_store.Enabled())std::fprintf(stderr,"HULK SHADER CACHE state=%s entries=%zu\n",shader_store.State(),shader_store.Loaded());
     }
 };
 struct VulkanCore{
@@ -568,6 +614,7 @@ struct VulkanCore{
         if(context)throw std::logic_error("Vulkan core already initialized");
         if(!shared){shared=std::make_shared<VulkanDeviceContext>();shared->Init();}
         context=std::move(shared);
+        shaders.AttachDisk(&context->shader_store);
         instance=context->instance;physical=context->physical;dev=context->dev;queue=context->queue;family=context->family;
         mem=context->mem;limits=context->limits;pipeline_cache=context->pipeline_cache;
         const auto& enabled=context->enabled;
@@ -1340,6 +1387,7 @@ struct VulkanCore{
             VkGraphicsPipelineCreateInfo gp{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};gp.stageCount=2;gp.pStages=stages;gp.pVertexInputState=&vi;gp.pInputAssemblyState=&ia;gp.pViewportState=&vps;gp.pRasterizationState=&rs;gp.pMultisampleState=&ms;gp.pColorBlendState=&bs;gp.pDepthStencilState=&raster.depth;gp.pDynamicState=&dyn;gp.layout=pipeline_layout;gp.renderPass=pass;
             Check(vkCreateGraphicsPipelines(dev,pipeline_cache,1,&gp,nullptr,&created),"graphics pipeline");
             pipelines.emplace(key,CachedPipeline{created,++pipeline_tick});
+            context->NotePipelineCreated();
         }catch(...){
             if(created)vkDestroyPipeline(dev,created,nullptr);
             if(vs)vkDestroyShaderModule(dev,vs,nullptr);

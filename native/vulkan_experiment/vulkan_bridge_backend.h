@@ -602,6 +602,10 @@ public:
         auto add=[&](const char* key,uint64_t value){result+=' ';result+=key;result+='=';result+=std::to_string(value);};
         add("vk_transient_deferred_uploads",transient_deferred);
         add("vk_shader_local_hits",shader_local_hits);
+        if(core_.context){
+            add("vk_shader_disk_loaded",core_.context->shader_store.Loaded());add("vk_shader_disk_hits",core_.context->shader_store.Hits());
+            add("vk_shader_disk_added",core_.context->shader_store.Added());add("vk_cache_checkpoints",core_.context->cache_checkpoints);
+        }
         add("vk_main_draw_batch_limit",core_.draw_batch_limit);
         add("vk_main_peak_pending_draws",core_.peak_pending_draws);
         add("vk_main_extended_draws",core_.extended_draws);
@@ -653,6 +657,7 @@ public:
         core_.PruneTextureVersions();
         for(auto& [extent,a]:aux_)if(a.core)a.core->PruneTextureVersions();
         ++presented_frames_;
+        if(core_.context)core_.context->Checkpoint(presented_frames_);
     }
     void Sync(uint32_t data,uint32_t size)override{
         if(!size)return;

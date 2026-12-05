@@ -63,6 +63,11 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         // Collect mode: skip unsupported draws/methods and list every reason (diagnostic only).
         nativeCollect(getIntent().getBooleanExtra("collect",false));
         nativeDisplay(getIntent().getBooleanExtra("widescreen",false),getIntent().getBooleanExtra("fps60",false));
+        // Runtime shader disk cache identity: this exact build and install.
+        try{
+            long installed=getPackageManager().getPackageInfo(getPackageName(),0).lastUpdateTime;
+            android.system.Os.setenv("HULK_SHADER_CACHE_ID",BuildConfig.PREVIEW_REVISION+"-"+installed,true);
+        }catch(Exception ex){try{android.system.Os.unsetenv("HULK_SHADER_CACHE_ID");}catch(Exception ignored){}}
         File external=getExternalFilesDir(null);
         nativePadTrace(getIntent().getIntExtra("pad_mode",0),external==null?null:external.getAbsolutePath());
         new Thread(()->{

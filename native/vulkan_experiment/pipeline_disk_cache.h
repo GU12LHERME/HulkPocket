@@ -38,6 +38,14 @@ inline std::vector<uint8_t> ReadPipelineCache(const std::string& path,const VkPh
     if(!in.read(reinterpret_cast<char*>(data.data()),data.size())||header[2]!=PipelineCacheChecksum(data)||!ValidPipelineCache(data,p))return {};
     return data;
 }
+// Same envelope as WritePipelineCache, for writing on a background thread.
+inline std::vector<uint8_t> EncodePipelineCache(const std::vector<uint8_t>& bytes){
+    if(bytes.size()<32||bytes.size()>PipelineDiskLimit)return {};
+    const uint64_t header[]={PipelineCacheMagic,uint64_t(bytes.size()),PipelineCacheChecksum(bytes)};
+    std::vector<uint8_t> out(sizeof(header)+bytes.size());
+    std::memcpy(out.data(),header,sizeof(header));std::memcpy(out.data()+sizeof(header),bytes.data(),bytes.size());
+    return out;
+}
 // Unique private temporary file and atomic replacement. Never leave a
 // partly written cache at the final path. Failure is nonfatal.
 inline bool WritePipelineCache(const std::string& path,const std::vector<uint8_t>& bytes){

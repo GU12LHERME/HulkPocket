@@ -4,6 +4,7 @@
 #include "gpu/vertex.h"
 #include "android/vertex_hlsl.h"
 #include "fixed_two_sided.h"
+#include "shader_disk_cache.h"
 #include <algorithm>
 #include <cstring>
 #include <map>
@@ -34,7 +35,9 @@ class RuntimeShaders {
     Cache::value_type* last_vertex_=nullptr;
     Cache::value_type* last_pixel_=nullptr;
     std::string vertex_key_,pixel_key_;
-    size_t compiled_=0,hits_=0,evicted_=0,local_hits_=0;uint64_t tick_=0,next_id_=0;
+    size_t compiled_=0,hits_=0,evicted_=0,local_hits_=0,disk_hits_=0;uint64_t tick_=0,next_id_=0;
+    // Shared per device context; owned by the same renderer thread.
+    ShaderDiskStore* disk_=nullptr;
     static_assert(std::has_unique_object_representations_v<gpu::FixedKey>,"FixedKey must have no padding to serve as a cache key");
     static_assert(std::has_unique_object_representations_v<gpu::PixelKey>,"PixelKey must have no padding to serve as a cache key");
     template<class T> static void Append(std::string& k,const T& v){k.append(reinterpret_cast<const char*>(&v),sizeof v);}
@@ -45,17 +48,25 @@ class RuntimeShaders {
         if(last&&last->first==key){++hits_;++local_hits_;last->second.used=++tick_;return last->second.shader;}
         auto it=cache_.find(key);
         if(it!=cache_.end()){last=&*it;++hits_;it->second.used=++tick_;return it->second.shader;}
-        const std::string source=generate();
-        if(source.empty()||source.size()>1024*1024)throw std::invalid_argument("Invalid generated shader source");
-        auto code=Compile(source,stage);
-        if(code.size()>262144)throw std::runtime_error("Generated shader exceeds size bound");
+        // A disk entry was produced by this same build and install from the
+        // identical generator inputs, after the same validation passed.
+        ShaderDiskStore::Code code=disk_?disk_->Find(key):nullptr;
+        if(code)++disk_hits_;
+        else{
+            const std::string source=generate();
+            if(source.empty()||source.size()>1024*1024)throw std::invalid_argument("Invalid generated shader source");
+            auto words=Compile(source,stage);
+            if(words.size()>262144)throw std::runtime_error("Generated shader exceeds size bound");
+            code=std::make_shared<const std::vector<uint32_t>>(std::move(words));
+            ++compiled_;
+            if(disk_)disk_->Add(key,code);
+        }
         if(cache_.size()>=CacheLimit){
             last_vertex_=last_pixel_=nullptr;
             cache_.erase(std::min_element(cache_.begin(),cache_.end(),[](const auto& a,const auto& b){return a.second.used<b.second.used;}));
             ++evicted_;
         }
-        ++compiled_;
-        RuntimeShader shader{std::make_shared<const std::vector<uint32_t>>(std::move(code)),++next_id_};
+        RuntimeShader shader{std::move(code),++next_id_};
         last=&*cache_.emplace(key,Entry{shader,++tick_}).first;
         return last->second.shader;
     }
@@ -68,6 +79,8 @@ public:
     size_t Hits()const{return hits_;}
     size_t Evicted()const{return evicted_;}
     size_t LocalHits()const{return local_hits_;}
+    size_t DiskHits()const{return disk_hits_;}
+    void AttachDisk(ShaderDiskStore* store){disk_=store;}
     RuntimeShader Vertex(const gpu::State& s,const gpu::Assembled& a){
         if(owner_!=std::this_thread::get_id())throw std::logic_error("Shader compiler owner mismatch");
         if(!(a.regs&1))throw std::invalid_argument("Missing position register");

@@ -53,6 +53,61 @@ int main(int argc,char** argv){
             {std::fstream file(path,std::ios::binary|std::ios::in|std::ios::out);file.seekp(-1,std::ios::end);file.put(char(1));}
             if(!ReadPipelineCache(path.string(),props).empty())throw std::runtime_error("Corrupted opaque pipeline cache accepted");
         }
+        // Persistent runtime SPIR-V: exact roundtrip, foreign/corrupt/truncated
+        // files rejected whole, and a reloaded store replaces glslang compiles.
+        {
+            using Store=ShaderDiskStore;
+            auto path=std::filesystem::current_path()/("hulk-shader-regression-"+std::to_string(getpid()));
+            struct Cleanup {std::filesystem::path path;~Cleanup(){std::error_code ec;std::filesystem::remove(path,ec);}} cleanup{path};
+            std::map<std::string,Store::Code> entries{{"k",std::make_shared<const std::vector<uint32_t>>(std::vector<uint32_t>{0x07230203u,1,2,3,4})}};
+            auto bytes=Store::Serialize("id",entries);std::map<std::string,Store::Code> out;
+            if(!Store::Parse(bytes,"id",out)||out.size()!=1||*out.at("k")!=*entries.at("k"))throw std::runtime_error("Shader store roundtrip");
+            if(Store::Parse(bytes,"other",out)||!out.empty())throw std::runtime_error("Foreign shader store accepted");
+            auto bad=bytes;bad.back()^=1;if(Store::Parse(bad,"id",out))throw std::runtime_error("Corrupt shader store accepted");
+            bad=bytes;bad.resize(bad.size()-4);if(Store::Parse(bad,"id",out))throw std::runtime_error("Truncated shader store accepted");
+            std::map<std::string,Store::Code> not_spirv{{"k",std::make_shared<const std::vector<uint32_t>>(std::vector<uint32_t>{1,2,3,4,5})}};
+            if(Store::Parse(Store::Serialize("id",not_spirv),"id",out))throw std::runtime_error("Non-SPIR-V shader store accepted");
+            Store first_store;first_store.Configure(path.string(),"id");
+            if(std::strcmp(first_store.State(),"missing"))throw std::runtime_error("Missing shader store state");
+            gpu::State state{};gpu::TexInfo tex[4]{};
+            RuntimeShader compiled;
+            {
+                RuntimeShaders shaders;shaders.AttachDisk(&first_store);
+                compiled=shaders.Pixel(state,tex);
+                if(shaders.Compiled()!=1||shaders.DiskHits()||first_store.Added()!=1||!first_store.Dirty())throw std::runtime_error("Shader store not filled by compile");
+            }
+            if(!WriteFileAtomic(path.string(),first_store.TakeSnapshot())||first_store.Dirty())throw std::runtime_error("Shader store write");
+            Store second_store;second_store.Configure(path.string(),"id");
+            if(std::strcmp(second_store.State(),"loaded")||second_store.Loaded()!=1)throw std::runtime_error("Shader store reload");
+            {
+                RuntimeShaders shaders;shaders.AttachDisk(&second_store);
+                auto reused=shaders.Pixel(state,tex);
+                if(shaders.Compiled()||shaders.DiskHits()!=1||*reused.code!=*compiled.code||second_store.Dirty())throw std::runtime_error("Shader store hit did not replace compile");
+            }
+            Store other_install;other_install.Configure(path.string(),"id-reinstalled");
+            if(std::strcmp(other_install.State(),"rejected")||other_install.Loaded())throw std::runtime_error("Shader store from another install accepted");
+            Store disabled;disabled.Configure(path.string(),"");disabled.Add("k",entries.at("k"));
+            if(disabled.Enabled()||disabled.Dirty())throw std::runtime_error("Shader store without identity enabled");
+        }
+        // Quiet-period checkpoint writes both caches without a clean exit.
+        {
+            auto dir=std::filesystem::current_path()/("hulk-cache-checkpoint-"+std::to_string(getpid()));
+            std::filesystem::create_directories(dir);
+            struct Cleanup {std::filesystem::path path;~Cleanup(){std::error_code ec;std::filesystem::remove_all(path,ec);
+                unsetenv("HULK_PIPELINE_CACHE");unsetenv("HULK_SHADER_CACHE");unsetenv("HULK_SHADER_CACHE_ID");}} cleanup{dir};
+            setenv("HULK_PIPELINE_CACHE",(dir/"pipe").c_str(),1);setenv("HULK_SHADER_CACHE",(dir/"spv").c_str(),1);setenv("HULK_SHADER_CACHE_ID","checkpoint",1);
+            auto ctx=std::make_shared<VulkanDeviceContext>();ctx->Init();
+            ctx->shader_store.Add("key",std::make_shared<const std::vector<uint32_t>>(std::vector<uint32_t>{0x07230203u,1,2,3,4}));
+            ctx->NotePipelineCreated();
+            ctx->Checkpoint(10);ctx->Checkpoint(10+VulkanDeviceContext::CheckpointQuietFrames-1);ctx->cache_writer.Join();
+            if(ctx->cache_checkpoints||std::filesystem::exists(dir/"spv"))throw std::runtime_error("Checkpoint before quiet period");
+            ctx->Checkpoint(10+VulkanDeviceContext::CheckpointQuietFrames);ctx->cache_writer.Join();
+            if(ctx->cache_checkpoints!=1||ReadPipelineCache(ctx->pipeline_cache_path,ctx->cache_properties).empty())throw std::runtime_error("Pipeline checkpoint not written");
+            ShaderDiskStore reread;reread.Configure((dir/"spv").string(),"checkpoint");
+            if(reread.Loaded()!=1)throw std::runtime_error("Shader checkpoint not written");
+            ctx->Checkpoint(1000);ctx->cache_writer.Join();
+            if(ctx->cache_checkpoints!=1)throw std::runtime_error("Checkpoint repeated without new work");
+        }
         // Execute the same composition pipeline used by WSI, on an ordinary
         // image. Distinct source corners and nonopaque guest alpha expose
         // orientation, channel, alpha and layout errors; no actual WSI claim.
